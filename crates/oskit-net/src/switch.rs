@@ -1,0 +1,1081 @@
+//! Multi-network manager and zero-copy Layer-2 / Layer-3 virtual Ethernet switch.
+//!
+//! Multiple VMs attached to the same [`VirtualNetwork`] exchange Ethernet frames
+//! directly over in-memory `Bytes` channels (bypassing `smoltcp` and the host
+//! TCP stack) for full `MTU 9000` peer-to-peer throughput, while traffic directed
+//! to the virtual gateway or external destinations flows through [`crate::stack`].
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(unix)]
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, BufWriter};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+use crate::dhcp::DhcpLease;
+use crate::dns::{DnsRegistry, DnsResolver};
+use crate::ipam::{
+    IpamError, Ipv4Subnet, SubnetIpam, SubnetPool, DEFAULT_BRIDGE_GATEWAY,
+    DEFAULT_BRIDGE_HOST_ALIAS,
+};
+use crate::nat::NatPolicy;
+use crate::port_forward::{BoundPortForward, PortForwardError, PortForwardManager, PortForwardSpec};
+use crate::stack::{spawn_gateway, GatewayConfig, GatewayHandle, NetworkDirectory, DEFAULT_TCP_BUFFER_SIZE};
+use crate::tap::NetBackendAttachment;
+use crate::wire::{
+    bind_tcp_stream_listener, eth_dst_mac, eth_src_mac, eth_type_and_offset,
+    is_multicast_or_broadcast, read_frame, validate_mtu, write_frame, WireError, DEFAULT_MTU,
+    ETH_P_ARP, ETH_P_IPV4, GATEWAY_MAC,
+};
+#[cfg(unix)]
+use crate::wire::bind_unix_stream_listener;
+
+/// Name of the default bridge network created automatically by [`NetworkManager`].
+pub const DEFAULT_BRIDGE_NAME: &str = "bridge";
+
+/// High-level errors returned by [`NetworkManager`] and [`VirtualNetwork`].
+#[derive(Debug, thiserror::Error)]
+pub enum NetError {
+    #[error("network '{0}' already exists")]
+    NetworkExists(String),
+    #[error("network '{0}' not found")]
+    NetworkNotFound(String),
+    #[error("cannot remove default bridge network")]
+    CannotRemoveDefaultNetwork,
+    #[error("network '{0}' still has active attached VMs")]
+    NetworkBusy(String),
+    #[error("VM '{0}' is already attached to network '{1}'")]
+    VmAlreadyAttached(String, String),
+    #[error(transparent)]
+    Ipam(#[from] IpamError),
+    #[error(transparent)]
+    Wire(#[from] WireError),
+    #[error(transparent)]
+    PortForward(#[from] PortForwardError),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Configuration for creating a [`VirtualNetwork`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    pub name: String,
+    pub subnet: Option<Ipv4Subnet>,
+    pub gateway: Option<Ipv4Addr>,
+    pub host_alias_ip: Option<Ipv4Addr>,
+    pub internal: bool,
+    pub mtu: u16,
+    pub tcp_buffer_size: usize,
+    pub upstream_dns: Option<Vec<SocketAddr>>,
+}
+
+impl NetworkConfig {
+    /// Creates a standard network config with `MTU 9000` and auto-allocated subnet.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            subnet: None,
+            gateway: None,
+            host_alias_ip: None,
+            internal: false,
+            mtu: DEFAULT_MTU,
+            tcp_buffer_size: DEFAULT_TCP_BUFFER_SIZE,
+            upstream_dns: None,
+        }
+    }
+
+    /// Creates the default `bridge` network config (`10.88.0.0/16`, gw `10.88.0.1`, MTU `9000`).
+    pub fn default_bridge() -> Self {
+        Self {
+            name: DEFAULT_BRIDGE_NAME.to_string(),
+            subnet: Some(Ipv4Subnet::default_bridge()),
+            gateway: Some(DEFAULT_BRIDGE_GATEWAY),
+            host_alias_ip: Some(DEFAULT_BRIDGE_HOST_ALIAS),
+            internal: false,
+            mtu: DEFAULT_MTU,
+            tcp_buffer_size: DEFAULT_TCP_BUFFER_SIZE,
+            upstream_dns: None,
+        }
+    }
+}
+
+/// Configuration for attaching a VM endpoint to a [`VirtualNetwork`].
+#[derive(Debug, Clone)]
+pub struct VmEndpointConfig {
+    pub vm_id: String,
+    pub name: String,
+    pub mac: [u8; 6],
+    pub ip: Option<Ipv4Addr>,
+    pub aliases: Vec<String>,
+}
+
+/// Serializable metadata snapshot describing a virtual network.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkInfo {
+    pub id: String,
+    pub name: String,
+    pub subnet: Ipv4Subnet,
+    pub gateway: Ipv4Addr,
+    pub host_alias_ip: Ipv4Addr,
+    pub internal: bool,
+    pub mtu: u16,
+    pub attached_vms: usize,
+}
+
+type PortId = u64;
+
+struct PortTable {
+    ports: HashMap<PortId, mpsc::Sender<Bytes>>,
+    mac_to_port: HashMap<[u8; 6], PortId>,
+    port_to_mac: HashMap<PortId, [u8; 6]>,
+    vm_to_port: HashMap<String, (PortId, [u8; 6], Ipv4Addr)>,
+}
+
+impl PortTable {
+    fn new() -> Self {
+        Self {
+            ports: HashMap::new(),
+            mac_to_port: HashMap::new(),
+            port_to_mac: HashMap::new(),
+            vm_to_port: HashMap::new(),
+        }
+    }
+}
+
+/// A virtual L2/L3 Ethernet switch backed by an embedded gateway protocol stack.
+pub struct VirtualNetwork {
+    id: String,
+    name: String,
+    subnet: Ipv4Subnet,
+    gateway_ip: Ipv4Addr,
+    gateway_mac: [u8; 6],
+    host_alias_ip: Ipv4Addr,
+    internal: bool,
+    mtu: u16,
+
+    ipam: Mutex<SubnetIpam>,
+    dns_registry: DnsRegistry,
+    dns_resolver: DnsResolver,
+    directory: Arc<NetworkDirectory>,
+    ports: RwLock<PortTable>,
+    next_port_id: AtomicU64,
+    gateway: GatewayHandle,
+    port_forwards: PortForwardManager,
+    switch_tx: mpsc::Sender<Bytes>,
+    gateway_forwarder: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl VirtualNetwork {
+    fn create(
+        id: String,
+        cfg: NetworkConfig,
+        subnet: Ipv4Subnet,
+        dns_registry: DnsRegistry,
+    ) -> Result<Arc<Self>, NetError> {
+        let mtu = validate_mtu(cfg.mtu)?;
+        let gateway_ip = cfg.gateway.unwrap_or_else(|| subnet.default_gateway());
+        let host_alias_ip = match cfg.host_alias_ip {
+            Some(ip) => ip,
+            None => subnet.default_host_alias(gateway_ip)?,
+        };
+        let ipam = SubnetIpam::new(subnet, gateway_ip, host_alias_ip)?;
+        let gateway_mac = GATEWAY_MAC;
+        let dns_resolver = DnsResolver::new(dns_registry.clone(), gateway_ip, cfg.upstream_dns);
+        let directory = Arc::new(NetworkDirectory::new());
+        let policy = NatPolicy {
+            subnet,
+            gateway_ip,
+            host_alias_ip,
+            internal: cfg.internal,
+        };
+
+        // Channel for frames emitted by the gateway stack back into the L2 switch.
+        let (switch_tx, mut switch_rx) = mpsc::channel::<Bytes>(1024);
+
+        let gateway = spawn_gateway(
+            GatewayConfig {
+                network_id: id.clone(),
+                policy,
+                gateway_mac,
+                mtu,
+                tcp_buffer_size: cfg.tcp_buffer_size,
+                dns_resolver: dns_resolver.clone(),
+                directory: Arc::clone(&directory),
+            },
+            switch_tx.clone(),
+        );
+
+        let net = Arc::new(Self {
+            id,
+            name: cfg.name,
+            subnet,
+            gateway_ip,
+            gateway_mac,
+            host_alias_ip,
+            internal: cfg.internal,
+            mtu,
+            ipam: Mutex::new(ipam),
+            dns_registry,
+            dns_resolver,
+            directory,
+            ports: RwLock::new(PortTable::new()),
+            next_port_id: AtomicU64::new(1),
+            gateway,
+            port_forwards: PortForwardManager::new(),
+            switch_tx,
+            gateway_forwarder: Mutex::new(None),
+        });
+
+        let weak_net = Arc::downgrade(&net);
+        let handle = tokio::spawn(async move {
+            while let Some(frame) = switch_rx.recv().await {
+                let Some(n) = weak_net.upgrade() else {
+                    break;
+                };
+                n.dispatch_from_gateway(frame).await;
+            }
+        });
+        *net.gateway_forwarder.lock().expect("forwarder lock poisoned") = Some(handle);
+        Ok(net)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn subnet(&self) -> Ipv4Subnet {
+        self.subnet
+    }
+
+    pub fn gateway_ip(&self) -> Ipv4Addr {
+        self.gateway_ip
+    }
+
+    pub fn gateway_mac(&self) -> [u8; 6] {
+        self.gateway_mac
+    }
+
+    pub fn host_alias_ip(&self) -> Ipv4Addr {
+        self.host_alias_ip
+    }
+
+    pub fn internal(&self) -> bool {
+        self.internal
+    }
+
+    pub fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
+    pub fn dns_registry(&self) -> &DnsRegistry {
+        &self.dns_registry
+    }
+
+    pub fn dns_resolver(&self) -> &DnsResolver {
+        &self.dns_resolver
+    }
+
+    /// Returns a metadata snapshot of this network.
+    pub fn info(&self) -> NetworkInfo {
+        let attached_vms = self.ports.read().expect("PortTable lock poisoned").vm_to_port.len();
+        NetworkInfo {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            subnet: self.subnet,
+            gateway: self.gateway_ip,
+            host_alias_ip: self.host_alias_ip,
+            internal: self.internal,
+            mtu: self.mtu,
+            attached_vms,
+        }
+    }
+
+    /// Attaches a VM endpoint to this switch, allocating its IPv4 lease and DNS records.
+    pub fn attach_vm(self: &Arc<Self>, cfg: VmEndpointConfig) -> Result<VmAttachment, NetError> {
+        {
+            let table = self.ports.read().expect("PortTable lock poisoned");
+            if table.vm_to_port.contains_key(&cfg.vm_id) {
+                return Err(NetError::VmAlreadyAttached(cfg.vm_id, self.name.clone()));
+            }
+        }
+        let ip = self
+            .ipam
+            .lock()
+            .expect("SubnetIpam lock poisoned")
+            .allocate(cfg.ip)?;
+        let port_id = self.next_port_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel::<Bytes>(1024);
+
+        let lease = DhcpLease::new(
+            ip,
+            self.subnet.mask(),
+            self.subnet.broadcast(),
+            self.gateway_ip,
+            if cfg.name.is_empty() {
+                None
+            } else {
+                Some(cfg.name.clone())
+            },
+            self.mtu,
+        );
+
+        self.directory
+            .dhcp_leases
+            .write()
+            .expect("dhcp_leases lock poisoned")
+            .insert(cfg.mac, lease);
+        self.directory
+            .ip_to_mac
+            .write()
+            .expect("ip_to_mac lock poisoned")
+            .insert(ip, cfg.mac);
+        self.dns_registry.register(
+            &self.id,
+            &cfg.vm_id,
+            &cfg.name,
+            &cfg.vm_id,
+            ip,
+            &cfg.aliases,
+        );
+
+        {
+            let mut table = self.ports.write().expect("PortTable lock poisoned");
+            table.ports.insert(port_id, tx);
+            table.mac_to_port.insert(cfg.mac, port_id);
+            table.port_to_mac.insert(port_id, cfg.mac);
+            table.vm_to_port.insert(cfg.vm_id.clone(), (port_id, cfg.mac, ip));
+        }
+
+        Ok(VmAttachment {
+            network: Arc::clone(self),
+            port_id,
+            vm_id: cfg.vm_id,
+            name: cfg.name,
+            mac: cfg.mac,
+            ip,
+            rx: Mutex::new(Some(rx)),
+        })
+    }
+
+    /// Updates a VM's alias list in the network's Split-Horizon DNS registry.
+    pub fn add_alias(&self, vm_id: &str, alias: &str) {
+        self.dns_registry.add_alias(&self.id, vm_id, alias);
+    }
+
+    /// Removes a VM alias from the network's Split-Horizon DNS registry.
+    pub fn remove_alias(&self, vm_id: &str, alias: &str) {
+        self.dns_registry.remove_alias(&self.id, vm_id, alias);
+    }
+
+    /// Renames a VM in the network's Split-Horizon DNS registry.
+    pub fn rename_vm(&self, vm_id: &str, new_name: &str) {
+        self.dns_registry.rename(&self.id, vm_id, new_name);
+    }
+
+    /// Binds a host port forward into a guest VM on this network.
+    pub async fn add_port_forward(&self, spec: PortForwardSpec) -> Result<BoundPortForward, NetError> {
+        let bound = self
+            .port_forwards
+            .bind(
+                spec,
+                self.gateway.inbound_tcp_tx.clone(),
+                self.gateway.inbound_udp_tx.clone(),
+            )
+            .await?;
+        Ok(bound)
+    }
+
+    /// Lists active port forwards on this network.
+    pub async fn list_port_forwards(&self) -> Vec<BoundPortForward> {
+        self.port_forwards.list().await
+    }
+
+    /// Removes and stops a specific port forward by ID.
+    pub async fn remove_port_forward(&self, id: u64) -> Option<BoundPortForward> {
+        self.port_forwards.remove(id).await
+    }
+
+    /// Releases all port forwards bound to `vm_id`.
+    pub async fn remove_vm_port_forwards(&self, vm_id: &str) {
+        self.port_forwards.remove_for_vm(vm_id).await;
+    }
+
+    /// Detaches a VM cleanly, releasing its switch port, IP lease, DNS entries, and port forwards.
+    pub async fn detach_vm(&self, vm_id: &str) {
+        self.port_forwards.remove_for_vm(vm_id).await;
+        self.detach_vm_sync(vm_id);
+    }
+
+    fn detach_vm_sync(&self, vm_id: &str) {
+        let removed = {
+            let mut table = self.ports.write().expect("PortTable lock poisoned");
+            if let Some((port_id, mac, ip)) = table.vm_to_port.remove(vm_id) {
+                table.ports.remove(&port_id);
+                table.port_to_mac.remove(&port_id);
+                if table.mac_to_port.get(&mac) == Some(&port_id) {
+                    table.mac_to_port.remove(&mac);
+                }
+                Some((mac, ip))
+            } else {
+                None
+            }
+        };
+        if let Some((mac, ip)) = removed {
+            self.directory
+                .dhcp_leases
+                .write()
+                .expect("dhcp_leases lock poisoned")
+                .remove(&mac);
+            self.directory
+                .ip_to_mac
+                .write()
+                .expect("ip_to_mac lock poisoned")
+                .remove(&ip);
+            self.ipam.lock().expect("SubnetIpam lock poisoned").release(ip);
+            self.dns_registry.unregister(&self.id, vm_id);
+        }
+    }
+
+    /// Dispatches a frame sent by VM port `src_port` with zero-copy `Bytes` cloning.
+    pub async fn dispatch_from_port(&self, src_port: PortId, frame: Bytes) {
+        let Some(dst_mac) = eth_dst_mac(&frame) else {
+            return;
+        };
+        if let Some(src_mac) = eth_src_mac(&frame) {
+            let mut table = self.ports.write().expect("PortTable lock poisoned");
+            table.mac_to_port.insert(src_mac, src_port);
+            table.port_to_mac.insert(src_port, src_mac);
+            drop(table);
+            self.learn_ip_mac(&frame, src_mac);
+        }
+
+        // Unicast directly to gateway MAC bypasses peer VM ports.
+        if dst_mac == self.gateway_mac {
+            let _ = self.gateway.frame_in_tx.send(frame).await;
+            return;
+        }
+
+        // Broadcast / multicast floods to all peer VMs and also reaches the gateway.
+        if is_multicast_or_broadcast(dst_mac) {
+            let peers: Vec<mpsc::Sender<Bytes>> = {
+                let table = self.ports.read().expect("PortTable lock poisoned");
+                table
+                    .ports
+                    .iter()
+                    .filter(|&(pid, _)| *pid != src_port)
+                    .map(|(_, tx)| tx.clone())
+                    .collect()
+            };
+            for peer_tx in peers {
+                let _ = peer_tx.try_send(frame.clone());
+            }
+            let _ = self.gateway.frame_in_tx.send(frame).await;
+            return;
+        }
+
+        // Known unicast peer VM: zero-copy L2 bypass directly to peer channel!
+        let peer_target = {
+            let table = self.ports.read().expect("PortTable lock poisoned");
+            table
+                .mac_to_port
+                .get(&dst_mac)
+                .copied()
+                .filter(|&pid| pid != src_port)
+                .and_then(|pid| table.ports.get(&pid).cloned())
+        };
+        if let Some(peer_tx) = peer_target {
+            let _ = peer_tx.send(frame).await;
+            return;
+        }
+
+        // Unknown unicast: flood peers and gateway.
+        let peers: Vec<mpsc::Sender<Bytes>> = {
+            let table = self.ports.read().expect("PortTable lock poisoned");
+            table
+                .ports
+                .iter()
+                .filter(|&(pid, _)| *pid != src_port)
+                .map(|(_, tx)| tx.clone())
+                .collect()
+        };
+        for peer_tx in peers {
+            let _ = peer_tx.try_send(frame.clone());
+        }
+        let _ = self.gateway.frame_in_tx.send(frame).await;
+    }
+
+    async fn dispatch_from_gateway(&self, frame: Bytes) {
+        let Some(dst_mac) = eth_dst_mac(&frame) else {
+            return;
+        };
+        if is_multicast_or_broadcast(dst_mac) {
+            let all_peers: Vec<mpsc::Sender<Bytes>> = {
+                let table = self.ports.read().expect("PortTable lock poisoned");
+                table.ports.values().cloned().collect()
+            };
+            for tx in all_peers {
+                let _ = tx.try_send(frame.clone());
+            }
+            return;
+        }
+        let target = {
+            let table = self.ports.read().expect("PortTable lock poisoned");
+            table
+                .mac_to_port
+                .get(&dst_mac)
+                .and_then(|pid| table.ports.get(pid).cloned())
+        };
+        if let Some(tx) = target {
+            let _ = tx.send(frame).await;
+        }
+    }
+
+    fn learn_ip_mac(&self, frame: &[u8], src_mac: [u8; 6]) {
+        let Some((et, l3)) = eth_type_and_offset(frame) else {
+            return;
+        };
+        let ip = match et {
+            ETH_P_ARP if frame.len() >= l3 + 18 => {
+                Ipv4Addr::new(frame[l3 + 14], frame[l3 + 15], frame[l3 + 16], frame[l3 + 17])
+            }
+            ETH_P_IPV4 if frame.len() >= l3 + 16 => {
+                Ipv4Addr::new(frame[l3 + 12], frame[l3 + 13], frame[l3 + 14], frame[l3 + 15])
+            }
+            _ => return,
+        };
+        if ip.is_unspecified() || ip == self.gateway_ip || ip == self.host_alias_ip {
+            return;
+        }
+        if let Ok(mut map) = self.directory.ip_to_mac.write() {
+            map.entry(ip).or_insert(src_mac);
+        }
+    }
+
+    /// Shuts down the gateway task, releases all port forwards, and clears DNS records.
+    pub async fn shutdown(&self) {
+        self.port_forwards.shutdown_all().await;
+        let _ = self.gateway.shutdown_tx.send(true);
+        let fwd = self
+            .gateway_forwarder
+            .lock()
+            .expect("forwarder lock poisoned")
+            .take();
+        if let Some(h) = fwd {
+            h.abort();
+        }
+        self.dns_registry.remove_network(&self.id);
+        let _ = &self.switch_tx;
+    }
+}
+
+impl Drop for VirtualNetwork {
+    fn drop(&mut self) {
+        let _ = self.gateway.shutdown_tx.send(true);
+        if let Ok(mut guard) = self.gateway_forwarder.lock() {
+            if let Some(h) = guard.take() {
+                h.abort();
+            }
+        }
+    }
+}
+
+/// Attached VM endpoint handle returned by [`VirtualNetwork::attach_vm`].
+pub struct VmAttachment {
+    network: Arc<VirtualNetwork>,
+    port_id: PortId,
+    vm_id: String,
+    name: String,
+    mac: [u8; 6],
+    ip: Ipv4Addr,
+    rx: Mutex<Option<mpsc::Receiver<Bytes>>>,
+}
+
+impl VmAttachment {
+    pub fn vm_id(&self) -> &str {
+        &self.vm_id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    pub fn ip(&self) -> Ipv4Addr {
+        self.ip
+    }
+
+    pub fn subnet(&self) -> Ipv4Subnet {
+        self.network.subnet()
+    }
+
+    pub fn gateway_ip(&self) -> Ipv4Addr {
+        self.network.gateway_ip()
+    }
+
+    pub fn host_alias_ip(&self) -> Ipv4Addr {
+        self.network.host_alias_ip()
+    }
+
+    pub fn mtu(&self) -> u16 {
+        self.network.mtu()
+    }
+
+    pub fn network(&self) -> &Arc<VirtualNetwork> {
+        &self.network
+    }
+
+    /// Takes ownership of the switch RX channel for wiring to a custom transport.
+    pub fn take_rx(&self) -> Option<mpsc::Receiver<Bytes>> {
+        self.rx.lock().expect("VmAttachment rx lock poisoned").take()
+    }
+
+    /// Sends a raw Ethernet frame from this VM into the virtual switch.
+    pub async fn send_frame(&self, frame: impl Into<Bytes>) {
+        self.network.dispatch_from_port(self.port_id, frame.into()).await;
+    }
+
+    /// Binds a host port forward targeting this VM's assigned IPv4 address.
+    pub async fn add_port_forward(
+        &self,
+        host_ip: std::net::IpAddr,
+        host_port: u16,
+        guest_port: u16,
+        protocol: crate::port_forward::Protocol,
+    ) -> Result<BoundPortForward, NetError> {
+        self.network
+            .add_port_forward(PortForwardSpec {
+                vm_id: self.vm_id.clone(),
+                host_ip,
+                host_port,
+                guest_ip: self.ip,
+                guest_port,
+                protocol,
+            })
+            .await
+    }
+
+    /// Starts an in-memory bidirectional endpoint handle (ideal for unit/integration tests).
+    pub fn connect_memory(&self) -> Option<MemoryVmEndpoint> {
+        let rx = self.take_rx()?;
+        Some(MemoryVmEndpoint {
+            network: Arc::clone(&self.network),
+            port_id: self.port_id,
+            rx,
+        })
+    }
+
+    /// Binds a Unix domain stream socket for QEMU `-netdev stream,addr.type=unix` and
+    /// spawns the async framing pump.
+    #[cfg(unix)]
+    pub fn serve_unix_stream(
+        &self,
+        socket_path: &Path,
+    ) -> Result<(NetBackendAttachment, StreamServerHandle), NetError> {
+        let listener = bind_unix_stream_listener(socket_path)?;
+        let rx = self
+            .take_rx()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "endpoint already wired"))?;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let network = Arc::clone(&self.network);
+        let port_id = self.port_id;
+        let path_owned = socket_path.to_path_buf();
+        let task = tokio::spawn(run_unix_accept_loop(
+            listener,
+            network,
+            port_id,
+            rx,
+            stop_rx,
+            path_owned.clone(),
+        ));
+        Ok((
+            NetBackendAttachment::StreamUnix {
+                socket_path: path_owned,
+                mac: self.mac,
+                mtu: self.network.mtu(),
+            },
+            StreamServerHandle { stop_tx, task },
+        ))
+    }
+
+    /// Binds a loopback TCP stream socket (`127.0.0.1:<port>`) for Windows / cross-platform
+    /// QEMU `-netdev stream,addr.type=inet` and spawns the async framing pump.
+    pub async fn serve_tcp_stream(
+        &self,
+        port: u16,
+    ) -> Result<(NetBackendAttachment, StreamServerHandle), NetError> {
+        let (listener, addr) = bind_tcp_stream_listener(port).await?;
+        let rx = self
+            .take_rx()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "endpoint already wired"))?;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let network = Arc::clone(&self.network);
+        let port_id = self.port_id;
+        let task = tokio::spawn(run_tcp_accept_loop(listener, network, port_id, rx, stop_rx));
+        Ok((
+            NetBackendAttachment::StreamTcp {
+                addr,
+                mac: self.mac,
+                mtu: self.network.mtu(),
+            },
+            StreamServerHandle { stop_tx, task },
+        ))
+    }
+
+    /// Detaches the VM and releases all associated port forwards, IP lease, and DNS records.
+    pub async fn detach(self) {
+        self.network.detach_vm(&self.vm_id).await;
+    }
+}
+
+/// Handle controlling a running QEMU `-netdev stream` listener task.
+pub struct StreamServerHandle {
+    stop_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl StreamServerHandle {
+    /// Cleanly stops the stream listener task and removes any Unix socket file.
+    pub async fn shutdown(self) {
+        let _ = self.stop_tx.send(true);
+        let _ = self.task.await;
+    }
+}
+
+/// In-memory bidirectional Layer-2 endpoint attached to a [`VirtualNetwork`].
+pub struct MemoryVmEndpoint {
+    network: Arc<VirtualNetwork>,
+    port_id: PortId,
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl MemoryVmEndpoint {
+    /// Sends a raw Ethernet frame into the virtual switch.
+    pub async fn send_frame(&self, frame: impl Into<Bytes>) {
+        self.network.dispatch_from_port(self.port_id, frame.into()).await;
+    }
+
+    /// Receives the next Ethernet frame addressed to this VM.
+    pub async fn recv_frame(&mut self) -> Option<Bytes> {
+        self.rx.recv().await
+    }
+
+    /// Receives the next Ethernet frame within `timeout`.
+    pub async fn recv_frame_timeout(&mut self, timeout: Duration) -> Option<Bytes> {
+        tokio::time::timeout(timeout, self.rx.recv()).await.ok().flatten()
+    }
+}
+
+#[cfg(unix)]
+async fn run_unix_accept_loop(
+    listener: UnixListener,
+    network: Arc<VirtualNetwork>,
+    port_id: PortId,
+    mut rx: mpsc::Receiver<Bytes>,
+    mut stop_rx: watch::Receiver<bool>,
+    socket_path: std::path::PathBuf,
+) {
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        pump_framed_stream(stream, &network, port_id, &mut rx, &mut stop_rx).await;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, path = %socket_path.display(), "unix stream accept error");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&socket_path);
+}
+
+async fn run_tcp_accept_loop(
+    listener: TcpListener,
+    network: Arc<VirtualNetwork>,
+    port_id: PortId,
+    mut rx: mpsc::Receiver<Bytes>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let _ = crate::wire::configure_fast_tcp(&stream);
+                        pump_framed_stream(stream, &network, port_id, &mut rx, &mut stop_rx).await;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "TCP stream accept error");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn pump_framed_stream<S>(
+    stream: S,
+    network: &Arc<VirtualNetwork>,
+    port_id: PortId,
+    rx: &mut mpsc::Receiver<Bytes>,
+    stop_rx: &mut watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut rd, wr) = tokio::io::split(stream);
+    let mut wr = BufWriter::with_capacity(64 * 1024, wr);
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            inbound = read_frame(&mut rd) => {
+                match inbound {
+                    Ok(Some(frame)) => {
+                        network.dispatch_from_port(port_id, Bytes::from(frame)).await;
+                    }
+                    Ok(None) => {
+                        debug!(port_id, "QEMU stream endpoint closed");
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, port_id, "QEMU stream read error");
+                        break;
+                    }
+                }
+            }
+            outbound = rx.recv() => {
+                match outbound {
+                    Some(frame) => {
+                        if write_frame(&mut wr, &frame).await.is_err() {
+                            break;
+                        }
+                        // Drain any immediately queued frames before flushing to coalesce syscalls.
+                        while let Ok(more) = rx.try_recv() {
+                            if write_frame(&mut wr, &more).await.is_err() {
+                                return;
+                            }
+                        }
+                        if tokio::io::AsyncWriteExt::flush(&mut wr).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+}
+
+/// Manages the default `bridge` network and user-created isolated virtual networks.
+pub struct NetworkManager {
+    subnet_pool: Mutex<SubnetPool>,
+    dns_registry: DnsRegistry,
+    networks_by_id: RwLock<HashMap<String, Arc<VirtualNetwork>>>,
+    name_to_id: RwLock<HashMap<String, String>>,
+    default_id: String,
+    next_id: AtomicU64,
+}
+
+impl NetworkManager {
+    /// Initializes a manager and automatically creates the default `bridge` network (`10.88.0.0/16`).
+    pub fn new() -> Result<Self, NetError> {
+        Self::with_default_config(NetworkConfig::default_bridge())
+    }
+
+    /// Initializes a manager with a customized default bridge configuration.
+    pub fn with_default_config(bridge_cfg: NetworkConfig) -> Result<Self, NetError> {
+        let mgr = Self {
+            subnet_pool: Mutex::new(SubnetPool::new()),
+            dns_registry: DnsRegistry::new(),
+            networks_by_id: RwLock::new(HashMap::new()),
+            name_to_id: RwLock::new(HashMap::new()),
+            default_id: "net-bridge".to_string(),
+            next_id: AtomicU64::new(1),
+        };
+        let subnet = bridge_cfg.subnet.unwrap_or_else(Ipv4Subnet::default_bridge);
+        mgr.subnet_pool
+            .lock()
+            .expect("SubnetPool lock poisoned")
+            .reserve(subnet)?;
+        let net = VirtualNetwork::create(
+            mgr.default_id.clone(),
+            bridge_cfg,
+            subnet,
+            mgr.dns_registry.clone(),
+        )?;
+        let name = net.name().to_string();
+        mgr.networks_by_id
+            .write()
+            .expect("networks_by_id lock poisoned")
+            .insert(mgr.default_id.clone(), net);
+        mgr.name_to_id
+            .write()
+            .expect("name_to_id lock poisoned")
+            .insert(name, mgr.default_id.clone());
+        Ok(mgr)
+    }
+
+    /// Returns the shared Split-Horizon DNS registry across all networks.
+    pub fn dns_registry(&self) -> &DnsRegistry {
+        &self.dns_registry
+    }
+
+    /// Returns the default `bridge` network (`10.88.0.0/16`).
+    pub fn default_network(&self) -> Arc<VirtualNetwork> {
+        self.networks_by_id
+            .read()
+            .expect("networks_by_id lock poisoned")
+            .get(&self.default_id)
+            .expect("default bridge network must exist")
+            .clone()
+    }
+
+    /// Creates a new custom virtual network with non-overlapping IPAM subnet allocation.
+    pub fn create_network(&self, cfg: NetworkConfig) -> Result<Arc<VirtualNetwork>, NetError> {
+        {
+            let names = self.name_to_id.read().expect("name_to_id lock poisoned");
+            if names.contains_key(&cfg.name) {
+                return Err(NetError::NetworkExists(cfg.name));
+            }
+        }
+        let subnet = {
+            let mut pool = self.subnet_pool.lock().expect("SubnetPool lock poisoned");
+            match cfg.subnet {
+                Some(explicit) => pool.reserve(explicit)?,
+                None => pool.allocate_auto()?,
+            }
+        };
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = format!("net-{seq}");
+        let net = match VirtualNetwork::create(id.clone(), cfg, subnet, self.dns_registry.clone()) {
+            Ok(n) => n,
+            Err(e) => {
+                self.subnet_pool
+                    .lock()
+                    .expect("SubnetPool lock poisoned")
+                    .release(subnet);
+                return Err(e);
+            }
+        };
+        let name = net.name().to_string();
+        self.networks_by_id
+            .write()
+            .expect("networks_by_id lock poisoned")
+            .insert(id.clone(), Arc::clone(&net));
+        self.name_to_id
+            .write()
+            .expect("name_to_id lock poisoned")
+            .insert(name, id);
+        Ok(net)
+    }
+
+    /// Looks up a network by ID or name.
+    pub fn get_network(&self, name_or_id: &str) -> Option<Arc<VirtualNetwork>> {
+        let nets = self.networks_by_id.read().expect("networks_by_id lock poisoned");
+        if let Some(net) = nets.get(name_or_id) {
+            return Some(Arc::clone(net));
+        }
+        let names = self.name_to_id.read().expect("name_to_id lock poisoned");
+        let id = names.get(name_or_id)?;
+        nets.get(id).cloned()
+    }
+
+    /// Lists metadata snapshots of all virtual networks.
+    pub fn list_networks(&self) -> Vec<NetworkInfo> {
+        self.networks_by_id
+            .read()
+            .expect("networks_by_id lock poisoned")
+            .values()
+            .map(|n| n.info())
+            .collect()
+    }
+
+    /// Deletes a custom network when no VMs remain attached.
+    pub async fn remove_network(&self, name_or_id: &str) -> Result<(), NetError> {
+        let net = self
+            .get_network(name_or_id)
+            .ok_or_else(|| NetError::NetworkNotFound(name_or_id.to_string()))?;
+        if net.id() == self.default_id {
+            return Err(NetError::CannotRemoveDefaultNetwork);
+        }
+        if net.info().attached_vms > 0 {
+            return Err(NetError::NetworkBusy(net.name().to_string()));
+        }
+        let id = net.id().to_string();
+        let name = net.name().to_string();
+        let subnet = net.subnet();
+        self.networks_by_id
+            .write()
+            .expect("networks_by_id lock poisoned")
+            .remove(&id);
+        self.name_to_id
+            .write()
+            .expect("name_to_id lock poisoned")
+            .remove(&name);
+        self.subnet_pool
+            .lock()
+            .expect("SubnetPool lock poisoned")
+            .release(subnet);
+        net.shutdown().await;
+        Ok(())
+    }
+
+    /// Cleanly stops every network gateway, stream pump, and host port forwarder.
+    pub async fn shutdown_all(&self) {
+        let all: Vec<Arc<VirtualNetwork>> = self
+            .networks_by_id
+            .read()
+            .expect("networks_by_id lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        for net in all {
+            net.shutdown().await;
+        }
+    }
+}

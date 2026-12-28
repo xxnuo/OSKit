@@ -1,0 +1,27 @@
+# Official OSKit macOS Xcode CI Runner Recipe
+# COMPLIANCE: Contains zero Apple proprietary binaries. Base image must be bootstrapped
+# locally from Apple's official CDN with ChunkList verification and stored only in a
+# private internal OCI registry or local images.db.
+
+ARG MACOS_VERSION=sequoia
+FROM local-registry:5000/oskit/macos:${MACOS_VERSION}
+
+RESOURCES cpus=6 memory=12G disk=100G
+
+LABEL org.opencontainers.image.title="OSKit macOS Xcode CI" \
+      io.oskit.template="macos/xcode-ci" \
+      io.oskit.compliance="private-only-no-apple-redist"
+
+RUN mkdir -p /workspace /cache/cargo /cache/rustup /cache/derived-data && \
+    defaults write com.apple.dock autohide -bool true && \
+    defaults write com.apple.screensaver idleTime -int 0
+
+ENV CARGO_HOME=/cache/cargo \
+    RUSTUP_HOME=/cache/rustup \
+    DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+
+WORKDIR /workspace
+VOLUME ["/cache", "/workspace"]
+ENTRYPOINT ["/bin/zsh", "-lc"]
+
+WARMUP SNAPSHOT

@@ -1,0 +1,79 @@
+# OSKit macOS base image bootstrap recipe.
+# COMPLIANCE NOTICE:
+# This file contains zero Apple copyrighted binaries, firmware, or recovery images.
+# `oskit image bootstrap macos` fetches official recovery assets directly from Apple's
+# CDN and validates every chunk against Apple's signed ChunkList before assembling a
+# private local or intranet-registry base image.
+
+[compliance]
+redistribute_publicly = false
+require_chunklist_verification = true
+allowed_distribution = "local-or-private-registry-only"
+
+[source]
+# Official Apple Software Update catalog endpoints (no mirrored copyrighted assets).
+catalog_url = "https://swscan.apple.com/content/catalogs/others/index-15-14-13-12-10.16-10.15-10.14-10.13-10.12-10.11-10.10-10.9-mountainlion-lion-snowleopard-leopard.merged-1.sucatalog"
+default_version = "sequoia"
+verify_chunklist_rsa = true
+download_concurrency = 8
+
+[platforms.amd64]
+backend = "qemu-q35"
+boot_mode = "uefi"
+machine = "q35"
+disk_bus = "virtio-blk"
+default_cpus = 4
+default_memory_mib = 8192
+default_disk_gb = 80
+
+[platforms.amd64.opencore]
+# OpenCore VirtIO parameters applied during unattended recovery boot.
+boot_args = "-v keepsyms=1 debug=0x100 npci=0x2000"
+virtio_blk_enabled = true
+virtio_net_enabled = true
+virtio_serial_enabled = true
+apple_smc_emulation = true
+csr_active_config = "00000000"
+smbios_model = "MacPro7,1"
+
+[platforms.arm64]
+backend = "apple-vz"
+boot_mode = "apple-vz"
+disk_bus = "virtio-blk"
+default_cpus = 4
+default_memory_mib = 8192
+default_disk_gb = 80
+ipsw_source = "apple-official-restore-image"
+save_hardware_model = true
+save_auxiliary_storage = true
+
+[agent]
+install_path = "/usr/local/bin/oskit-agent"
+launch_daemon_path = "/Library/LaunchDaemons/io.oskit.agent.plist"
+launch_daemon_label = "io.oskit.agent"
+launch_daemon_plist = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.oskit.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/oskit-agent</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>Nice</key>
+    <integer>-10</integer>
+    <key>StandardOutPath</key>
+    <string>/var/log/oskit-agent.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/oskit-agent.err</string>
+</dict>
+</plist>
+"""

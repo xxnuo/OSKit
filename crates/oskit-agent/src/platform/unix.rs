@@ -1,0 +1,1067 @@
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+#[cfg(target_os = "linux")]
+use std::fs::{self, OpenOptions};
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::process::Command;
+use std::ptr;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+use oskit_proto::CAP_TRIM;
+use oskit_proto::{
+    ExecStartRequest, HelloResponse, InitInstanceRequest, InitInstanceResponse, MountSpec,
+    NetConfig, PrepareSnapshotResponse, SyncFsResponse, TrimFsRequest, TrimFsResponse,
+    CAP_ARCHIVE, CAP_PTY, CAP_SIGNAL_PGID, CAP_SNAPSHOT_INIT, PROTOCOL_VERSION,
+};
+
+use super::{ProcessWaiter, PtyControl, SignalControl, SpawnedProcess};
+
+#[cfg(target_os = "linux")]
+static PID1_REAPER: OnceLock<Mutex<HashMap<i32, Option<i32>>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn init_pid1() {
+    let mounts: &[(&str, &str, &str, libc::c_ulong, &str)] = &[
+        ("proc", "/proc", "proc", 0, ""),
+        ("sysfs", "/sys", "sysfs", 0, ""),
+        ("devtmpfs", "/dev", "devtmpfs", 0, "mode=0755"),
+        ("devpts", "/dev/pts", "devpts", 0, "gid=5,mode=0620"),
+        ("tmpfs", "/dev/shm", "tmpfs", 0, "mode=1777"),
+        ("tmpfs", "/tmp", "tmpfs", 0, "mode=1777"),
+        ("tmpfs", "/run", "tmpfs", 0, "mode=0755"),
+    ];
+    for (src, target, fstype, flags, data) in mounts {
+        let _ = fs::create_dir_all(target);
+        let (Ok(c_src), Ok(c_tgt), Ok(c_fs), Ok(c_data)) = (
+            CString::new(*src),
+            CString::new(*target),
+            CString::new(*fstype),
+            CString::new(*data),
+        ) else {
+            continue;
+        };
+        let data_ptr = if data.is_empty() {
+            ptr::null()
+        } else {
+            c_data.as_ptr().cast::<libc::c_void>()
+        };
+        unsafe {
+            libc::mount(c_src.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), *flags, data_ptr);
+        }
+    }
+    let _ = PID1_REAPER.set(Mutex::new(HashMap::new()));
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_pid1_reaper(stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            loop {
+                let mut status: libc::c_int = 0;
+                let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                if pid <= 0 {
+                    break;
+                }
+                if let Some(map_lock) = PID1_REAPER.get() {
+                    if let Ok(mut map) = map_lock.lock() {
+                        if let Some(slot) = map.get_mut(&pid) {
+                            *slot = Some(status);
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+}
+
+fn cstr_array_to_string(buf: &[libc::c_char]) -> String {
+    unsafe {
+        CStr::from_ptr(buf.as_ptr())
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn read_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+fn query_ram_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+        if pages > 0 && page_size > 0 {
+            return (pages as u64).saturating_mul(page_size as u64);
+        }
+        0
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut val: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        let name = c"hw.memsize";
+        if libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut val as *mut u64).cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        ) == 0
+        {
+            val
+        } else {
+            0
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0
+    }
+}
+
+pub(super) fn impl_guest_info() -> HelloResponse {
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    let kernel_release = if unsafe { libc::uname(&mut uts) } == 0 {
+        cstr_array_to_string(&uts.release)
+    } else {
+        String::from("unknown")
+    };
+    let cpu_cores = thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+
+    #[allow(unused_mut)]
+    let mut caps = CAP_PTY | CAP_ARCHIVE | CAP_SNAPSHOT_INIT | CAP_SIGNAL_PGID;
+    #[cfg(target_os = "linux")]
+    {
+        caps |= CAP_TRIM;
+    }
+
+    HelloResponse {
+        protocol_version: PROTOCOL_VERSION,
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        kernel_release,
+        cpu_cores,
+        ram_bytes: query_ram_bytes(),
+        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        capabilities: caps,
+        pid: std::process::id(),
+        hostname: read_hostname(),
+    }
+}
+
+pub(super) fn impl_init_instance(req: &InitInstanceRequest) -> InitInstanceResponse {
+    let mut resp = InitInstanceResponse::default();
+
+    // 1. Entropy injection
+    resp.entropy_injected = inject_entropy(&req.entropy_seed, &mut resp.warnings);
+
+    // 2. Clock adjustment
+    if let Some(ns) = req.unix_time_ns {
+        resp.clock_set = set_system_clock(ns, &mut resp.warnings);
+    }
+
+    // 3. Hostname
+    if let Some(ref host) = req.hostname {
+        let rc = unsafe { libc::sethostname(host.as_ptr().cast(), host.len() as _) };
+        if rc == 0 {
+            resp.hostname_set = true;
+        } else {
+            resp.warnings.push(format!(
+                "sethostname({host}) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+
+    // 4. Network configuration
+    if let Some(ref net) = req.network {
+        resp.network_configured = configure_network(net, &mut resp.warnings);
+    }
+
+    // 5. Dynamic block device mounts
+    for m in &req.mounts {
+        match mount_volume(m) {
+            Ok(dev) => resp.mounted.push(format!("{dev} -> {}", m.target)),
+            Err(e) => resp.warnings.push(format!("mount {} failed: {e}", m.target)),
+        }
+    }
+
+    resp
+}
+
+fn inject_entropy(seed: &[u8; 32], warnings: &mut Vec<String>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct RandPoolInfo {
+            entropy_count: libc::c_int,
+            buf_size: libc::c_int,
+            buf: [u8; 32],
+        }
+        // RNDADDENTROPY = _IOW('R', 0x03, int[2]) = 0x40085203
+        const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
+
+        let Ok(mut f) = OpenOptions::new().write(true).open("/dev/urandom") else {
+            warnings.push("failed to open /dev/urandom".into());
+            return false;
+        };
+        let info = RandPoolInfo {
+            entropy_count: 256,
+            buf_size: 32,
+            buf: *seed,
+        };
+        let rc = unsafe { libc::ioctl(f.as_raw_fd(), RNDADDENTROPY as _, &info) };
+        if rc == 0 {
+            return true;
+        }
+        use std::io::Write;
+        if f.write_all(seed).is_ok() {
+            return true;
+        }
+        warnings.push(format!(
+            "entropy injection failed: {}",
+            io::Error::last_os_error()
+        ));
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (seed, warnings);
+        false
+    }
+}
+
+fn set_system_clock(unix_time_ns: u64, warnings: &mut Vec<String>) -> bool {
+    #[allow(deprecated)]
+    let tv_sec = (unix_time_ns / 1_000_000_000) as libc::time_t;
+    let tv_nsec = (unix_time_ns % 1_000_000_000) as libc::c_long;
+    #[cfg(target_os = "linux")]
+    {
+        let ts = libc::timespec { tv_sec, tv_nsec };
+        if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } == 0 {
+            true
+        } else {
+            warnings.push(format!(
+                "clock_settime failed: {}",
+                io::Error::last_os_error()
+            ));
+            false
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let tv = libc::timeval {
+            tv_sec,
+            tv_usec: (tv_nsec / 1000) as libc::suseconds_t,
+        };
+        if unsafe { libc::settimeofday(&tv, ptr::null()) } == 0 {
+            true
+        } else {
+            warnings.push(format!(
+                "settimeofday failed: {}",
+                io::Error::last_os_error()
+            ));
+            false
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (tv_sec, tv_nsec, warnings);
+        false
+    }
+}
+
+fn detect_primary_iface() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let entries = fs::read_dir("/sys/class/net").ok()?;
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "lo")
+            .collect();
+        names.sort();
+        names.into_iter().next()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(String::from("en0"))
+    }
+}
+
+fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(iface) = net.iface.clone().or_else(detect_primary_iface) else {
+            warnings.push("no network interface found".into());
+            return false;
+        };
+        let mut ok = true;
+        if let Err(e) = run_cmd("ip", &["link", "set", &iface, "up"]) {
+            warnings.push(e);
+            ok = false;
+        }
+        if let Some(mtu) = net.mtu {
+            let mtu_s = mtu.to_string();
+            if let Err(e) = run_cmd("ip", &["link", "set", &iface, "mtu", &mtu_s]) {
+                warnings.push(e);
+                ok = false;
+            }
+        }
+        if let Some(ref ip_cidr) = net.ip_cidr {
+            if let Err(e) = run_cmd("ip", &["addr", "replace", ip_cidr, "dev", &iface]) {
+                warnings.push(e);
+                ok = false;
+            }
+        }
+        if let Some(ref gw) = net.gateway {
+            if let Err(e) = run_cmd("ip", &["route", "replace", "default", "via", gw, "dev", &iface])
+            {
+                warnings.push(e);
+                ok = false;
+            }
+        }
+        if !net.dns.is_empty() {
+            let content: String = net
+                .dns
+                .iter()
+                .map(|d| format!("nameserver {d}\n"))
+                .collect();
+            if let Err(e) = fs::write("/etc/resolv.conf", content) {
+                warnings.push(format!("write /etc/resolv.conf failed: {e}"));
+                ok = false;
+            }
+        }
+        ok
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (net, detect_primary_iface());
+        warnings.push("network reconfiguration only implemented on Linux".into());
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_cmd(prog: &str, args: &[&str]) -> Result<(), String> {
+    let status = Command::new(prog)
+        .args(args)
+        .status()
+        .map_err(|e| format!("{prog} spawn failed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{prog} {:?} exited with {:?}", args, status.code()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_mount_device(spec: &MountSpec) -> Option<String> {
+    if let Some(ref dev) = spec.device {
+        return Some(dev.clone());
+    }
+    if let Some(ref label) = spec.label {
+        let p = format!("/dev/disk/by-label/{label}");
+        if Path::new(&p).exists() {
+            return Some(p);
+        }
+    }
+    if let Some(ref serial) = spec.serial {
+        if let Ok(entries) = fs::read_dir("/sys/block") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("vd") {
+                    continue;
+                }
+                let serial_path = entry.path().join("serial");
+                if let Ok(found) = fs::read_to_string(serial_path) {
+                    if found.trim() == serial {
+                        return Some(format!("/dev/{name}"));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mount_volume(spec: &MountSpec) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let dev = resolve_mount_device(spec)
+            .ok_or_else(|| "could not resolve block device".to_string())?;
+        fs::create_dir_all(&spec.target)
+            .map_err(|e| format!("mkdir {} failed: {e}", spec.target))?;
+        let mut flags: libc::c_ulong = 0;
+        let mut data_opts = Vec::new();
+        if spec.read_only {
+            flags |= libc::MS_RDONLY;
+        }
+        for opt in &spec.options {
+            match opt.as_str() {
+                "ro" => flags |= libc::MS_RDONLY,
+                "noatime" => flags |= libc::MS_NOATIME,
+                "nosuid" => flags |= libc::MS_NOSUID,
+                "nodev" => flags |= libc::MS_NODEV,
+                "noexec" => flags |= libc::MS_NOEXEC,
+                other => data_opts.push(other.to_string()),
+            }
+        }
+        let data_joined = data_opts.join(",");
+        let c_dev = CString::new(dev.as_str()).map_err(|e| e.to_string())?;
+        let c_tgt = CString::new(spec.target.as_str()).map_err(|e| e.to_string())?;
+        let c_data = CString::new(data_joined.as_str()).map_err(|e| e.to_string())?;
+        let data_ptr = if data_joined.is_empty() {
+            ptr::null()
+        } else {
+            c_data.as_ptr().cast::<libc::c_void>()
+        };
+        let candidates: Vec<&str> = match spec.fs_type.as_deref() {
+            Some(fs_t) => vec![fs_t],
+            None => vec!["ext4", "xfs", "btrfs", "vfat"],
+        };
+        let mut last_err = String::new();
+        for fs_t in candidates {
+            let c_fs = CString::new(fs_t).map_err(|e| e.to_string())?;
+            let rc = unsafe {
+                libc::mount(c_dev.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), flags, data_ptr)
+            };
+            if rc == 0 {
+                return Ok(dev);
+            }
+            last_err = io::Error::last_os_error().to_string();
+        }
+        // Fallback to system `mount` utility if available.
+        let mut cmd = Command::new("mount");
+        if let Some(ref fs_t) = spec.fs_type {
+            cmd.args(["-t", fs_t]);
+        }
+        let mut opts = spec.options.clone();
+        if spec.read_only && !opts.iter().any(|o| o == "ro") {
+            opts.push("ro".into());
+        }
+        if !opts.is_empty() {
+            cmd.args(["-o", &opts.join(",")]);
+        }
+        cmd.args([&dev, &spec.target]);
+        if let Ok(st) = cmd.status() {
+            if st.success() {
+                return Ok(dev);
+            }
+        }
+        Err(last_err)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = spec;
+        Err("block mount only implemented on Linux".into())
+    }
+}
+
+struct UnixPty {
+    master_fd: libc::c_int,
+}
+
+impl PtyControl for UnixPty {
+    fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { libc::ioctl(self.master_fd, libc::TIOCSWINSZ as _, &ws) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+struct UnixSignal {
+    pid: libc::pid_t,
+}
+
+impl SignalControl for UnixSignal {
+    fn send_signal(&self, signal: i32) -> io::Result<()> {
+        let rc = unsafe { libc::kill(-self.pid, signal) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            let rc2 = unsafe { libc::kill(self.pid, signal) };
+            if rc2 == 0 {
+                return Ok(());
+            }
+            return Err(io::Error::last_os_error());
+        }
+        Err(err)
+    }
+}
+
+struct UnixWaiter {
+    pid: libc::pid_t,
+}
+
+fn decode_wait_status(status: libc::c_int) -> (i32, Option<i32>) {
+    if libc::WIFEXITED(status) {
+        (libc::WEXITSTATUS(status), None)
+    } else if libc::WIFSIGNALED(status) {
+        let sig = libc::WTERMSIG(status);
+        (128 + sig, Some(sig))
+    } else {
+        (status, None)
+    }
+}
+
+impl ProcessWaiter for UnixWaiter {
+    fn wait(self: Box<Self>) -> (i32, Option<i32>) {
+        #[cfg(target_os = "linux")]
+        if let Some(map_lock) = PID1_REAPER.get() {
+            loop {
+                if let Ok(mut map) = map_lock.lock() {
+                    if let Some(Some(status)) = map.get(&self.pid).copied() {
+                        map.remove(&self.pid);
+                        return decode_wait_status(status);
+                    }
+                    if !map.contains_key(&self.pid) {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut status: libc::c_int = 0;
+        loop {
+            let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+            if rc == self.pid {
+                return decode_wait_status(status);
+            }
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return (-1, None);
+        }
+    }
+}
+
+fn make_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+struct PtyMasterReader {
+    file: File,
+    _keep_alive: Arc<OwnedFd>,
+}
+
+impl Read for PtyMasterReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.file.read(buf) {
+            Ok(n) => Ok(n),
+            // Reading PTY master returns EIO when the slave closes.
+            Err(ref e) if e.raw_os_error() == Some(libc::EIO) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+struct PtyMasterWriter {
+    file: File,
+    _keep_alive: Arc<OwnedFd>,
+}
+
+impl io::Write for PtyMasterWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn resolve_executable(cmd: &str, env: &[(String, String)]) -> io::Result<CString> {
+    if cmd.contains('/') {
+        return CString::new(cmd)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in command path"));
+    }
+    let path_var = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    for dir in path_var.split(':') {
+        let candidate = Path::new(dir).join(cmd);
+        let Ok(cpath) = CString::new(candidate.as_os_str().as_bytes()) else {
+            continue;
+        };
+        if unsafe { libc::access(cpath.as_ptr(), libc::X_OK) } == 0 {
+            return Ok(cpath);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("executable not found in PATH: {cmd}"),
+    ))
+}
+
+fn resolve_user_ids(user: &str) -> io::Result<(libc::uid_t, libc::gid_t)> {
+    if let Some((uid_s, gid_s)) = user.split_once(':') {
+        if let (Ok(u), Ok(g)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
+            return Ok((u, g));
+        }
+    }
+    if let Ok(u) = user.parse::<u32>() {
+        return Ok((u, u));
+    }
+    let c_user = CString::new(user)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in user name"))?;
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwnam_r(
+            c_user.as_ptr(),
+            &mut pwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() {
+        Ok((pwd.pw_uid, pwd.pw_gid))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("user not found: {user}"),
+        ))
+    }
+}
+
+pub(super) fn impl_spawn_exec(
+    req: &ExecStartRequest,
+    env: &[(String, String)],
+) -> io::Result<SpawnedProcess> {
+    let prog = resolve_executable(&req.cmd[0], env)?;
+    let argv_cstrs: Vec<CString> = req
+        .cmd
+        .iter()
+        .map(|s| {
+            CString::new(s.as_str())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in cmd argument"))
+        })
+        .collect::<io::Result<_>>()?;
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv_cstrs.iter().map(|c| c.as_ptr()).collect();
+    argv_ptrs.push(ptr::null());
+
+    let env_cstrs: Vec<CString> = env
+        .iter()
+        .map(|(k, v)| {
+            CString::new(format!("{k}={v}"))
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in env entry"))
+        })
+        .collect::<io::Result<_>>()?;
+    let mut env_ptrs: Vec<*const libc::c_char> = env_cstrs.iter().map(|c| c.as_ptr()).collect();
+    env_ptrs.push(ptr::null());
+
+    let chdir_cstr = match req.workdir.as_deref() {
+        Some(dir) if !dir.is_empty() => Some(
+            CString::new(dir)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in workdir"))?,
+        ),
+        _ => None,
+    };
+    let uid_gid = match req.user.as_deref() {
+        Some(u) if !u.is_empty() => Some(resolve_user_ids(u)?),
+        _ => None,
+    };
+
+    let (exec_err_r, exec_err_w) = make_cloexec_pipe()?;
+
+    let mut pty_master_opt: Option<OwnedFd> = None;
+    let mut pty_slave_opt: Option<OwnedFd> = None;
+    let mut stdin_pair: Option<(OwnedFd, OwnedFd)> = None;
+    let mut stdout_pair: Option<(OwnedFd, OwnedFd)> = None;
+    let mut stderr_pair: Option<(OwnedFd, OwnedFd)> = None;
+
+    if req.tty {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let mut ws = libc::winsize {
+            ws_row: req.rows.max(1),
+            ws_col: req.cols.max(1),
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut ws,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+            pty_master_opt = Some(OwnedFd::from_raw_fd(master));
+            pty_slave_opt = Some(OwnedFd::from_raw_fd(slave));
+        }
+    } else {
+        if req.stdin {
+            stdin_pair = Some(make_cloexec_pipe()?);
+        }
+        stdout_pair = Some(make_cloexec_pipe()?);
+        stderr_pair = Some(make_cloexec_pipe()?);
+    }
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    if pid == 0 {
+        // Child process: strictly async-signal-safe operations only.
+        unsafe {
+            let err_fd = exec_err_w.as_raw_fd();
+            libc::close(exec_err_r.as_raw_fd());
+
+            let _ = libc::setsid();
+
+            if let (Some(master), Some(slave)) = (&pty_master_opt, &pty_slave_opt) {
+                let sfd = slave.as_raw_fd();
+                libc::close(master.as_raw_fd());
+                let _ = libc::ioctl(sfd, libc::TIOCSCTTY as _, 0);
+                libc::dup2(sfd, 0);
+                libc::dup2(sfd, 1);
+                libc::dup2(sfd, 2);
+                if sfd > 2 {
+                    libc::close(sfd);
+                }
+            } else {
+                if let Some((sr, sw)) = &stdin_pair {
+                    libc::close(sw.as_raw_fd());
+                    libc::dup2(sr.as_raw_fd(), 0);
+                    if sr.as_raw_fd() > 2 {
+                        libc::close(sr.as_raw_fd());
+                    }
+                } else {
+                    let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                    if devnull >= 0 {
+                        libc::dup2(devnull, 0);
+                        if devnull > 2 {
+                            libc::close(devnull);
+                        }
+                    }
+                }
+                if let Some((or, ow)) = &stdout_pair {
+                    libc::close(or.as_raw_fd());
+                    libc::dup2(ow.as_raw_fd(), 1);
+                    if ow.as_raw_fd() > 2 {
+                        libc::close(ow.as_raw_fd());
+                    }
+                }
+                if let Some((er, ew)) = &stderr_pair {
+                    libc::close(er.as_raw_fd());
+                    libc::dup2(ew.as_raw_fd(), 2);
+                    if ew.as_raw_fd() > 2 {
+                        libc::close(ew.as_raw_fd());
+                    }
+                }
+            }
+
+            if let Some(ref dir) = chdir_cstr {
+                if libc::chdir(dir.as_ptr()) != 0 {
+                    let errno = (*__errno_location_compat()).to_le_bytes();
+                    libc::write(err_fd, errno.as_ptr().cast(), 4);
+                    libc::_exit(127);
+                }
+            }
+
+            if let Some((uid, gid)) = uid_gid {
+                let cur_uid = libc::geteuid();
+                let cur_gid = libc::getegid();
+                if gid != cur_gid && libc::setgid(gid) != 0 {
+                    let errno = (*__errno_location_compat()).to_le_bytes();
+                    libc::write(err_fd, errno.as_ptr().cast(), 4);
+                    libc::_exit(127);
+                }
+                if uid != cur_uid && libc::setuid(uid) != 0 {
+                    let errno = (*__errno_location_compat()).to_le_bytes();
+                    libc::write(err_fd, errno.as_ptr().cast(), 4);
+                    libc::_exit(127);
+                }
+            }
+
+            libc::execve(prog.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+            let errno = (*__errno_location_compat()).to_le_bytes();
+            libc::write(err_fd, errno.as_ptr().cast(), 4);
+            libc::_exit(127);
+        }
+    }
+
+    // Parent: close child-side fds and check exec-error pipe.
+    drop(exec_err_w);
+    drop(pty_slave_opt);
+
+    let mut err_buf = [0u8; 4];
+    let mut err_file = File::from(exec_err_r);
+    let mut read_n = 0;
+    while read_n < 4 {
+        match err_file.read(&mut err_buf[read_n..]) {
+            Ok(0) => break,
+            Ok(n) => read_n += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if read_n == 4 {
+        let child_errno = i32::from_le_bytes(err_buf);
+        let mut st = 0;
+        unsafe {
+            libc::waitpid(pid, &mut st, 0);
+        }
+        return Err(io::Error::from_raw_os_error(child_errno));
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(map_lock) = PID1_REAPER.get() {
+        if let Ok(mut map) = map_lock.lock() {
+            map.insert(pid, None);
+        }
+    }
+
+    let signal: Arc<dyn SignalControl> = Arc::new(UnixSignal { pid });
+    let waiter: Box<dyn ProcessWaiter> = Box::new(UnixWaiter { pid });
+
+    if let Some(master_fd) = pty_master_opt {
+        let raw_fd = master_fd.as_raw_fd();
+        let master = Arc::new(master_fd);
+        let dup_read = unsafe { libc::dup(raw_fd) };
+        if dup_read < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            libc::fcntl(dup_read, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let reader_file = unsafe { File::from_raw_fd(dup_read) };
+
+        let stdin_writer: Option<Box<dyn io::Write + Send>> = if req.stdin {
+            let dup_write = unsafe { libc::dup(raw_fd) };
+            if dup_write < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe {
+                libc::fcntl(dup_write, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Some(Box::new(PtyMasterWriter {
+                file: unsafe { File::from_raw_fd(dup_write) },
+                _keep_alive: Arc::clone(&master),
+            }))
+        } else {
+            None
+        };
+
+        let pty_ctl: Arc<dyn PtyControl> = Arc::new(UnixPty { master_fd: raw_fd });
+        Ok(SpawnedProcess {
+            pid: pid as u32,
+            stdin: stdin_writer,
+            stdout: Box::new(PtyMasterReader {
+                file: reader_file,
+                _keep_alive: master,
+            }),
+            stderr: None,
+            pty: Some(pty_ctl),
+            signal,
+            waiter,
+        })
+    } else {
+        let stdin_writer: Option<Box<dyn io::Write + Send>> =
+            stdin_pair.map(|(_, sw)| Box::new(File::from(sw)) as Box<dyn io::Write + Send>);
+        let (or, _) = stdout_pair.expect("stdout pipe created");
+        let (er, _) = stderr_pair.expect("stderr pipe created");
+        Ok(SpawnedProcess {
+            pid: pid as u32,
+            stdin: stdin_writer,
+            stdout: Box::new(File::from(or)),
+            stderr: Some(Box::new(File::from(er))),
+            pty: None,
+            signal,
+            waiter,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+unsafe fn __errno_location_compat() -> *mut libc::c_int {
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+unsafe fn __errno_location_compat() -> *mut libc::c_int {
+    unsafe { libc::__error() }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[inline]
+unsafe fn __errno_location_compat() -> *mut libc::c_int {
+    unsafe { libc::__errno_location() }
+}
+
+pub(super) fn impl_sync_fs() -> SyncFsResponse {
+    unsafe { libc::sync() };
+    SyncFsResponse {
+        synced: true,
+        note: None,
+    }
+}
+
+pub(super) fn impl_trim_fs(req: &TrimFsRequest) -> TrimFsResponse {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct FstrimRange {
+            start: u64,
+            len: u64,
+            minlen: u64,
+        }
+        // FITRIM = _IOWR('X', 121, struct fstrim_range) = 0xC0185879
+        const FITRIM: libc::c_ulong = 0xC018_5879;
+
+        let targets: Vec<String> = if req.paths.is_empty() {
+            discover_trimmable_mounts()
+        } else {
+            req.paths.clone()
+        };
+
+        let mut total = 0u64;
+        let mut details = Vec::new();
+        for p in targets {
+            let Ok(dir) = File::open(&p) else {
+                details.push(format!("{p}: open failed"));
+                continue;
+            };
+            let mut range = FstrimRange {
+                start: 0,
+                len: u64::MAX,
+                minlen: 0,
+            };
+            let rc = unsafe { libc::ioctl(dir.as_raw_fd(), FITRIM as _, &mut range) };
+            if rc == 0 {
+                total = total.saturating_add(range.len);
+                details.push(format!("{p}: {} bytes", range.len));
+            } else {
+                details.push(format!("{p}: {}", io::Error::last_os_error()));
+            }
+        }
+        TrimFsResponse {
+            trimmed_bytes: total,
+            details,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = req;
+        TrimFsResponse {
+            trimmed_bytes: 0,
+            details: vec!["FITRIM not supported on this platform".into()],
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discover_trimmable_mounts() -> Vec<String> {
+    let Ok(text) = fs::read_to_string("/proc/mounts") else {
+        return vec!["/".into()];
+    };
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_dev) = parts.next() else { continue };
+        let Some(mp) = parts.next() else { continue };
+        let Some(fstype) = parts.next() else { continue };
+        if matches!(fstype, "ext4" | "xfs" | "btrfs" | "f2fs") {
+            paths.push(mp.to_string());
+        }
+    }
+    if paths.is_empty() {
+        paths.push("/".into());
+    }
+    paths
+}
+
+pub(super) fn impl_prepare_snapshot() -> PrepareSnapshotResponse {
+    unsafe { libc::sync() };
+    PrepareSnapshotResponse {
+        synced: true,
+        note: Some("filesystems synced".into()),
+    }
+}
+
+pub(super) fn impl_maybe_poweroff(reboot: bool, _force: bool) {
+    if std::env::var_os("OSKIT_NO_POWEROFF").is_some() {
+        return;
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    unsafe { libc::sync() };
+    #[cfg(target_os = "linux")]
+    if std::process::id() == 1 {
+        let cmd = if reboot {
+            libc::RB_AUTOBOOT
+        } else {
+            libc::RB_POWER_OFF
+        };
+        unsafe {
+            libc::reboot(cmd);
+        }
+        return;
+    }
+    let arg = if reboot { "-r" } else { "-h" };
+    let _ = Command::new("shutdown").args([arg, "now"]).spawn();
+}

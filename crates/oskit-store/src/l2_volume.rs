@@ -1,0 +1,1166 @@
+use std::collections::{BTreeMap, HashMap};
+#[cfg(target_os = "linux")]
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::aio::{DEFAULT_QUEUE_SIZE, DiskCacheConfig, DiskCachePolicy, resolve_num_queues};
+use crate::error::{StoreError, StoreResult};
+use crate::l1_root::{DiskAttachment, DiskFormat};
+use crate::qcow2::{convert_qcow2_to_raw, create_qcow2_overlay};
+use crate::reflink::{
+    PunchStats, allocated_bytes, clone_reflink_only, create_sparse_raw, is_block_device,
+    punch_zero_holes, seal_readonly_base, unseal_writable,
+};
+
+pub const DEFAULT_VOLUME_SIZE_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB
+pub const VOLUME_IOTHREAD_ID: &str = "io1";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeFsType {
+    Ext4,
+    #[default]
+    Ext4FastCache,
+    Ntfs,
+    Apfs,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeMountMode {
+    ExclusiveRw,
+    ReadOnly,
+    SharedCow,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VolumeCreateOpts {
+    pub size_bytes: Option<u64>,
+    pub fs_type: VolumeFsType,
+    pub driver_opts: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeMetadata {
+    pub name: String,
+    pub size_bytes: u64,
+    pub fs_type: VolumeFsType,
+    pub driver_opts: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+    pub generation: u64,
+    pub baseline_file: String,
+    pub formatted: bool,
+    pub format_note: Option<String>,
+    pub created_at_unix: u64,
+    pub updated_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeInfo {
+    pub metadata: VolumeMetadata,
+    pub path: PathBuf,
+    pub allocated_bytes: u64,
+    pub active_exclusive_owner: Option<String>,
+    pub active_readonly_count: usize,
+    pub active_cow_sessions: usize,
+}
+
+#[derive(Default)]
+struct VolumeRuntimeState {
+    exclusive_owner: Option<String>,
+    readonly_count: usize,
+    cow_sessions: usize,
+    generation_refs: HashMap<u64, usize>,
+}
+
+#[derive(Default)]
+struct LockRegistry {
+    volumes: HashMap<String, VolumeRuntimeState>,
+}
+
+struct GenerationHold {
+    registry: Arc<Mutex<LockRegistry>>,
+    volume_name: String,
+    volume_dir: PathBuf,
+    generation: u64,
+    active: bool,
+}
+
+impl Drop for GenerationHold {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let stale_gens = {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let state = reg.volumes.entry(self.volume_name.clone()).or_default();
+            state.cow_sessions = state.cow_sessions.saturating_sub(1);
+            if let Some(count) = state.generation_refs.get_mut(&self.generation) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.generation_refs.remove(&self.generation);
+                }
+            }
+            let active_gens: Vec<u64> = state.generation_refs.keys().copied().collect();
+            active_gens
+        };
+        let _ = gc_old_generations(&self.volume_dir, &stale_gens);
+    }
+}
+
+pub struct VolumeCowSession {
+    pub volume_name: String,
+    pub vm_id: String,
+    pub session_id: String,
+    pub base_generation: u64,
+    pub base_path: PathBuf,
+    pub overlay_path: PathBuf,
+    pub format: DiskFormat,
+    pub reflink_used: bool,
+    pub attachment: DiskAttachment,
+    gen_hold: Option<GenerationHold>,
+    keep_overlay_on_drop: bool,
+}
+
+impl Drop for VolumeCowSession {
+    fn drop(&mut self) {
+        if !self.keep_overlay_on_drop && self.overlay_path.exists() {
+            let _ = unseal_writable(&self.overlay_path);
+            let _ = fs::remove_file(&self.overlay_path);
+        }
+        self.gen_hold.take();
+    }
+}
+
+pub struct VolumeLease {
+    pub volume_name: String,
+    pub vm_id: String,
+    pub mode: VolumeMountMode,
+    pub attachment: DiskAttachment,
+    registry: Arc<Mutex<LockRegistry>>,
+    file_lock: Option<OsFileLock>,
+    cow_session: Option<VolumeCowSession>,
+    released: bool,
+}
+
+impl VolumeLease {
+    pub fn cow_session(&self) -> Option<&VolumeCowSession> {
+        self.cow_session.as_ref()
+    }
+
+    /// Detach the underlying `VolumeCowSession` so it can be passed to `VolumeManager::commit_cow_session`.
+    pub fn into_cow_session(mut self) -> Option<VolumeCowSession> {
+        let mut session = self.cow_session.take()?;
+        session.keep_overlay_on_drop = true;
+        self.release_inner();
+        Some(session)
+    }
+
+    /// Explicitly release this mount lease (locks and any un-detached transient CoW overlay).
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        // Drop any un-detached transient CoW overlay first.
+        self.cow_session.take();
+        if matches!(
+            self.mode,
+            VolumeMountMode::ExclusiveRw | VolumeMountMode::ReadOnly
+        ) {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = reg.volumes.get_mut(&self.volume_name) {
+                match self.mode {
+                    VolumeMountMode::ExclusiveRw => {
+                        if state.exclusive_owner.as_deref() == Some(self.vm_id.as_str()) {
+                            state.exclusive_owner = None;
+                        }
+                    }
+                    VolumeMountMode::ReadOnly => {
+                        state.readonly_count = state.readonly_count.saturating_sub(1);
+                    }
+                    VolumeMountMode::SharedCow => {}
+                }
+            }
+        }
+        self.file_lock.take();
+    }
+}
+
+impl Drop for VolumeLease {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+#[derive(Clone)]
+pub struct VolumeManager {
+    volumes_dir: PathBuf,
+    registry: Arc<Mutex<LockRegistry>>,
+}
+
+impl VolumeManager {
+    pub fn new(volumes_dir: impl Into<PathBuf>) -> StoreResult<Self> {
+        let dir = volumes_dir.into();
+        fs::create_dir_all(&dir).map_err(|e| StoreError::io_path(&dir, e))?;
+        Ok(Self {
+            volumes_dir: dir,
+            registry: Arc::new(Mutex::new(LockRegistry::default())),
+        })
+    }
+
+    pub fn volumes_dir(&self) -> &Path {
+        &self.volumes_dir
+    }
+
+    pub fn create_volume(&self, name: &str, opts: VolumeCreateOpts) -> StoreResult<VolumeInfo> {
+        validate_volume_name(name)?;
+        let vol_dir = self.volume_dir(name);
+        if vol_dir.exists() {
+            return Err(StoreError::VolumeExists {
+                name: name.to_string(),
+            });
+        }
+
+        let size_bytes = match opts.size_bytes {
+            Some(sz) => sz,
+            None => match opts.driver_opts.get("size") {
+                Some(spec) => parse_size_bytes(spec)?,
+                None => DEFAULT_VOLUME_SIZE_BYTES,
+            },
+        };
+        if size_bytes == 0 {
+            return Err(StoreError::InvalidArgument(
+                "volume size must be greater than zero".to_string(),
+            ));
+        }
+
+        fs::create_dir_all(vol_dir.join("cow"))
+            .map_err(|e| StoreError::io_path(vol_dir.join("cow"), e))?;
+        fs::create_dir_all(vol_dir.join("generations"))
+            .map_err(|e| StoreError::io_path(vol_dir.join("generations"), e))?;
+
+        let raw_path = vol_dir.join("volume.raw");
+        if let Err(e) = create_sparse_raw(&raw_path, size_bytes) {
+            let _ = fs::remove_dir_all(&vol_dir);
+            return Err(e);
+        }
+
+        let (formatted, format_note) = match maybe_format_volume(&raw_path, opts.fs_type) {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&vol_dir);
+                return Err(e);
+            }
+        };
+
+        let now = now_unix_secs();
+        let meta = VolumeMetadata {
+            name: name.to_string(),
+            size_bytes,
+            fs_type: opts.fs_type,
+            driver_opts: opts.driver_opts,
+            labels: opts.labels,
+            generation: 0,
+            baseline_file: "volume.raw".to_string(),
+            formatted,
+            format_note,
+            created_at_unix: now,
+            updated_at_unix: now,
+        };
+        write_metadata(&vol_dir, &meta)?;
+        self.build_info(&meta)
+    }
+
+    pub fn inspect_volume(&self, name: &str) -> StoreResult<VolumeInfo> {
+        validate_volume_name(name)?;
+        let vol_dir = self.volume_dir(name);
+        let meta = read_metadata(&vol_dir, name)?;
+        self.build_info(&meta)
+    }
+
+    pub fn list_volumes(&self) -> StoreResult<Vec<VolumeInfo>> {
+        let mut out = Vec::new();
+        if !self.volumes_dir.exists() {
+            return Ok(out);
+        }
+        for entry in
+            fs::read_dir(&self.volumes_dir).map_err(|e| StoreError::io_path(&self.volumes_dir, e))?
+        {
+            let entry = entry.map_err(|e| StoreError::io_path(&self.volumes_dir, e))?;
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().join("meta.json").is_file()
+                && let Ok(meta) = read_metadata(&entry.path(), &name)
+            {
+                out.push(self.build_info(&meta)?);
+            }
+        }
+        out.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+        Ok(out)
+    }
+
+    pub fn acquire_mount(
+        &self,
+        name: &str,
+        vm_id: &str,
+        mode: VolumeMountMode,
+    ) -> StoreResult<VolumeLease> {
+        self.acquire_mount_with_opts(name, vm_id, mode, 4, false)
+    }
+
+    pub fn acquire_mount_with_opts(
+        &self,
+        name: &str,
+        vm_id: &str,
+        mode: VolumeMountMode,
+        vcpus: u32,
+        ephemeral: bool,
+    ) -> StoreResult<VolumeLease> {
+        validate_volume_name(name)?;
+        let vol_dir = self.volume_dir(name);
+        let mut meta = read_metadata(&vol_dir, name)?;
+        let lock_path = vol_dir.join(".volume.lock");
+        let num_queues = resolve_num_queues(vcpus);
+        let cache_policy = if ephemeral {
+            DiskCachePolicy::EphemeralUnsafe
+        } else {
+            DiskCachePolicy::Persistent
+        };
+
+        match mode {
+            VolumeMountMode::ExclusiveRw => {
+                // Step 1: check & reserve in-process registry.
+                {
+                    let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = reg.volumes.entry(name.to_string()).or_default();
+                    if let Some(owner) = &state.exclusive_owner {
+                        return Err(StoreError::VolumeConflict {
+                            name: name.to_string(),
+                            reason: format!("already exclusively mounted by {owner}"),
+                        });
+                    }
+                    if state.readonly_count > 0 || state.cow_sessions > 0 {
+                        return Err(StoreError::VolumeConflict {
+                            name: name.to_string(),
+                            reason: format!(
+                                "volume has active readers (ro={}, cow={})",
+                                state.readonly_count, state.cow_sessions
+                            ),
+                        });
+                    }
+                    state.exclusive_owner = Some(vm_id.to_string());
+                }
+
+                // Step 2: acquire cross-process OS exclusive file lock.
+                let file_lock = match OsFileLock::try_lock_exclusive(&lock_path) {
+                    Ok(fl) => fl,
+                    Err(e) => {
+                        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(state) = reg.volumes.get_mut(name) {
+                            state.exclusive_owner = None;
+                        }
+                        return Err(StoreError::VolumeConflict {
+                            name: name.to_string(),
+                            reason: format!("failed to acquire exclusive file lock: {e}"),
+                        });
+                    }
+                };
+
+                // Re-read metadata under exclusive lock and promote latest generation back to volume.raw if needed.
+                meta = read_metadata(&vol_dir, name)?;
+                let current_path = vol_dir.join(&meta.baseline_file);
+                let canonical_raw = vol_dir.join("volume.raw");
+                if current_path != canonical_raw {
+                    if canonical_raw.exists() {
+                        let _ = unseal_writable(&canonical_raw);
+                        let _ = fs::remove_file(&canonical_raw);
+                    }
+                    fs::rename(&current_path, &canonical_raw)
+                        .map_err(|e| StoreError::io_path(&canonical_raw, e))?;
+                    meta.baseline_file = "volume.raw".to_string();
+                    meta.updated_at_unix = now_unix_secs();
+                    write_metadata(&vol_dir, &meta)?;
+                }
+                unseal_writable(&canonical_raw)?;
+
+                let attachment = build_volume_attachment(
+                    name,
+                    canonical_raw,
+                    DiskFormat::Raw,
+                    None,
+                    meta.size_bytes,
+                    num_queues,
+                    cache_policy,
+                    false,
+                    false,
+                );
+                Ok(VolumeLease {
+                    volume_name: name.to_string(),
+                    vm_id: vm_id.to_string(),
+                    mode,
+                    attachment,
+                    registry: Arc::clone(&self.registry),
+                    file_lock: Some(file_lock),
+                    cow_session: None,
+                    released: false,
+                })
+            }
+            VolumeMountMode::ReadOnly => {
+                {
+                    let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = reg.volumes.entry(name.to_string()).or_default();
+                    if let Some(owner) = &state.exclusive_owner {
+                        return Err(StoreError::VolumeConflict {
+                            name: name.to_string(),
+                            reason: format!("exclusively mounted by {owner}"),
+                        });
+                    }
+                    state.readonly_count += 1;
+                }
+                let file_lock = match OsFileLock::try_lock_shared(&lock_path) {
+                    Ok(fl) => fl,
+                    Err(e) => {
+                        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(state) = reg.volumes.get_mut(name) {
+                            state.readonly_count = state.readonly_count.saturating_sub(1);
+                        }
+                        return Err(StoreError::VolumeConflict {
+                            name: name.to_string(),
+                            reason: format!("failed to acquire shared file lock: {e}"),
+                        });
+                    }
+                };
+                let baseline_path = vol_dir.join(&meta.baseline_file);
+                let attachment = build_volume_attachment(
+                    name,
+                    baseline_path,
+                    DiskFormat::Raw,
+                    None,
+                    meta.size_bytes,
+                    num_queues,
+                    cache_policy,
+                    true,
+                    false,
+                );
+                Ok(VolumeLease {
+                    volume_name: name.to_string(),
+                    vm_id: vm_id.to_string(),
+                    mode,
+                    attachment,
+                    registry: Arc::clone(&self.registry),
+                    file_lock: Some(file_lock),
+                    cow_session: None,
+                    released: false,
+                })
+            }
+            VolumeMountMode::SharedCow => {
+                // Hold shared OS lock briefly while cloning the frozen baseline.
+                let _snap_guard = OsFileLock::try_lock_shared(&lock_path).map_err(|e| {
+                    StoreError::VolumeConflict {
+                        name: name.to_string(),
+                        reason: format!("volume locked by exclusive writer: {e}"),
+                    }
+                })?;
+                meta = read_metadata(&vol_dir, name)?;
+                let base_generation = meta.generation;
+                let base_path = vol_dir.join(&meta.baseline_file);
+
+                {
+                    let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = reg.volumes.entry(name.to_string()).or_default();
+                    if let Some(owner) = &state.exclusive_owner {
+                        return Err(StoreError::VolumeConflict {
+                            name: name.to_string(),
+                            reason: format!("exclusively mounted by {owner}"),
+                        });
+                    }
+                    state.cow_sessions += 1;
+                    *state.generation_refs.entry(base_generation).or_insert(0) += 1;
+                }
+
+                let gen_hold = GenerationHold {
+                    registry: Arc::clone(&self.registry),
+                    volume_name: name.to_string(),
+                    volume_dir: vol_dir.clone(),
+                    generation: base_generation,
+                    active: true,
+                };
+
+                let session_id = Uuid::new_v4().simple().to_string();
+                let safe_vm = sanitize_filename_token(vm_id);
+                let cow_dir = vol_dir.join("cow");
+                fs::create_dir_all(&cow_dir).map_err(|e| StoreError::io_path(&cow_dir, e))?;
+                let overlay_raw = cow_dir.join(format!("{safe_vm}-{session_id}.raw"));
+
+                let (overlay_path, format, backing_path, reflink_used) =
+                    match clone_reflink_only(&base_path, &overlay_raw) {
+                        Ok(_) => {
+                            unseal_writable(&overlay_raw)?;
+                            (overlay_raw, DiskFormat::Raw, None, true)
+                        }
+                        Err(StoreError::ReflinkUnsupported { .. }) => {
+                            let _ = fs::remove_file(&overlay_raw);
+                            // Ensure immutable backing file for qcow2 CoW overlay.
+                            let immutable_base = ensure_immutable_generation(
+                                &vol_dir,
+                                &mut meta,
+                                &base_path,
+                            )?;
+                            let overlay_qcow2 =
+                                cow_dir.join(format!("{safe_vm}-{session_id}.qcow2"));
+                            create_qcow2_overlay(
+                                &immutable_base,
+                                &overlay_qcow2,
+                                Some(meta.size_bytes),
+                            )?;
+                            (
+                                overlay_qcow2,
+                                DiskFormat::Qcow2,
+                                Some(immutable_base),
+                                false,
+                            )
+                        }
+                        Err(e) => return Err(e),
+                    };
+
+                let attachment = build_volume_attachment(
+                    name,
+                    overlay_path.clone(),
+                    format,
+                    backing_path.clone(),
+                    meta.size_bytes,
+                    num_queues,
+                    DiskCachePolicy::EphemeralUnsafe,
+                    false,
+                    reflink_used,
+                );
+                let session = VolumeCowSession {
+                    volume_name: name.to_string(),
+                    vm_id: vm_id.to_string(),
+                    session_id,
+                    base_generation,
+                    base_path: backing_path.unwrap_or(base_path),
+                    overlay_path,
+                    format,
+                    reflink_used,
+                    attachment: attachment.clone(),
+                    gen_hold: Some(gen_hold),
+                    keep_overlay_on_drop: false,
+                };
+                Ok(VolumeLease {
+                    volume_name: name.to_string(),
+                    vm_id: vm_id.to_string(),
+                    mode,
+                    attachment,
+                    registry: Arc::clone(&self.registry),
+                    file_lock: None,
+                    cow_session: Some(session),
+                    released: false,
+                })
+            }
+        }
+    }
+
+    /// Atomically promote a finished `SharedCow` session into the next immutable baseline generation.
+    /// Fails with `StoreError::VolumeConflict` if another writer advanced the generation meanwhile.
+    pub fn commit_cow_session(&self, mut session: VolumeCowSession) -> StoreResult<VolumeMetadata> {
+        validate_volume_name(&session.volume_name)?;
+        let vol_dir = self.volume_dir(&session.volume_name);
+        let lock_path = vol_dir.join(".volume.lock");
+
+        {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = reg.volumes.get(&session.volume_name) {
+                if let Some(owner) = &state.exclusive_owner {
+                    return Err(StoreError::VolumeConflict {
+                        name: session.volume_name.clone(),
+                        reason: format!("exclusive writer {owner} is active"),
+                    });
+                }
+                if state.readonly_count > 0 {
+                    return Err(StoreError::VolumeConflict {
+                        name: session.volume_name.clone(),
+                        reason: "read-only mounts are active".to_string(),
+                    });
+                }
+            }
+        }
+
+        let _lock = OsFileLock::try_lock_exclusive(&lock_path).map_err(|e| {
+            StoreError::VolumeConflict {
+                name: session.volume_name.clone(),
+                reason: format!("failed to acquire lock for CoW commit: {e}"),
+            }
+        })?;
+
+        let mut meta = read_metadata(&vol_dir, &session.volume_name)?;
+        if meta.generation != session.base_generation {
+            return Err(StoreError::VolumeConflict {
+                name: session.volume_name.clone(),
+                reason: format!(
+                    "stale generation: session based on gen {}, current is gen {}",
+                    session.base_generation, meta.generation
+                ),
+            });
+        }
+
+        let new_gen = meta.generation + 1;
+        let gen_dir = vol_dir.join("generations");
+        fs::create_dir_all(&gen_dir).map_err(|e| StoreError::io_path(&gen_dir, e))?;
+        let new_rel = format!("generations/gen-{new_gen}.raw");
+        let new_abs = vol_dir.join(&new_rel);
+
+        match session.format {
+            DiskFormat::Raw => {
+                fs::rename(&session.overlay_path, &new_abs)
+                    .map_err(|e| StoreError::io_path(&new_abs, e))?;
+            }
+            DiskFormat::Qcow2 => {
+                let tmp_raw = gen_dir.join(format!(".gen-{new_gen}.tmp"));
+                if let Err(e) = convert_qcow2_to_raw(&session.overlay_path, &tmp_raw) {
+                    let _ = fs::remove_file(&tmp_raw);
+                    return Err(e);
+                }
+                if let Err(e) = fs::rename(&tmp_raw, &new_abs) {
+                    let _ = fs::remove_file(&tmp_raw);
+                    return Err(StoreError::io_path(&new_abs, e));
+                }
+                let _ = fs::remove_file(&session.overlay_path);
+            }
+        }
+
+        seal_readonly_base(&new_abs)?;
+        meta.generation = new_gen;
+        meta.baseline_file = new_rel;
+        meta.updated_at_unix = now_unix_secs();
+        write_metadata(&vol_dir, &meta)?;
+
+        // Session overlay has been promoted; prevent Drop from deleting it.
+        session.keep_overlay_on_drop = true;
+        session.gen_hold.take();
+
+        // Garbage-collect unreferenced old generations.
+        let active_gens = {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.volumes
+                .get(&session.volume_name)
+                .map(|s| s.generation_refs.keys().copied().collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let _ = gc_old_generations(&vol_dir, &active_gens);
+
+        Ok(meta)
+    }
+
+    pub fn discard_cow_session(&self, mut session: VolumeCowSession) -> StoreResult<()> {
+        session.keep_overlay_on_drop = false;
+        drop(session);
+        Ok(())
+    }
+
+    pub fn remove_volume(&self, name: &str, force: bool) -> StoreResult<()> {
+        validate_volume_name(name)?;
+        let vol_dir = self.volume_dir(name);
+        if !vol_dir.exists() {
+            return Err(StoreError::VolumeNotFound {
+                name: name.to_string(),
+            });
+        }
+        if !force {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = reg.volumes.get(name)
+                && (state.exclusive_owner.is_some()
+                    || state.readonly_count > 0
+                    || state.cow_sessions > 0)
+            {
+                return Err(StoreError::VolumeConflict {
+                    name: name.to_string(),
+                    reason: "volume is currently mounted".to_string(),
+                });
+            }
+        }
+        // Unseal immutable generation files before recursive removal (required on Windows).
+        let gen_dir = vol_dir.join("generations");
+        if gen_dir.is_dir()
+            && let Ok(rd) = fs::read_dir(&gen_dir)
+        {
+            for entry in rd.flatten() {
+                let _ = unseal_writable(&entry.path());
+            }
+        }
+        let raw = vol_dir.join("volume.raw");
+        if raw.exists() {
+            let _ = unseal_writable(&raw);
+        }
+        fs::remove_dir_all(&vol_dir).map_err(|e| StoreError::io_path(&vol_dir, e))?;
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.volumes.remove(name);
+        Ok(())
+    }
+
+    pub fn prune_volumes(&self) -> StoreResult<Vec<String>> {
+        let infos = self.list_volumes()?;
+        let mut removed = Vec::new();
+        for info in infos {
+            let in_use = info.active_exclusive_owner.is_some()
+                || info.active_readonly_count > 0
+                || info.active_cow_sessions > 0;
+            if !in_use {
+                self.remove_volume(&info.metadata.name, false)?;
+                removed.push(info.metadata.name);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Punch zero holes in the volume's current baseline image to reclaim physical disk space.
+    pub fn reclaim_volume(&self, name: &str) -> StoreResult<PunchStats> {
+        validate_volume_name(name)?;
+        let vol_dir = self.volume_dir(name);
+        let meta = read_metadata(&vol_dir, name)?;
+        {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = reg.volumes.get(name)
+                && let Some(owner) = &state.exclusive_owner
+            {
+                return Err(StoreError::VolumeConflict {
+                    name: name.to_string(),
+                    reason: format!("cannot reclaim while exclusively mounted by {owner}"),
+                });
+            }
+        }
+        let lock_path = vol_dir.join(".volume.lock");
+        let _lock = OsFileLock::try_lock_exclusive(&lock_path).map_err(|e| {
+            StoreError::VolumeConflict {
+                name: name.to_string(),
+                reason: format!("cannot reclaim locked volume: {e}"),
+            }
+        })?;
+        let baseline_path = vol_dir.join(&meta.baseline_file);
+        let was_readonly = fs::metadata(&baseline_path)
+            .map_err(|e| StoreError::io_path(&baseline_path, e))?
+            .permissions()
+            .readonly();
+        if was_readonly {
+            unseal_writable(&baseline_path)?;
+        }
+        let res = punch_zero_holes(&baseline_path);
+        if was_readonly {
+            let _ = seal_readonly_base(&baseline_path);
+        }
+        res
+    }
+
+    fn volume_dir(&self, name: &str) -> PathBuf {
+        self.volumes_dir.join(name)
+    }
+
+    fn build_info(&self, meta: &VolumeMetadata) -> StoreResult<VolumeInfo> {
+        let vol_dir = self.volume_dir(&meta.name);
+        let path = vol_dir.join(&meta.baseline_file);
+        let alloc = if path.exists() {
+            allocated_bytes(&path)?
+        } else {
+            0
+        };
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let (active_exclusive_owner, active_readonly_count, active_cow_sessions) =
+            match reg.volumes.get(&meta.name) {
+                Some(s) => (
+                    s.exclusive_owner.clone(),
+                    s.readonly_count,
+                    s.cow_sessions,
+                ),
+                None => (None, 0, 0),
+            };
+        Ok(VolumeInfo {
+            metadata: meta.clone(),
+            path,
+            allocated_bytes: alloc,
+            active_exclusive_owner,
+            active_readonly_count,
+            active_cow_sessions,
+        })
+    }
+}
+
+pub fn validate_volume_name(name: &str) -> StoreResult<()> {
+    if name.is_empty() {
+        return Err(StoreError::InvalidVolumeName {
+            name: name.to_string(),
+            reason: "name cannot be empty".to_string(),
+        });
+    }
+    if name.len() > 128 {
+        return Err(StoreError::InvalidVolumeName {
+            name: name.to_string(),
+            reason: "name exceeds 128 bytes".to_string(),
+        });
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap();
+    if !first.is_ascii_alphanumeric() {
+        return Err(StoreError::InvalidVolumeName {
+            name: name.to_string(),
+            reason: "must start with an ASCII letter or digit".to_string(),
+        });
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+        return Err(StoreError::InvalidVolumeName {
+            name: name.to_string(),
+            reason: "contains invalid characters (allowed: [a-zA-Z0-9_.-])".to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub fn parse_size_bytes(spec: &str) -> StoreResult<u64> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidSizeSpec {
+            spec: spec.to_string(),
+            reason: "empty string".to_string(),
+        });
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let num_part = &trimmed[..split_idx];
+    let unit_part = trimmed[split_idx..].trim().to_ascii_lowercase();
+    let value: u64 = num_part.parse().map_err(|e| StoreError::InvalidSizeSpec {
+        spec: spec.to_string(),
+        reason: format!("invalid number: {e}"),
+    })?;
+    let mult: u64 = match unit_part.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "ki" | "kib" => 1024,
+        "m" | "mb" | "mi" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gi" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "ti" | "tib" => 1024 * 1024 * 1024 * 1024,
+        other => {
+            return Err(StoreError::InvalidSizeSpec {
+                spec: spec.to_string(),
+                reason: format!("unknown unit {other:?}"),
+            });
+        }
+    };
+    value.checked_mul(mult).ok_or_else(|| StoreError::InvalidSizeSpec {
+        spec: spec.to_string(),
+        reason: "integer overflow".to_string(),
+    })
+}
+
+fn ensure_immutable_generation(
+    vol_dir: &Path,
+    meta: &mut VolumeMetadata,
+    base_path: &Path,
+) -> StoreResult<PathBuf> {
+    let rel = format!("generations/gen-{}.raw", meta.generation);
+    let target = vol_dir.join(&rel);
+    if target.exists() {
+        return Ok(target);
+    }
+    if base_path == target {
+        return Ok(target);
+    }
+    fs::create_dir_all(vol_dir.join("generations"))
+        .map_err(|e| StoreError::io_path(vol_dir.join("generations"), e))?;
+    // Move or copy into immutable snapshot path so qcow2 backing stays frozen.
+    crate::reflink::clone_or_fallback(base_path, &target)?;
+    seal_readonly_base(&target)?;
+    meta.baseline_file = rel;
+    meta.updated_at_unix = now_unix_secs();
+    write_metadata(vol_dir, meta)?;
+    Ok(target)
+}
+
+fn gc_old_generations(vol_dir: &Path, active_gens: &[u64]) -> StoreResult<()> {
+    let meta_path = vol_dir.join("meta.json");
+    if !meta_path.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&meta_path).map_err(|e| StoreError::io_path(&meta_path, e))?;
+    let meta: VolumeMetadata = serde_json::from_str(&raw)?;
+    let keep_file = meta
+        .baseline_file
+        .strip_prefix("generations/")
+        .map(str::to_string);
+    let gen_dir = vol_dir.join("generations");
+    if !gen_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&gen_dir).map_err(|e| StoreError::io_path(&gen_dir, e))? {
+        let entry = entry.map_err(|e| StoreError::io_path(&gen_dir, e))?;
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if keep_file.as_deref() == Some(fname.as_str()) {
+            continue;
+        }
+        if let Some(num_str) = fname
+            .strip_prefix("gen-")
+            .and_then(|s| s.strip_suffix(".raw"))
+            && let Ok(gen_num) = num_str.parse::<u64>()
+            && !active_gens.contains(&gen_num)
+        {
+            let path = entry.path();
+            let _ = unseal_writable(&path);
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
+fn maybe_format_volume(raw_path: &Path, fs_type: VolumeFsType) -> StoreResult<(bool, Option<String>)> {
+    match fs_type {
+        VolumeFsType::Ext4 | VolumeFsType::Ext4FastCache => {
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(mkfs) = find_tool("mkfs.ext4") {
+                    let mut cmd = Command::new(mkfs);
+                    cmd.arg("-F");
+                    if matches!(fs_type, VolumeFsType::Ext4FastCache) {
+                        cmd.arg("-O").arg("^has_journal,fast_commit");
+                    }
+                    cmd.arg("-m").arg("0").arg("-E").arg("lazy_itable_init=1").arg(raw_path);
+                    let output = cmd.output().map_err(|e| StoreError::ToolFailed {
+                        tool: "mkfs.ext4".to_string(),
+                        detail: e.to_string(),
+                    })?;
+                    if !output.status.success() {
+                        return Err(StoreError::ToolFailed {
+                            tool: "mkfs.ext4".to_string(),
+                            detail: format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&output.stderr).trim(),
+                                String::from_utf8_lossy(&output.stdout).trim()
+                            ),
+                        });
+                    }
+                    return Ok((true, Some("formatted with mkfs.ext4 on host".to_string())));
+                }
+                Ok((false, Some("mkfs.ext4 not found; defer format to guest".to_string())))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = raw_path;
+                Ok((false, Some("ext4 host formatting only runs on Linux; defer to guest".to_string())))
+            }
+        }
+        VolumeFsType::Ntfs => Ok((
+            false,
+            Some("NTFS formatting deferred to guest OS".to_string()),
+        )),
+        VolumeFsType::Apfs => Ok((
+            false,
+            Some("APFS formatting deferred to guest OS".to_string()),
+        )),
+        VolumeFsType::Raw => Ok((false, None)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn find_tool(name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn sanitize_filename_token(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        out.push_str("vm");
+    }
+    out.truncate(32);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_volume_attachment(
+    vol_name: &str,
+    path: PathBuf,
+    format: DiskFormat,
+    backing_path: Option<PathBuf>,
+    virtual_size_bytes: u64,
+    num_queues: u32,
+    cache_policy: DiskCachePolicy,
+    readonly: bool,
+    reflink_used: bool,
+) -> DiskAttachment {
+    let cache_config = DiskCacheConfig::for_target(is_block_device(&path), cache_policy);
+    DiskAttachment {
+        path,
+        format,
+        backing_path,
+        virtual_size_bytes,
+        iothread_id: VOLUME_IOTHREAD_ID.to_string(),
+        num_queues,
+        queue_size: DEFAULT_QUEUE_SIZE,
+        aio: cache_config.aio,
+        cache_policy,
+        cache_config,
+        readonly,
+        serial: format!("oskit-vol-{vol_name}"),
+        write_cache: !readonly,
+        reflink_used,
+    }
+}
+
+fn write_metadata(vol_dir: &Path, meta: &VolumeMetadata) -> StoreResult<()> {
+    let target = vol_dir.join("meta.json");
+    let tmp = vol_dir.join(format!(".meta.{}.tmp", Uuid::new_v4().simple()));
+    let json = serde_json::to_vec_pretty(meta)?;
+    fs::write(&tmp, json).map_err(|e| StoreError::io_path(&tmp, e))?;
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::io_path(&target, e));
+    }
+    Ok(())
+}
+
+fn read_metadata(vol_dir: &Path, name: &str) -> StoreResult<VolumeMetadata> {
+    let path = vol_dir.join("meta.json");
+    if !path.is_file() {
+        return Err(StoreError::VolumeNotFound {
+            name: name.to_string(),
+        });
+    }
+    let data = fs::read_to_string(&path).map_err(|e| StoreError::io_path(&path, e))?;
+    let meta: VolumeMetadata = serde_json::from_str(&data)?;
+    Ok(meta)
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+struct OsFileLock {
+    _file: File,
+}
+
+impl OsFileLock {
+    #[cfg(unix)]
+    fn try_lock_exclusive(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { _file: file })
+    }
+
+    #[cfg(unix)]
+    fn try_lock_shared(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { _file: file })
+    }
+
+    #[cfg(windows)]
+    fn try_lock_exclusive(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as _,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { _file: file })
+    }
+
+    #[cfg(windows)]
+    fn try_lock_shared(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as _,
+                LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { _file: file })
+    }
+}

@@ -1,0 +1,24 @@
+# Official OSKit Windows 11 MSVC CI Runner Base Image Recipe
+# Intended for private/internal OCI registries after bootstrapping from an authorized ISO.
+
+ARG WIN_TAG=11
+FROM local-registry:5000/oskit/windows:${WIN_TAG}
+
+RESOURCES cpus=4 memory=8G disk=80G
+
+LABEL org.opencontainers.image.title="OSKit Windows 11 MSVC CI" \
+      io.oskit.template="windows/msvc-ci"
+
+RUN powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \
+    "New-Item -ItemType Directory -Force -Path C:\workspace, C:\cache\cargo, C:\cache\rustup | Out-Null; \
+     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+     Write-Host 'Install Visual Studio Build Tools, Git, and Rust toolchain via winget/offline bundle'"
+
+ENV CARGO_HOME=C:\cache\cargo \
+    RUSTUP_HOME=C:\cache\rustup
+
+WORKDIR C:\workspace
+VOLUME ["C:\\cache", "C:\\workspace"]
+ENTRYPOINT ["pwsh.exe", "-NoLogo", "-Command"]
+
+WARMUP SNAPSHOT

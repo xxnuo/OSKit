@@ -1,0 +1,37 @@
+# Official OSKit Ubuntu 24.04 CI Runner Base Image Recipe
+# Supports linux/amd64 and linux/arm64 via multi-arch base image selection.
+
+ARG UBUNTU_TAG=24.04
+FROM ghcr.io/oskit/ubuntu:${UBUNTU_TAG}
+
+RESOURCES cpus=4 memory=8G disk=80G
+
+LABEL org.opencontainers.image.title="OSKit Ubuntu 24.04 CI" \
+      org.opencontainers.image.description="Minimal Ubuntu 24.04 VM tuned for CI runners and fast warm snapshots" \
+      io.oskit.template="linux/ubuntu-ci"
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        jq \
+        build-essential \
+        pkg-config \
+        libssl-dev \
+        unzip \
+        xz-utils \
+        zstd && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+
+ENV CARGO_HOME=/cache/cargo \
+    RUSTUP_HOME=/cache/rustup \
+    DEBIAN_FRONTEND=noninteractive \
+    PATH=/cache/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+WORKDIR /workspace
+VOLUME ["/cache", "/workspace"]
+ENTRYPOINT ["/bin/bash", "-lc"]
+
+WARMUP SNAPSHOT
