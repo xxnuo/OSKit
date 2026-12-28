@@ -1,0 +1,797 @@
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use oskit_store::DiskAttachment;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf as TcpReadHalf, OwnedWriteHalf as TcpWriteHalf};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+#[cfg(unix)]
+use tokio::net::unix::{OwnedReadHalf as UnixReadHalf, OwnedWriteHalf as UnixWriteHalf};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
+use tracing::{debug, trace};
+
+use crate::args::{QmpEndpoint, slot_node_name, slot_null_node_name};
+
+const DEFAULT_MIGRATE_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Error)]
+pub enum QmpError {
+    #[error("QMP I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("QMP JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("QMP command failed ({class}): {desc}")]
+    Command { class: String, desc: String },
+
+    #[error("QMP protocol error: {0}")]
+    Protocol(String),
+
+    #[error("QMP operation timed out: {0}")]
+    Timeout(String),
+
+    #[error("QMP migration failed: {0}")]
+    MigrationFailed(String),
+
+    #[error("QMP connection closed")]
+    Closed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QmpVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub micro: u32,
+    #[serde(default)]
+    pub package: String,
+}
+
+impl std::fmt::Display for QmpVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.micro)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QmpStatus {
+    pub running: bool,
+    pub status: String,
+    #[serde(default)]
+    pub singlestep: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QmpEvent {
+    Shutdown {
+        guest: bool,
+        reason: Option<String>,
+    },
+    Stop,
+    Resume,
+    Migration {
+        status: String,
+    },
+    Other {
+        event: String,
+        data: Value,
+    },
+}
+
+enum QmpReadHalf {
+    Tcp(TcpReadHalf),
+    #[cfg(unix)]
+    Unix(UnixReadHalf),
+}
+
+impl AsyncRead for QmpReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(r) => Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+enum QmpWriteHalf {
+    Tcp(TcpWriteHalf),
+    #[cfg(unix)]
+    Unix(UnixWriteHalf),
+}
+
+impl AsyncWrite for QmpWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(w) => Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(w) => Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(w) => Pin::new(w).poll_shutdown(cx),
+        }
+    }
+}
+
+type PendingReply = oneshot::Sender<Result<Value, QmpError>>;
+type PendingQueue = Mutex<VecDeque<(u64, PendingReply)>>;
+
+/// Asynchronous QMP client with automatic `qmp_capabilities` negotiation and
+/// broadcast event dispatch (`SHUTDOWN`, `STOP`, `RESUME`, `MIGRATION`).
+pub struct QmpClient {
+    version: QmpVersion,
+    next_id: AtomicU64,
+    closed: Arc<AtomicBool>,
+    writer: Arc<AsyncMutex<QmpWriteHalf>>,
+    pending: Arc<PendingQueue>,
+    events_tx: broadcast::Sender<QmpEvent>,
+}
+
+impl std::fmt::Debug for QmpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QmpClient")
+            .field("version", &self.version)
+            .field("closed", &self.closed.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl QmpClient {
+    pub async fn connect_endpoint(
+        endpoint: &QmpEndpoint,
+        timeout: Duration,
+    ) -> Result<Self, QmpError> {
+        match endpoint {
+            QmpEndpoint::Unix(path) => Self::connect_unix(path, timeout).await,
+            QmpEndpoint::Tcp(addr) => Self::connect_tcp(*addr, timeout).await,
+        }
+    }
+
+    /// Connects to a Unix QMP socket (or `tcp:host:port` string) and negotiates `qmp_capabilities`.
+    pub async fn connect_unix(sock_path: &Path, timeout: Duration) -> Result<Self, QmpError> {
+        if let Some(addr_str) = sock_path.to_str().and_then(|s| s.strip_prefix("tcp:")) {
+            let addr: SocketAddr = addr_str.parse().map_err(|e| {
+                QmpError::Protocol(format!("invalid QMP TCP address '{addr_str}': {e}"))
+            })?;
+            return Self::connect_tcp(addr, timeout).await;
+        }
+
+        #[cfg(unix)]
+        {
+            let (_dir_guard, connect_path) = shorten_unix_socket_path(sock_path)?;
+            let start = Instant::now();
+            let stream = loop {
+                match UnixStream::connect(&connect_path).await {
+                    Ok(s) => break s,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        if start.elapsed() >= timeout {
+                            return Err(QmpError::Timeout(format!(
+                                "connecting to QMP socket {} timed out: {e}",
+                                sock_path.display()
+                            )));
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    Err(e) => return Err(QmpError::Io(e)),
+                }
+            };
+            let (rd, wr) = stream.into_split();
+            Self::handshake(
+                QmpReadHalf::Unix(rd),
+                QmpWriteHalf::Unix(wr),
+                timeout,
+                &sock_path.display().to_string(),
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            Err(QmpError::Protocol(format!(
+                "Unix QMP socket '{}' is unsupported on Windows; use QmpEndpoint::Tcp",
+                sock_path.display()
+            )))
+        }
+    }
+
+    /// Connects to a loopback TCP QMP endpoint and negotiates `qmp_capabilities`.
+    pub async fn connect_tcp(addr: SocketAddr, timeout: Duration) -> Result<Self, QmpError> {
+        let start = Instant::now();
+        let stream = loop {
+            match TcpStream::connect(addr).await {
+                Ok(s) => break s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if start.elapsed() >= timeout {
+                        return Err(QmpError::Timeout(format!(
+                            "connecting to QMP TCP {addr} timed out: {e}"
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                Err(e) => return Err(QmpError::Io(e)),
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let (rd, wr) = stream.into_split();
+        Self::handshake(
+            QmpReadHalf::Tcp(rd),
+            QmpWriteHalf::Tcp(wr),
+            timeout,
+            &format!("tcp:{addr}"),
+        )
+        .await
+    }
+
+    async fn handshake(
+        rd: QmpReadHalf,
+        wr: QmpWriteHalf,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Self, QmpError> {
+        let mut reader = BufReader::new(rd);
+        let mut line = String::new();
+        let n = tokio::time::timeout(timeout, reader.read_line(&mut line))
+            .await
+            .map_err(|_| QmpError::Timeout("waiting for QMP greeting".to_string()))??;
+        if n == 0 {
+            return Err(QmpError::Protocol(
+                "QMP socket closed before greeting".to_string(),
+            ));
+        }
+
+        let greeting: Value = serde_json::from_str(&line)?;
+        let qmp_obj = greeting
+            .get("QMP")
+            .ok_or_else(|| QmpError::Protocol(format!("expected QMP greeting, got: {greeting}")))?;
+        let version = parse_qmp_version(qmp_obj);
+
+        let pending: Arc<PendingQueue> = Arc::new(Mutex::new(VecDeque::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (events_tx, _) = broadcast::channel(256);
+
+        let reader_pending = Arc::clone(&pending);
+        let reader_closed = Arc::clone(&closed);
+        let reader_events = events_tx.clone();
+        tokio::spawn(async move {
+            run_qmp_reader(reader, reader_pending, reader_closed, reader_events).await;
+        });
+
+        let client = Self {
+            version,
+            next_id: AtomicU64::new(1),
+            closed,
+            writer: Arc::new(AsyncMutex::new(wr)),
+            pending,
+            events_tx,
+        };
+
+        tokio::time::timeout(timeout, client.execute("qmp_capabilities", None))
+            .await
+            .map_err(|_| QmpError::Timeout("qmp_capabilities timed out".to_string()))??;
+
+        debug!(endpoint = %label, version = %client.version, "QMP handshake complete");
+        Ok(client)
+    }
+
+    pub fn version(&self) -> &QmpVersion {
+        &self.version
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<QmpEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn execute(&self, command: &str, arguments: Option<Value>) -> Result<Value, QmpError> {
+        if self.is_closed() {
+            return Err(QmpError::Closed);
+        }
+        let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = match arguments {
+            Some(args) => json!({ "execute": command, "arguments": args, "id": req_id }),
+            None => json!({ "execute": command, "id": req_id }),
+        };
+        let mut raw = serde_json::to_string(&payload)?;
+        raw.push('\n');
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_closed() {
+                return Err(QmpError::Closed);
+            }
+            guard.push_back((req_id, tx));
+        }
+
+        trace!(id = req_id, command, "sending QMP request");
+        let write_res = {
+            let mut writer = self.writer.lock().await;
+            match writer.write_all(raw.as_bytes()).await {
+                Ok(()) => writer.flush().await,
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(err) = write_res {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(id, _)| *id != req_id);
+            return Err(QmpError::Io(err));
+        }
+
+        rx.await.map_err(|_| QmpError::Closed)?
+    }
+
+    pub async fn stop(&self) -> Result<(), QmpError> {
+        self.execute("stop", None).await?;
+        Ok(())
+    }
+
+    pub async fn cont(&self) -> Result<(), QmpError> {
+        self.execute("cont", None).await?;
+        Ok(())
+    }
+
+    pub async fn system_powerdown(&self) -> Result<(), QmpError> {
+        self.execute("system_powerdown", None).await?;
+        Ok(())
+    }
+
+    pub async fn quit(&self) -> Result<(), QmpError> {
+        match self.execute("quit", None).await {
+            Ok(_) | Err(QmpError::Closed) => Ok(()),
+            Err(QmpError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn query_status(&self) -> Result<QmpStatus, QmpError> {
+        let val = self.execute("query-status", None).await?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    pub async fn query_migrate(&self) -> Result<Value, QmpError> {
+        self.execute("query-migrate", None).await
+    }
+
+    pub async fn set_migration_capabilities(
+        &self,
+        capabilities: &[(&str, bool)],
+    ) -> Result<(), QmpError> {
+        let list: Vec<Value> = capabilities
+            .iter()
+            .map(|(cap, state)| json!({ "capability": cap, "state": state }))
+            .collect();
+        self.execute(
+            "migrate-set-capabilities",
+            Some(json!({ "capabilities": list })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Exports VM device/CPU state to `file:<path>` and waits for completion via QMP
+    /// `MIGRATION` events and `query-migrate` status polling.
+    pub async fn migrate_to_file(&self, path: &Path) -> Result<(), QmpError> {
+        self.migrate_to_file_with_timeout(path, DEFAULT_MIGRATE_TIMEOUT)
+            .await
+    }
+
+    pub async fn migrate_to_file_with_timeout(
+        &self,
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<(), QmpError> {
+        let mut events = self.subscribe_events();
+        let uri = format_file_uri(path);
+        self.execute("migrate", Some(json!({ "uri": uri }))).await?;
+
+        let start = Instant::now();
+        loop {
+            if self.check_outgoing_migration().await? == Some(true) {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                return Err(QmpError::Timeout(format!(
+                    "migrate_to_file({}) timed out after {timeout:?}",
+                    path.display()
+                )));
+            }
+
+            tokio::select! {
+                ev = events.recv() => {
+                    if let Ok(QmpEvent::Migration { status }) = ev {
+                        match status.as_str() {
+                            "completed" => return Ok(()),
+                            "failed" | "cancelled" => {
+                                return Err(QmpError::MigrationFailed(format!(
+                                    "migration ended with status '{status}'"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    }
+
+    async fn check_outgoing_migration(&self) -> Result<Option<bool>, QmpError> {
+        let info = self.query_migrate().await?;
+        match info.get("status").and_then(Value::as_str) {
+            Some("completed") => Ok(Some(true)),
+            Some("failed") | Some("cancelled") => {
+                let desc = info
+                    .get("error-desc")
+                    .and_then(Value::as_str)
+                    .unwrap_or("migration failed");
+                Err(QmpError::MigrationFailed(desc.to_string()))
+            }
+            Some(_) => Ok(Some(false)),
+            None => Ok(None),
+        }
+    }
+
+    /// Restores VM state from `file:<path>` on an `-incoming defer` QEMU instance and waits
+    /// until incoming migration finishes (`postmigrate` / `paused` / `completed`).
+    pub async fn migrate_incoming_file(&self, path: &Path) -> Result<(), QmpError> {
+        self.migrate_incoming_file_with_timeout(path, DEFAULT_MIGRATE_TIMEOUT)
+            .await
+    }
+
+    pub async fn migrate_incoming_file_with_timeout(
+        &self,
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<(), QmpError> {
+        let mut events = self.subscribe_events();
+        let uri = format_file_uri(path);
+        self.execute("migrate-incoming", Some(json!({ "uri": uri })))
+            .await?;
+
+        let start = Instant::now();
+        loop {
+            if self.check_incoming_migration_done().await? {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                return Err(QmpError::Timeout(format!(
+                    "migrate_incoming_file({}) timed out after {timeout:?}",
+                    path.display()
+                )));
+            }
+
+            tokio::select! {
+                ev = events.recv() => {
+                    match ev {
+                        Ok(QmpEvent::Migration { status }) => match status.as_str() {
+                            "completed" => return Ok(()),
+                            "failed" | "cancelled" => {
+                                return Err(QmpError::MigrationFailed(format!(
+                                    "incoming migration ended with status '{status}'"
+                                )));
+                            }
+                            _ => {}
+                        },
+                        Ok(QmpEvent::Stop | QmpEvent::Resume)
+                            if self.check_incoming_migration_done().await? =>
+                        {
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    }
+
+    async fn check_incoming_migration_done(&self) -> Result<bool, QmpError> {
+        if let Ok(info) = self.query_migrate().await {
+            match info.get("status").and_then(Value::as_str) {
+                Some("completed") => return Ok(true),
+                Some("failed") | Some("cancelled") => {
+                    let desc = info
+                        .get("error-desc")
+                        .and_then(Value::as_str)
+                        .unwrap_or("incoming migration failed");
+                    return Err(QmpError::MigrationFailed(desc.to_string()));
+                }
+                _ => {}
+            }
+        }
+        let st = self.query_status().await?;
+        Ok(matches!(
+            st.status.as_str(),
+            "paused" | "postmigrate" | "running"
+        ))
+    }
+
+    pub async fn blockdev_add(&self, spec_json: Value) -> Result<(), QmpError> {
+        self.execute("blockdev-add", Some(spec_json)).await?;
+        Ok(())
+    }
+
+    pub async fn blockdev_reopen(&self, reopen_specs_json: Vec<Value>) -> Result<(), QmpError> {
+        self.execute(
+            "blockdev-reopen",
+            Some(json!({ "options": reopen_specs_json })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn blockdev_del(&self, node_name: &str) -> Result<(), QmpError> {
+        self.execute("blockdev-del", Some(json!({ "node-name": node_name })))
+            .await?;
+        Ok(())
+    }
+
+    /// Hot-swaps a real disk attachment (`raw` or `qcow2`) into pre-attached `slot<N>` via
+    /// `blockdev-add` + `blockdev-reopen`.
+    pub async fn attach_disk_to_slot(
+        &self,
+        slot: usize,
+        disk: &DiskAttachment,
+        target_node: &str,
+    ) -> Result<(), QmpError> {
+        self.blockdev_add(disk.qemu_blockdev_json(target_node))
+            .await?;
+        let slot_node = slot_node_name(slot);
+        if let Err(err) = self
+            .blockdev_reopen(vec![json!({
+                "node-name": slot_node,
+                "driver": "raw",
+                "read-only": disk.readonly,
+                "file": target_node,
+            })])
+            .await
+        {
+            let _ = self.blockdev_del(target_node).await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Reopens `slot<N>` back to its zero-overhead `slot<N>-null` node and optionally deletes
+    /// the previously attached blockdev node.
+    pub async fn detach_slot_to_null(
+        &self,
+        slot: usize,
+        previous_node: Option<&str>,
+    ) -> Result<(), QmpError> {
+        let slot_node = slot_node_name(slot);
+        let null_node = slot_null_node_name(slot);
+        self.blockdev_reopen(vec![json!({
+            "node-name": slot_node,
+            "driver": "raw",
+            "read-only": false,
+            "file": null_node,
+        })])
+        .await?;
+        if let Some(prev) = previous_node {
+            self.blockdev_del(prev).await?;
+        }
+        Ok(())
+    }
+}
+
+fn format_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        format!("file:{}", raw.replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("file:{raw}")
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn shorten_unix_socket_path(
+    sock_path: &Path,
+) -> std::io::Result<(Option<std::fs::File>, std::path::PathBuf)> {
+    let mut normalized = sock_path.to_path_buf();
+    if let (Some(parent), Some(name)) = (sock_path.parent(), sock_path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        normalized = canon_parent.join(name);
+    }
+    #[cfg(target_os = "linux")]
+    if normalized.as_os_str().len() >= 100
+        && let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name())
+    {
+        use std::os::fd::AsRawFd;
+        let dir_file = std::fs::File::open(parent)?;
+        let fd_path = std::path::PathBuf::from(format!(
+            "/proc/self/fd/{}/{}",
+            dir_file.as_raw_fd(),
+            name.to_string_lossy()
+        ));
+        return Ok((Some(dir_file), fd_path));
+    }
+    Ok((None, normalized))
+}
+
+fn parse_qmp_version(qmp_obj: &Value) -> QmpVersion {
+    let qemu = qmp_obj.get("version").and_then(|v| v.get("qemu"));
+    let major = qemu
+        .and_then(|q| q.get("major"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let minor = qemu
+        .and_then(|q| q.get("minor"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let micro = qemu
+        .and_then(|q| q.get("micro"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let package = qmp_obj
+        .get("version")
+        .and_then(|v| v.get("package"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    QmpVersion {
+        major,
+        minor,
+        micro,
+        package,
+    }
+}
+
+fn parse_qmp_event(name: &str, msg: &Value) -> QmpEvent {
+    let data = msg.get("data").cloned().unwrap_or(Value::Null);
+    match name {
+        "SHUTDOWN" => {
+            let guest = data.get("guest").and_then(Value::as_bool).unwrap_or(false);
+            let reason = data
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            QmpEvent::Shutdown { guest, reason }
+        }
+        "STOP" => QmpEvent::Stop,
+        "RESUME" => QmpEvent::Resume,
+        "MIGRATION" => {
+            let status = data
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            QmpEvent::Migration { status }
+        }
+        other => QmpEvent::Other {
+            event: other.to_string(),
+            data,
+        },
+    }
+}
+
+async fn run_qmp_reader(
+    mut reader: BufReader<QmpReadHalf>,
+    pending: Arc<PendingQueue>,
+    closed: Arc<AtomicBool>,
+    events_tx: broadcast::Sender<QmpEvent>,
+) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if let Some(ev_name) = msg.get("event").and_then(Value::as_str) {
+                    let parsed = parse_qmp_event(ev_name, &msg);
+                    trace!(event = ?parsed, "received QMP async event");
+                    let _ = events_tx.send(parsed);
+                    continue;
+                }
+
+                let resp_id = msg.get("id").and_then(Value::as_u64);
+                let reply = if let Some(err_obj) = msg.get("error") {
+                    let class = err_obj
+                        .get("class")
+                        .and_then(Value::as_str)
+                        .unwrap_or("GenericError")
+                        .to_string();
+                    let desc = err_obj
+                        .get("desc")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown QMP error")
+                        .to_string();
+                    Err(QmpError::Command { class, desc })
+                } else if let Some(ret) = msg.get("return") {
+                    Ok(ret.clone())
+                } else {
+                    Err(QmpError::Protocol(format!(
+                        "unexpected QMP frame: {trimmed}"
+                    )))
+                };
+
+                let waiter = {
+                    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(target_id) = resp_id
+                        && let Some(pos) = guard.iter().position(|(id, _)| *id == target_id)
+                    {
+                        guard.remove(pos).map(|(_, tx)| tx)
+                    } else {
+                        guard.pop_front().map(|(_, tx)| tx)
+                    }
+                };
+                if let Some(tx) = waiter {
+                    let _ = tx.send(reply);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    closed.store(true, Ordering::Release);
+    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some((_, tx)) = guard.pop_front() {
+        let _ = tx.send(Err(QmpError::Closed));
+    }
+}

@@ -1,0 +1,563 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use oskit_net::{TapVhostAvailability, detect_tap_vhost};
+use oskit_store::probe_io_uring_1sqe;
+use serde::{Deserialize, Serialize};
+
+use crate::platform::{Arch, HostPlatform, PlatformError};
+use crate::vz_macos::AppleVzMacDriver;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QemuBinarySource {
+    EnvRuntimeDir,
+    UserRuntimeDir,
+    WorkspaceTmpRuntime,
+    PathOskitQemu,
+    SystemQemuFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedQemuBinary {
+    pub path: PathBuf,
+    pub source: QemuBinarySource,
+    pub is_customized: bool,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UefiFirmwarePair {
+    pub code: PathBuf,
+    pub vars_template: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QemuRuntimePaths {
+    pub qemu_x86_64: Option<ResolvedQemuBinary>,
+    pub qemu_aarch64: Option<ResolvedQemuBinary>,
+    pub uefi_x86_64: Option<UefiFirmwarePair>,
+    pub uefi_aarch64: Option<UefiFirmwarePair>,
+    pub share_dir: Option<PathBuf>,
+    searched_bins: Vec<String>,
+    searched_firmware: Vec<String>,
+}
+
+impl QemuRuntimePaths {
+    /// Discovers customized `oskit-qemu-*` (or fallback `qemu-system-*`) binaries and UEFI
+    /// firmware in strict priority order:
+    /// 1. `OSKIT_RUNTIME_DIR`
+    /// 2. `~/.oskit/runtime/bin/oskit-qemu-{x86_64,aarch64}[.exe]`
+    /// 3. Workspace `.tmp/runtime/bin/oskit-qemu-*`
+    /// 4. System `PATH` `oskit-qemu-*`
+    /// 5. Fallback system `qemu-system-{x86_64,aarch64}[.exe]`
+    pub fn discover() -> Self {
+        let cwd = env::current_dir().ok();
+        Self::discover_with_options(
+            env::var_os("OSKIT_RUNTIME_DIR").map(PathBuf::from).as_deref(),
+            home_dir().as_deref(),
+            cwd.as_deref(),
+            env::var_os("PATH").as_deref(),
+            true,
+        )
+    }
+
+    /// Testable discovery entry point with explicit directory overrides.
+    pub fn discover_with_options(
+        env_runtime_dir: Option<&Path>,
+        user_home: Option<&Path>,
+        workspace_dir: Option<&Path>,
+        path_var: Option<&std::ffi::OsStr>,
+        include_system_fallbacks: bool,
+    ) -> Self {
+        let mut searched_bins = Vec::new();
+        let qemu_x86_64 = discover_arch_binary(
+            Arch::Amd64,
+            env_runtime_dir,
+            user_home,
+            workspace_dir,
+            path_var,
+            include_system_fallbacks,
+            &mut searched_bins,
+        );
+        let qemu_aarch64 = discover_arch_binary(
+            Arch::Arm64,
+            env_runtime_dir,
+            user_home,
+            workspace_dir,
+            path_var,
+            include_system_fallbacks,
+            &mut searched_bins,
+        );
+
+        let mut fw_dirs = Vec::new();
+        if let Some(rt) = env_runtime_dir {
+            push_runtime_share_dirs(rt, &mut fw_dirs);
+        }
+        if let Some(home) = user_home {
+            push_runtime_share_dirs(&home.join(".oskit").join("runtime"), &mut fw_dirs);
+            push_runtime_share_dirs(
+                &home.join(".oskit").join("runtime").join("current"),
+                &mut fw_dirs,
+            );
+        }
+        if let Some(ws) = workspace_dir {
+            for anc in ws.ancestors().take(4) {
+                let candidate = anc.join(".tmp").join("runtime");
+                if candidate.is_dir() {
+                    push_runtime_share_dirs(&candidate, &mut fw_dirs);
+                }
+            }
+        }
+        for resolved in [&qemu_x86_64, &qemu_aarch64].into_iter().flatten() {
+            if let Some(bin_dir) = resolved.path.parent()
+                && let Some(prefix) = bin_dir.parent()
+            {
+                push_runtime_share_dirs(prefix, &mut fw_dirs);
+            }
+        }
+        if include_system_fallbacks {
+            for sys in system_firmware_dirs() {
+                fw_dirs.push(PathBuf::from(sys));
+            }
+        }
+
+        let mut searched_firmware = Vec::new();
+        let uefi_x86_64 = discover_uefi_pair(Arch::Amd64, &fw_dirs, &mut searched_firmware);
+        let uefi_aarch64 = discover_uefi_pair(Arch::Arm64, &fw_dirs, &mut searched_firmware);
+
+        let has_custom_bin = qemu_x86_64.as_ref().is_some_and(|b| b.is_customized)
+            || qemu_aarch64.as_ref().is_some_and(|b| b.is_customized);
+        let share_dir = if has_custom_bin {
+            fw_dirs.into_iter().find(|d| {
+                d.join("bios-256k.bin").is_file()
+                    || d.join("kvmvapic.bin").is_file()
+                    || d.join("efi-virtio.rom").is_file()
+            })
+        } else {
+            None
+        };
+
+        Self {
+            qemu_x86_64,
+            qemu_aarch64,
+            uefi_x86_64,
+            uefi_aarch64,
+            share_dir,
+            searched_bins,
+            searched_firmware,
+        }
+    }
+
+    pub fn binary_for(&self, arch: Arch) -> Result<&ResolvedQemuBinary, PlatformError> {
+        let slot = match arch {
+            Arch::Amd64 => self.qemu_x86_64.as_ref(),
+            Arch::Arm64 => self.qemu_aarch64.as_ref(),
+        };
+        slot.ok_or_else(|| PlatformError::QemuBinaryNotFound {
+            arch,
+            searched: self.searched_bins.clone(),
+        })
+    }
+
+    pub fn uefi_for(&self, arch: Arch) -> Result<&UefiFirmwarePair, PlatformError> {
+        let slot = match arch {
+            Arch::Amd64 => self.uefi_x86_64.as_ref(),
+            Arch::Arm64 => self.uefi_aarch64.as_ref(),
+        };
+        slot.ok_or_else(|| PlatformError::UefiFirmwareNotFound {
+            arch,
+            searched: self.searched_firmware.clone(),
+        })
+    }
+}
+
+fn exe_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+fn discover_arch_binary(
+    arch: Arch,
+    env_runtime_dir: Option<&Path>,
+    user_home: Option<&Path>,
+    workspace_dir: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    include_system_fallbacks: bool,
+    searched: &mut Vec<String>,
+) -> Option<ResolvedQemuBinary> {
+    let custom_name = exe_name(&format!("oskit-qemu-{}", arch.qemu_suffix()));
+    let system_name = exe_name(&format!("qemu-system-{}", arch.qemu_suffix()));
+
+    // 1. OSKIT_RUNTIME_DIR
+    if let Some(rt) = env_runtime_dir {
+        for cand in [rt.join("bin").join(&custom_name), rt.join(&custom_name)] {
+            if let Some(res) = check_bin(cand, QemuBinarySource::EnvRuntimeDir, true, searched) {
+                return Some(res);
+            }
+        }
+    }
+
+    // 2. ~/.oskit/runtime/bin/oskit-qemu-*
+    if let Some(home) = user_home {
+        for cand in [
+            home.join(".oskit")
+                .join("runtime")
+                .join("bin")
+                .join(&custom_name),
+            home.join(".oskit")
+                .join("runtime")
+                .join("current")
+                .join("bin")
+                .join(&custom_name),
+        ] {
+            if let Some(res) = check_bin(cand, QemuBinarySource::UserRuntimeDir, true, searched) {
+                return Some(res);
+            }
+        }
+    }
+
+    // 3. Workspace .tmp/runtime/bin/oskit-qemu-*
+    if let Some(ws) = workspace_dir {
+        for anc in ws.ancestors().take(4) {
+            let cand = anc
+                .join(".tmp")
+                .join("runtime")
+                .join("bin")
+                .join(&custom_name);
+            if let Some(res) =
+                check_bin(cand, QemuBinarySource::WorkspaceTmpRuntime, true, searched)
+            {
+                return Some(res);
+            }
+        }
+    }
+
+    let path_dirs: Vec<PathBuf> = path_var
+        .map(|v| env::split_paths(v).collect())
+        .unwrap_or_default();
+
+    // 4. System PATH `oskit-qemu-*`
+    for dir in &path_dirs {
+        let cand = dir.join(&custom_name);
+        if let Some(res) = check_bin(cand, QemuBinarySource::PathOskitQemu, true, searched) {
+            return Some(res);
+        }
+    }
+
+    // 5. Fallback system `qemu-system-*`
+    for dir in &path_dirs {
+        let cand = dir.join(&system_name);
+        if let Some(res) = check_bin(cand, QemuBinarySource::SystemQemuFallback, false, searched) {
+            return Some(res);
+        }
+    }
+
+    if include_system_fallbacks {
+        for dir in standard_qemu_bin_dirs() {
+            let cand = Path::new(dir).join(&system_name);
+            if let Some(res) =
+                check_bin(cand, QemuBinarySource::SystemQemuFallback, false, searched)
+            {
+                return Some(res);
+            }
+        }
+    }
+
+    None
+}
+
+fn check_bin(
+    path: PathBuf,
+    source: QemuBinarySource,
+    is_customized: bool,
+    searched: &mut Vec<String>,
+) -> Option<ResolvedQemuBinary> {
+    if is_executable_file(&path) {
+        let version = probe_qemu_version(&path);
+        Some(ResolvedQemuBinary {
+            path,
+            source,
+            is_customized,
+            version,
+        })
+    } else {
+        searched.push(path.display().to_string());
+        None
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn push_runtime_share_dirs(prefix: &Path, out: &mut Vec<PathBuf>) {
+    for rel in [
+        "share/firmware",
+        "firmware",
+        "share/qemu",
+        "share/edk2",
+        "share",
+    ] {
+        let d = prefix.join(rel);
+        if d.is_dir() && !out.contains(&d) {
+            out.push(d);
+        }
+    }
+}
+
+fn standard_qemu_bin_dirs() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &[r"C:\Program Files\qemu", r"C:\Program Files (x86)\qemu"]
+    }
+    #[cfg(not(windows))]
+    {
+        &["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+    }
+}
+
+fn system_firmware_dirs() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &[r"C:\Program Files\qemu\share"]
+    }
+    #[cfg(not(windows))]
+    {
+        &[
+            "/usr/share/edk2/x64",
+            "/usr/share/edk2-ovmf/x64",
+            "/usr/share/OVMF",
+            "/usr/share/OVMF/x64",
+            "/usr/share/edk2/aarch64",
+            "/usr/share/AAVMF",
+            "/usr/share/qemu-efi-aarch64",
+            "/usr/share/qemu",
+            "/opt/homebrew/share/qemu",
+            "/usr/local/share/qemu",
+        ]
+    }
+}
+
+fn discover_uefi_pair(
+    arch: Arch,
+    dirs: &[PathBuf],
+    searched: &mut Vec<String>,
+) -> Option<UefiFirmwarePair> {
+    let candidates: &[(&str, &[&str])] = match arch {
+        Arch::Amd64 => &[
+            (
+                "OVMF_CODE.4m.fd",
+                &["OVMF_VARS.4m.fd", "OVMF_VARS_4M.fd", "OVMF_VARS.fd"],
+            ),
+            (
+                "OVMF_CODE_4M.fd",
+                &["OVMF_VARS_4M.fd", "OVMF_VARS.4m.fd", "OVMF_VARS.fd"],
+            ),
+            ("OVMF_CODE.fd", &["OVMF_VARS.fd", "OVMF_VARS.4m.fd"]),
+            (
+                "edk2-x86_64-code.fd",
+                &["edk2-i386-vars.fd", "OVMF_VARS.fd"],
+            ),
+        ],
+        Arch::Arm64 => &[
+            ("AAVMF_CODE.fd", &["AAVMF_VARS.fd", "QEMU_VARS.fd"]),
+            ("AAVMF_CODE.ms.fd", &["AAVMF_VARS.ms.fd", "AAVMF_VARS.fd"]),
+            ("QEMU_EFI.fd", &["QEMU_VARS.fd", "AAVMF_VARS.fd"]),
+            (
+                "edk2-aarch64-code.fd",
+                &["edk2-arm-vars.fd", "AAVMF_VARS.fd"],
+            ),
+        ],
+    };
+
+    for dir in dirs {
+        for (code_name, vars_names) in candidates {
+            let code_path = dir.join(code_name);
+            if code_path.is_file() {
+                let vars_template = vars_names
+                    .iter()
+                    .map(|v| dir.join(v))
+                    .find(|p| p.is_file());
+                return Some(UefiFirmwarePair {
+                    code: code_path,
+                    vars_template,
+                });
+            }
+            searched.push(code_path.display().to_string());
+        }
+    }
+    None
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Invokes `<qemu_bin> --version` and parses the semantic version string (e.g. `"11.2.0"`).
+pub fn probe_qemu_version(qemu_bin: &Path) -> Option<String> {
+    let output = Command::new(qemu_bin).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_qemu_version_output(&stdout)
+}
+
+pub fn parse_qemu_version_output(stdout: &str) -> Option<String> {
+    let first_line = stdout.lines().next()?.trim();
+    if let Some(rest) = first_line.strip_prefix("QEMU emulator version ") {
+        return rest.split_whitespace().next().map(str::to_string);
+    }
+    first_line
+        .split_whitespace()
+        .find(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_digit()) && tok.contains('.'))
+        .map(str::to_string)
+}
+
+/// Structured host virtualization diagnostic report backing `oskit doctor` and `GET /info`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostCapabilitiesReport {
+    pub host_platform: Option<HostPlatform>,
+    pub host_cpus: u32,
+    pub kvm_available: bool,
+    pub vhost_vsock_available: bool,
+    pub vhost_net_available: bool,
+    pub tap_vhost: TapVhostAvailability,
+    pub io_uring_available: bool,
+    pub whpx_available: bool,
+    pub hvf_available: bool,
+    pub apple_vz_available: bool,
+    pub runtime: QemuRuntimePaths,
+}
+
+impl HostCapabilitiesReport {
+    /// Returns true if native hardware-assisted virtualization is operational on this host.
+    pub fn has_native_hypervisor(&self) -> bool {
+        self.kvm_available || self.whpx_available || self.hvf_available || self.apple_vz_available
+    }
+}
+
+pub fn probe_host_capabilities() -> HostCapabilitiesReport {
+    let host_platform = HostPlatform::current().ok();
+    let host_cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    let runtime = QemuRuntimePaths::discover();
+
+    let kvm_available = probe_dev_rw("/dev/kvm");
+    let vhost_vsock_available = probe_dev_rw("/dev/vhost-vsock");
+    let tap_vhost = detect_tap_vhost();
+    let vhost_net_available = tap_vhost.vhost_net_available || probe_dev_rw("/dev/vhost-net");
+    let io_uring_available = probe_io_uring_1sqe().available;
+    let whpx_available = probe_whpx_available(&runtime);
+    let hvf_available = probe_hvf_available();
+    let apple_vz_available = AppleVzMacDriver::is_supported();
+
+    HostCapabilitiesReport {
+        host_platform,
+        host_cpus,
+        kvm_available,
+        vhost_vsock_available,
+        vhost_net_available,
+        tap_vhost,
+        io_uring_available,
+        whpx_available,
+        hvf_available,
+        apple_vz_available,
+        runtime,
+    }
+}
+
+fn probe_dev_rw(path: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn probe_whpx_available(runtime: &QemuRuntimePaths) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, LoadLibraryW};
+        let dll: Vec<u16> = "WinHvPlatform.dll\0".encode_utf16().collect();
+        let h = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if !h.is_null() {
+            unsafe {
+                FreeLibrary(h);
+            }
+            return true;
+        }
+        let bin = runtime
+            .qemu_x86_64
+            .as_ref()
+            .or(runtime.qemu_aarch64.as_ref());
+        if let Some(resolved) = bin
+            && let Ok(out) = Command::new(&resolved.path).args(["-accel", "help"]).output()
+        {
+            return String::from_utf8_lossy(&out.stdout).contains("whpx");
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = runtime;
+        false
+    }
+}
+
+fn probe_hvf_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        let Ok(name) = CString::new("kern.hv_support") else {
+            return false;
+        };
+        let mut val: i32 = 0;
+        let mut size = std::mem::size_of::<i32>();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut val as *mut i32).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        rc == 0 && val != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}

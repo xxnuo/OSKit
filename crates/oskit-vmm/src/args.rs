@@ -1,0 +1,737 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use oskit_net::NetBackendAttachment;
+use oskit_proto::VIRTIO_SERIAL_NAME;
+use oskit_store::{
+    DEFAULT_QUEUE_SIZE, DEFAULT_VOLUME_SIZE_BYTES, DiskAttachment, ROOT_IOTHREAD_ID,
+    VOLUME_IOTHREAD_ID, VhostUserFsDescriptor, resolve_num_queues,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::error::{VmmError, VmmResult};
+use crate::platform::{AccelBackend, AccelPlan, Arch, GuestPlatform};
+
+/// Number of pre-attached `virtio-blk-pci` hot-swap slots (`slot0..slot15`).
+pub const PREATTACHED_SLOT_COUNT: usize = 16;
+
+// ROT13-encoded 64-byte AppleSMC OSK key (decoded at runtime, never stored in literal plaintext).
+const ROT13_APPLESMC_OSK: &str =
+    "bheuneqjbexolgurfrjbeqfthneqrqcyrnfrqbagfgrny(p)NccyrPbzchgreVap";
+
+pub fn decode_applesmc_osk() -> String {
+    ROT13_APPLESMC_OSK
+        .chars()
+        .map(|c| match c {
+            'a'..='m' | 'A'..='M' => ((c as u8) + 13) as char,
+            'n'..='z' | 'N'..='Z' => ((c as u8) - 13) as char,
+            other => other,
+        })
+        .collect()
+}
+
+pub fn slot_node_name(slot: usize) -> String {
+    format!("slot{slot}")
+}
+
+pub fn slot_null_node_name(slot: usize) -> String {
+    format!("slot{slot}-null")
+}
+
+pub fn slot_init_node_name(slot: usize) -> String {
+    format!("slot{slot}-init")
+}
+
+pub fn slot_device_id(slot: usize) -> String {
+    format!("vblk-slot{slot}")
+}
+
+pub fn slot_serial(slot: usize) -> String {
+    format!("oskit-slot-{slot:02}")
+}
+
+pub const fn slot_iothread_id(slot: usize) -> &'static str {
+    if slot == 0 {
+        ROOT_IOTHREAD_ID
+    } else {
+        VOLUME_IOTHREAD_ID
+    }
+}
+
+/// Escapes commas in filesystem paths for QEMU comma-delimited option values.
+pub fn escape_qemu_path(path: &Path) -> String {
+    path.to_string_lossy().replace(',', ",,")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmGicVersion {
+    #[default]
+    V3,
+    Max,
+}
+
+impl ArmGicVersion {
+    pub const fn as_qemu_str(self) -> &'static str {
+        match self {
+            Self::V3 => "3",
+            Self::Max => "max",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncomingSource {
+    /// `-incoming defer` (paired with QMP `migrate-set-capabilities` + `migrate-incoming`).
+    Defer,
+    /// `-incoming file:<vmstate.bin>`.
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum MemoryBackendMode {
+    /// Cold boot: `-object memory-backend-ram,id=ram0,size=<M>M -machine memory-backend=ram0`.
+    #[default]
+    ColdRam,
+    /// Snapshot capture: `-object memory-backend-file,id=ram0,size=<M>M,mem-path=<staging_ram.bin>,share=on,prealloc=off`.
+    WarmupCapture { staging_ram_path: PathBuf },
+    /// Snapshot CoW restore: `-object memory-backend-file,id=ram0,size=<M>M,mem-path=<0444_ram.bin>,share=off,readonly=on,rom=off`.
+    WarmRestore {
+        readonly_ram_path: PathBuf,
+        incoming: IncomingSource,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreattachedSlotSpec {
+    /// Placeholder `driver=null-co,read-zeroes=on,size=...` backing `slot<N>`.
+    NullCo { size_bytes: u64 },
+    /// Initial backing disk (plus pre-registered `slot<N>-null` of matching size for pre-snapshot reopen).
+    Disk(DiskAttachment),
+}
+
+impl Default for PreattachedSlotSpec {
+    fn default() -> Self {
+        Self::NullCo {
+            size_bytes: DEFAULT_VOLUME_SIZE_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StorageLayout {
+    /// Direct cold-boot attachment without pre-allocated null-co hot-swap slots.
+    Direct {
+        root: Option<DiskAttachment>,
+        volumes: Vec<DiskAttachment>,
+    },
+    /// 16 pre-attached `virtio-blk-pci` slots (`slot0..slot15`, `serial=oskit-slot-00..15`)
+    /// supporting sub-millisecond QMP `blockdev-reopen` after `SharedRam` snapshot restore.
+    PreattachedSlots {
+        slots: Box<[PreattachedSlotSpec; PREATTACHED_SLOT_COUNT]>,
+    },
+}
+
+impl Default for StorageLayout {
+    fn default() -> Self {
+        Self::Direct {
+            root: None,
+            volumes: Vec::new(),
+        }
+    }
+}
+
+impl StorageLayout {
+    pub fn all_null_slots(root_size_bytes: u64) -> Self {
+        let mut slots: [PreattachedSlotSpec; PREATTACHED_SLOT_COUNT] =
+            std::array::from_fn(|_| PreattachedSlotSpec::default());
+        slots[0] = PreattachedSlotSpec::NullCo {
+            size_bytes: root_size_bytes.max(4096),
+        };
+        Self::PreattachedSlots {
+            slots: Box::new(slots),
+        }
+    }
+
+    pub fn warmup_slots(warmup_root: DiskAttachment) -> Self {
+        let mut slots: [PreattachedSlotSpec; PREATTACHED_SLOT_COUNT] =
+            std::array::from_fn(|_| PreattachedSlotSpec::default());
+        slots[0] = PreattachedSlotSpec::Disk(warmup_root);
+        Self::PreattachedSlots {
+            slots: Box::new(slots),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BootConfig {
+    /// Bare / firmware-less start (used for QMP smoke tests or raw incoming tests).
+    #[default]
+    None,
+    /// Linux Direct-Kernel Boot (`-kernel` + optional `-initrd` + `-append`).
+    DirectKernel {
+        kernel: PathBuf,
+        initrd: Option<PathBuf>,
+        cmdline: String,
+    },
+    /// UEFI `pflash` pair (`unit=0` readonly code + `unit=1` per-instance writable vars).
+    Uefi { code: PathBuf, vars: PathBuf },
+}
+
+impl BootConfig {
+    pub fn linux_direct_default(arch: Arch, kernel: PathBuf, initrd: Option<PathBuf>) -> Self {
+        let console = match arch {
+            Arch::Amd64 => "ttyS0",
+            Arch::Arm64 => "ttyAMA0",
+        };
+        Self::DirectKernel {
+            kernel,
+            initrd,
+            cmdline: format!("console={console} root=/dev/vda rw quiet no_timer_check panic=-1"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QmpEndpoint {
+    Unix(PathBuf),
+    Tcp(SocketAddr),
+}
+
+impl QmpEndpoint {
+    pub fn to_qemu_arg(&self) -> String {
+        match self {
+            Self::Unix(path) => format!("unix:{},server=on,wait=off", escape_qemu_path(path)),
+            Self::Tcp(addr) => {
+                format!("tcp:{}:{},server=on,wait=off", addr.ip(), addr.port())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentSerialEndpoint {
+    UnixSocket(PathBuf),
+    NamedPipe(String),
+    Tcp(SocketAddr),
+}
+
+impl AgentSerialEndpoint {
+    pub fn to_chardev_arg(&self, id: &str) -> String {
+        match self {
+            Self::UnixSocket(path) => {
+                format!(
+                    "socket,id={id},path={},server=on,wait=off",
+                    escape_qemu_path(path)
+                )
+            }
+            Self::NamedPipe(pipe) => format!("pipe,id={id},path={pipe}"),
+            Self::Tcp(addr) => format!(
+                "socket,id={id},host={},port={},server=on,wait=off",
+                addr.ip(),
+                addr.port()
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SerialConsole {
+    #[default]
+    Null,
+    File(PathBuf),
+    UnixSocket(PathBuf),
+}
+
+/// Golden-tuned QEMU 11.2 command-line builder aligned with `02-qemu-customization.md`
+/// and `03-storage-and-fastboot.md`.
+#[derive(Debug, Clone)]
+pub struct QemuCommandBuilder {
+    plan: AccelPlan,
+    cpus: u32,
+    memory_mib: u64,
+    memory_mode: MemoryBackendMode,
+    gic_version: ArmGicVersion,
+    storage: StorageLayout,
+    boot: BootConfig,
+    qmp: Option<QmpEndpoint>,
+    agent_serial: Option<AgentSerialEndpoint>,
+    vsock_cid: Option<u32>,
+    networks: Vec<NetBackendAttachment>,
+    vhost_user_fs: Vec<VhostUserFsDescriptor>,
+    serial_console: SerialConsole,
+    share_dir: Option<PathBuf>,
+    start_paused: bool,
+    enable_ramfb: bool,
+    extra_args: Vec<String>,
+}
+
+impl QemuCommandBuilder {
+    pub fn new(plan: AccelPlan, cpus: u32, memory_mib: u64) -> Self {
+        let enable_ramfb = plan.effective_guest == GuestPlatform::WindowsArm64;
+        Self {
+            plan,
+            cpus: cpus.max(1),
+            memory_mib: memory_mib.max(64),
+            memory_mode: MemoryBackendMode::ColdRam,
+            gic_version: ArmGicVersion::V3,
+            storage: StorageLayout::default(),
+            boot: BootConfig::None,
+            qmp: None,
+            agent_serial: None,
+            vsock_cid: None,
+            networks: Vec::new(),
+            vhost_user_fs: Vec::new(),
+            serial_console: SerialConsole::Null,
+            share_dir: None,
+            start_paused: false,
+            enable_ramfb,
+            extra_args: Vec::new(),
+        }
+    }
+
+    pub fn memory_mode(mut self, mode: MemoryBackendMode) -> Self {
+        self.memory_mode = mode;
+        self
+    }
+
+    pub fn gic_version(mut self, version: ArmGicVersion) -> Self {
+        self.gic_version = version;
+        self
+    }
+
+    pub fn storage(mut self, layout: StorageLayout) -> Self {
+        self.storage = layout;
+        self
+    }
+
+    pub fn boot(mut self, boot: BootConfig) -> Self {
+        self.boot = boot;
+        self
+    }
+
+    pub fn qmp(mut self, endpoint: QmpEndpoint) -> Self {
+        self.qmp = Some(endpoint);
+        self
+    }
+
+    pub fn agent_serial(mut self, endpoint: AgentSerialEndpoint) -> Self {
+        self.agent_serial = Some(endpoint);
+        self
+    }
+
+    pub fn vsock_cid(mut self, cid: Option<u32>) -> Self {
+        self.vsock_cid = cid;
+        self
+    }
+
+    pub fn networks(mut self, networks: Vec<NetBackendAttachment>) -> Self {
+        self.networks = networks;
+        self
+    }
+
+    pub fn add_network(mut self, net: NetBackendAttachment) -> Self {
+        self.networks.push(net);
+        self
+    }
+
+    pub fn vhost_user_fs(mut self, mounts: Vec<VhostUserFsDescriptor>) -> Self {
+        self.vhost_user_fs = mounts;
+        self
+    }
+
+    pub fn serial_console(mut self, console: SerialConsole) -> Self {
+        self.serial_console = console;
+        self
+    }
+
+    pub fn share_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.share_dir = dir;
+        self
+    }
+
+    pub fn start_paused(mut self, paused: bool) -> Self {
+        self.start_paused = paused;
+        self
+    }
+
+    pub fn enable_ramfb(mut self, enable: bool) -> Self {
+        self.enable_ramfb = enable;
+        self
+    }
+
+    pub fn extra_args<I, S>(mut self, extra: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extra_args.extend(extra.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn build(&self) -> VmmResult<Vec<String>> {
+        if self.plan.uses_apple_vz() {
+            return Err(VmmError::InvalidConfig(
+                "AccelBackend::AppleVz must be launched via AppleVzMacDriver, not QEMU".to_string(),
+            ));
+        }
+
+        let mut args = Vec::with_capacity(96);
+
+        if let Some(ref dir) = self.share_dir {
+            args.push("-L".to_string());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+
+        // 1. Machine & Accelerator
+        self.append_machine_and_accel(&mut args);
+
+        // 2. CPU & SMP
+        args.push("-cpu".to_string());
+        args.push(self.plan.cpu_arg.clone());
+        args.push("-smp".to_string());
+        args.push(self.cpus.to_string());
+
+        // 3. Guest RAM & MemoryBackend (ColdRam / WarmupCapture / WarmRestore CoW)
+        self.append_memory_backend(&mut args);
+
+        // 4. Headless & Guest-Specific System Devices
+        args.extend([
+            "-display".to_string(),
+            "none".to_string(),
+            "-no-reboot".to_string(),
+            "-rtc".to_string(),
+            "base=utc".to_string(),
+            "-device".to_string(),
+            "virtio-rng-pci".to_string(),
+        ]);
+
+        if self.plan.effective_guest == GuestPlatform::MacosAmd64 {
+            args.extend([
+                "-global".to_string(),
+                "ICH9-LPC.disable_s3=1".to_string(),
+                "-global".to_string(),
+                "ICH9-LPC.disable_s4=1".to_string(),
+                "-smbios".to_string(),
+                "type=2".to_string(),
+                "-device".to_string(),
+                format!("isa-applesmc,osk={}", decode_applesmc_osk()),
+            ]);
+        }
+
+        if self.enable_ramfb || self.plan.effective_guest == GuestPlatform::WindowsArm64 {
+            args.push("-device".to_string());
+            args.push("ramfb".to_string());
+        }
+
+        // 5. Boot Loader (Direct Kernel or UEFI pflash)
+        self.append_boot_args(&mut args);
+
+        // 6. Dedicated IOThreads (`io0` root + `io1` volumes) & Storage Slots
+        self.append_storage_args(&mut args)?;
+
+        // 7. L3 `vhost-user-fs` Host Bind Mounts
+        for (idx, desc) in self.vhost_user_fs.iter().enumerate() {
+            let chardev_id = format!("vfs{idx}");
+            args.push("-chardev".to_string());
+            args.push(format!(
+                "socket,id={chardev_id},path={}",
+                escape_qemu_path(&desc.socket_path)
+            ));
+            args.push("-device".to_string());
+            args.push(desc.qemu_device_arg(&chardev_id));
+        }
+
+        // 8. Virtual Networking
+        if self.networks.is_empty() {
+            args.push("-nic".to_string());
+            args.push("none".to_string());
+        } else {
+            for (idx, net) in self.networks.iter().enumerate() {
+                args.extend(net.qemu_args(&format!("net{idx}")));
+            }
+        }
+
+        // 9. Control-Plane Channels: ALWAYS `virtio-serial-pci` + `virtserialport` when endpoint
+        //    is configured, plus optional Linux `vhost-vsock-pci`.
+        if let Some(ref serial_ep) = self.agent_serial {
+            args.push("-chardev".to_string());
+            args.push(serial_ep.to_chardev_arg("agent0"));
+            args.push("-device".to_string());
+            args.push("virtio-serial-pci,id=vser0".to_string());
+            args.push("-device".to_string());
+            args.push(format!(
+                "virtserialport,bus=vser0.0,chardev=agent0,name={VIRTIO_SERIAL_NAME}"
+            ));
+        }
+
+        if let Some(cid) = self.vsock_cid {
+            if cid <= 2 {
+                return Err(VmmError::InvalidConfig(format!(
+                    "vhost-vsock guest-cid must be >= 3 (got {cid})"
+                )));
+            }
+            args.push("-device".to_string());
+            args.push(format!("vhost-vsock-pci,id=vsock0,guest-cid={cid}"));
+        }
+
+        // 10. Serial Console & QMP
+        match &self.serial_console {
+            SerialConsole::Null => {
+                args.push("-serial".to_string());
+                args.push("null".to_string());
+            }
+            SerialConsole::File(path) => {
+                args.push("-chardev".to_string());
+                args.push(format!("file,id=serial0,path={}", escape_qemu_path(path)));
+                args.push("-serial".to_string());
+                args.push("chardev:serial0".to_string());
+            }
+            SerialConsole::UnixSocket(path) => {
+                args.push("-chardev".to_string());
+                args.push(format!(
+                    "socket,id=serial0,path={},server=on,wait=off",
+                    escape_qemu_path(path)
+                ));
+                args.push("-serial".to_string());
+                args.push("chardev:serial0".to_string());
+            }
+        }
+
+        if let Some(ref qmp) = self.qmp {
+            args.push("-qmp".to_string());
+            args.push(qmp.to_qemu_arg());
+        }
+
+        // 11. Pause & Incoming Restore State
+        // Note: In `WarmRestore` mode we ALWAYS emit `-S` so vCPUs stay paused after
+        // `migrate-incoming` finishes until QMP `blockdev-reopen` swaps in instance disks
+        // and explicitly calls `cont`.
+        let needs_pause =
+            self.start_paused || matches!(self.memory_mode, MemoryBackendMode::WarmRestore { .. });
+        if needs_pause {
+            args.push("-S".to_string());
+        }
+
+        if let MemoryBackendMode::WarmRestore { incoming, .. } = &self.memory_mode {
+            args.push("-incoming".to_string());
+            match incoming {
+                IncomingSource::Defer => args.push("defer".to_string()),
+                IncomingSource::File(path) => {
+                    args.push(format!("file:{}", path.to_string_lossy()))
+                }
+            }
+        }
+
+        args.extend(self.extra_args.iter().cloned());
+        Ok(args)
+    }
+
+    fn append_machine_and_accel(&self, args: &mut Vec<String>) {
+        // QEMU 11.2 forbids combining `-M ...,accel=...` with `-accel ...` on the same command line.
+        // Backends without sub-options (`Kvm`, `Hvf`) embed `accel=` directly in `-M`;
+        // backends with sub-options (`Whpx`, `Mttcg`) emit `-M` without `accel=` followed by `-accel`.
+        let inline_accel = match self.plan.backend {
+            AccelBackend::Kvm => Some("kvm"),
+            AccelBackend::Hvf => Some("hvf"),
+            AccelBackend::Whpx { .. } | AccelBackend::Mttcg { .. } | AccelBackend::AppleVz => None,
+        };
+
+        match self.plan.effective_guest.arch() {
+            Arch::Amd64 => {
+                let mut machine = String::from("q35");
+                if let Some(acc) = inline_accel {
+                    machine.push_str(&format!(",accel={acc}"));
+                }
+                machine.push_str(",kernel-irqchip=split");
+                if matches!(self.plan.backend, AccelBackend::Whpx { .. }) {
+                    machine.push_str(",pic=off,smm=off");
+                }
+                args.push("-M".to_string());
+                args.push(machine);
+            }
+            Arch::Arm64 => {
+                let mut machine = String::from("virt");
+                if let Some(acc) = inline_accel {
+                    machine.push_str(&format!(",accel={acc}"));
+                }
+                machine.push_str(&format!(",gic-version={}", self.gic_version.as_qemu_str()));
+                args.push("-M".to_string());
+                args.push(machine);
+            }
+        }
+
+        if inline_accel.is_none()
+            && let Some(accel_arg) = self.plan.backend.qemu_accel_spec()
+        {
+            args.push("-accel".to_string());
+            args.push(accel_arg);
+        }
+    }
+
+    fn append_memory_backend(&self, args: &mut Vec<String>) {
+        args.push("-m".to_string());
+        args.push(format!("{}M", self.memory_mib));
+
+        args.push("-object".to_string());
+        match &self.memory_mode {
+            MemoryBackendMode::ColdRam => {
+                args.push(format!(
+                    "memory-backend-ram,id=ram0,size={}M",
+                    self.memory_mib
+                ));
+            }
+            MemoryBackendMode::WarmupCapture { staging_ram_path } => {
+                args.push(format!(
+                    "memory-backend-file,id=ram0,size={}M,mem-path={},share=on,prealloc=off",
+                    self.memory_mib,
+                    escape_qemu_path(staging_ram_path)
+                ));
+            }
+            MemoryBackendMode::WarmRestore {
+                readonly_ram_path, ..
+            } => {
+                args.push(format!(
+                    "memory-backend-file,id=ram0,size={}M,mem-path={},share=off,readonly=on,rom=off",
+                    self.memory_mib,
+                    escape_qemu_path(readonly_ram_path)
+                ));
+            }
+        }
+
+        args.push("-machine".to_string());
+        args.push("memory-backend=ram0".to_string());
+    }
+
+    fn append_boot_args(&self, args: &mut Vec<String>) {
+        match &self.boot {
+            BootConfig::None => {}
+            BootConfig::DirectKernel {
+                kernel,
+                initrd,
+                cmdline,
+            } => {
+                args.push("-kernel".to_string());
+                args.push(kernel.to_string_lossy().into_owned());
+                if let Some(initrd_path) = initrd {
+                    args.push("-initrd".to_string());
+                    args.push(initrd_path.to_string_lossy().into_owned());
+                }
+                if !cmdline.is_empty() {
+                    args.push("-append".to_string());
+                    args.push(cmdline.clone());
+                }
+            }
+            BootConfig::Uefi { code, vars } => {
+                args.push("-drive".to_string());
+                args.push(format!(
+                    "if=pflash,format=raw,unit=0,readonly=on,file={}",
+                    escape_qemu_path(code)
+                ));
+                args.push("-drive".to_string());
+                args.push(format!(
+                    "if=pflash,format=raw,unit=1,file={}",
+                    escape_qemu_path(vars)
+                ));
+            }
+        }
+    }
+
+    fn append_storage_args(&self, args: &mut Vec<String>) -> VmmResult<()> {
+        // Always register dedicated IOThreads `io0` (root disk) and `io1` (data/cache volumes).
+        args.push("-object".to_string());
+        args.push(format!("iothread,id={ROOT_IOTHREAD_ID}"));
+        args.push("-object".to_string());
+        args.push(format!("iothread,id={VOLUME_IOTHREAD_ID}"));
+
+        match &self.storage {
+            StorageLayout::Direct { root, volumes } => {
+                if let Some(root_disk) = root {
+                    let node = "drive-root";
+                    let blockdev_str = serde_json::to_string(&root_disk.qemu_blockdev_json(node))
+                        .map_err(|e| VmmError::InvalidConfig(e.to_string()))?;
+                    args.push("-blockdev".to_string());
+                    args.push(blockdev_str);
+                    args.push("-device".to_string());
+                    args.push(format!("{},bootindex=1", root_disk.qemu_device_arg(node)));
+                }
+                for (idx, vol) in volumes.iter().enumerate() {
+                    let node = format!("drive-vol{idx}");
+                    let blockdev_str = serde_json::to_string(&vol.qemu_blockdev_json(&node))
+                        .map_err(|e| VmmError::InvalidConfig(e.to_string()))?;
+                    args.push("-blockdev".to_string());
+                    args.push(blockdev_str);
+                    args.push("-device".to_string());
+                    args.push(vol.qemu_device_arg(&node));
+                }
+            }
+            StorageLayout::PreattachedSlots { slots } => {
+                let num_queues = resolve_num_queues(self.cpus);
+                for (slot_idx, spec) in slots.iter().enumerate() {
+                    let null_node = slot_null_node_name(slot_idx);
+                    let slot_node = slot_node_name(slot_idx);
+                    let dev_id = slot_device_id(slot_idx);
+                    let serial = slot_serial(slot_idx);
+                    let iothread = slot_iothread_id(slot_idx);
+
+                    match spec {
+                        PreattachedSlotSpec::NullCo { size_bytes } => {
+                            let sz = (*size_bytes).max(4096);
+                            args.push("-blockdev".to_string());
+                            args.push(format!(
+                                "driver=null-co,node-name={null_node},read-zeroes=on,size={sz}"
+                            ));
+                            args.push("-blockdev".to_string());
+                            args.push(
+                                json!({
+                                    "driver": "raw",
+                                    "node-name": slot_node,
+                                    "file": null_node,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        PreattachedSlotSpec::Disk(disk) => {
+                            let sz = disk.virtual_size_bytes.max(4096);
+                            let init_node = slot_init_node_name(slot_idx);
+                            // Also pre-register `slot<N>-null` of exact virtual size so pre-snapshot
+                            // `blockdev-reopen` can swap `slot0` cleanly back to `slot0-null`.
+                            args.push("-blockdev".to_string());
+                            args.push(format!(
+                                "driver=null-co,node-name={null_node},read-zeroes=on,size={sz}"
+                            ));
+                            let disk_json = serde_json::to_string(&disk.qemu_blockdev_json(&init_node))
+                                .map_err(|e| VmmError::InvalidConfig(e.to_string()))?;
+                            args.push("-blockdev".to_string());
+                            args.push(disk_json);
+                            args.push("-blockdev".to_string());
+                            args.push(
+                                json!({
+                                    "driver": "raw",
+                                    "node-name": slot_node,
+                                    "read-only": disk.readonly,
+                                    "file": init_node,
+                                })
+                                .to_string(),
+                            );
+                        }
+                    }
+
+                    let boot_suffix = if slot_idx == 0 { ",bootindex=1" } else { "" };
+                    args.push("-device".to_string());
+                    args.push(format!(
+                        "virtio-blk-pci,id={dev_id},drive={slot_node},iothread={iothread},num-queues={num_queues},queue-size={DEFAULT_QUEUE_SIZE},write-cache=on,serial={serial}{boot_suffix}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}

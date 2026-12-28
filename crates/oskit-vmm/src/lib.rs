@@ -1,1 +1,51 @@
-//! OSKit VMM driver layer (QEMU + Apple Virtualization.framework).
+//! OSKit VMM driver layer:
+//! - 6×6 host-guest platform matrix & `AccelPlan` (`Kvm`, `Whpx`, `Hvf`, `AppleVz`, `Mttcg`).
+//! - Customized `oskit-qemu-{x86_64,aarch64}` & UEFI firmware discovery + `probe_host_capabilities()`.
+//! - Golden-tuned `QemuCommandBuilder` (IOThreads `io0`/`io1`, 16 `null-co` hot-swap slots, `SharedRam` CoW).
+//! - Async multiplexed `QmpClient` with event broadcast and `blockdev-reopen`.
+//! - Async multiplexed `AgentClient` with 4 MiB credit-controlled `ExecHandle`, streaming `tar` archives,
+//!   and bidirectional L3 `oskit-fs` (`HostFsServer`) micro-batch bridge.
+//! - Cross-platform `SharedRam` CoW sub-second `SnapshotManager`.
+//! - `darwin-arm64` `AppleVzMacDriver` (`Virtualization.framework`) and unified `VmManager` / `RunningVm`.
+
+pub mod agent_client;
+pub mod args;
+pub mod binary;
+pub mod error;
+pub mod platform;
+pub mod qmp;
+pub mod snapshot;
+pub mod vm;
+pub mod vz_macos;
+
+pub use agent_client::{AgentClient, AgentError, ExecHandle, ExecOutput};
+pub use args::{
+    AgentSerialEndpoint, ArmGicVersion, BootConfig, IncomingSource, MemoryBackendMode,
+    PREATTACHED_SLOT_COUNT, PreattachedSlotSpec, QemuCommandBuilder, QmpEndpoint, SerialConsole,
+    StorageLayout, decode_applesmc_osk, escape_qemu_path, slot_device_id, slot_init_node_name,
+    slot_iothread_id, slot_node_name, slot_null_node_name, slot_serial,
+};
+pub use binary::{
+    HostCapabilitiesReport, QemuBinarySource, QemuRuntimePaths, ResolvedQemuBinary,
+    UefiFirmwarePair, parse_qemu_version_output, probe_host_capabilities, probe_qemu_version,
+};
+pub use error::{VmmError, VmmResult};
+pub use platform::{
+    AccelBackend, AccelPlan, Arch, DEFAULT_MTTCG_TB_SIZE_MIB, GuestOs, GuestPlatform,
+    HYPERV_ENLIGHTENMENTS, HostOs, HostPlatform, MACOS_AMD64_CPU_FEATURES, MTTCG_AMD64_CPU_MODEL,
+    MTTCG_ARM64_CPU_MODEL, MacosArm64Policy, PlatformError,
+};
+pub use qmp::{QmpClient, QmpError, QmpEvent, QmpStatus, QmpVersion};
+pub use snapshot::{
+    AttachedVolumeSpec, RAM_BIN_FILENAME, RestoreSnapshotRequest, RestoreTimings,
+    RestoredVmBundle, SNAPSHOT_DEVICE_LAYOUT_REV, SNAPSHOT_META_FILENAME, SnapshotArtifacts,
+    SnapshotBootRecord, SnapshotError, SnapshotKey, SnapshotManager, SnapshotMetadata,
+    UEFI_VARS_FILENAME, VMSTATE_BIN_FILENAME, WarmupSnapshotRequest, generate_entropy_seed,
+    validate_snapshot_dir,
+};
+pub use vm::{
+    BootKind, HostBindMountAttachment, PersistedVmRecord, RunningVm, StaleCleanupReport,
+    VmManager, VmManagerConfig, VmMetrics, VmSpec, VmState, is_vm_process_alive,
+    read_process_start_token,
+};
+pub use vz_macos::{AppleVzConfig, AppleVzMacDriver, VmmBackendKind};

@@ -1,0 +1,1365 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus as StdExitStatus;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use oskit_net::NetBackendAttachment;
+use oskit_proto::{DEFAULT_VSOCK_PORT, InitInstanceRequest, NetConfig};
+use oskit_store::{
+    BindMountSpec, BindMountTransport, DiskAttachment, HostFsServer, OverlayStrategy,
+    RootDiskManager, RootDiskPrepareOpts, VhostUserFsDescriptor, allocated_bytes, unseal_writable,
+};
+use serde::{Deserialize, Serialize};
+use tokio::process::Child;
+use tracing::{debug, info};
+
+use crate::agent_client::AgentClient;
+use crate::args::{
+    AgentSerialEndpoint, BootConfig, MemoryBackendMode, QemuCommandBuilder, QmpEndpoint,
+    SerialConsole, StorageLayout,
+};
+use crate::binary::{HostCapabilitiesReport, QemuRuntimePaths, probe_host_capabilities};
+use crate::error::{VmmError, VmmResult};
+use crate::platform::{AccelPlan, GuestPlatform, HostPlatform, MacosArm64Policy};
+use crate::qmp::QmpClient;
+use crate::snapshot::{
+    AttachedVolumeSpec, RestoreSnapshotRequest, RestoreTimings, SnapshotKey, SnapshotManager,
+    SnapshotMetadata, WarmupSnapshotRequest, allocate_agent_serial_endpoint,
+    allocate_qmp_endpoint, connect_agent_with_child_check, connect_qmp_with_child_check,
+    format_failure_logs, generate_entropy_seed, now_unix_nanos, spawn_qemu_process,
+};
+use crate::vz_macos::{AppleVzConfig, AppleVzMacDriver, VmmBackendKind};
+
+const PERSISTED_STATE_FILENAME: &str = "vm.state.json";
+const PID_FILENAME: &str = "vm.pid";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootKind {
+    Cold,
+    WarmSnapshot,
+    ColdFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmState {
+    Running,
+    Paused,
+    Stopped,
+}
+
+#[derive(Clone)]
+pub struct HostBindMountAttachment {
+    pub vol_id: u32,
+    pub spec: BindMountSpec,
+    pub server: Arc<HostFsServer>,
+    pub vhost_socket: Option<PathBuf>,
+    pub dax_window_bytes: u64,
+}
+
+impl std::fmt::Debug for HostBindMountAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostBindMountAttachment")
+            .field("vol_id", &self.vol_id)
+            .field("spec", &self.spec)
+            .field("vhost_socket", &self.vhost_socket)
+            .field("dax_window_bytes", &self.dax_window_bytes)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VmSpec {
+    pub vm_id: String,
+    pub image_id: String,
+    pub guest: GuestPlatform,
+    pub macos_arm64_policy: MacosArm64Policy,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub ephemeral: bool,
+    pub base_raw_disk: Option<PathBuf>,
+    pub root_disk_size_bytes: Option<u64>,
+    pub overlay_strategy: OverlayStrategy,
+    pub boot: BootConfig,
+    pub volumes: Vec<AttachedVolumeSpec>,
+    pub bind_mounts: Vec<HostBindMountAttachment>,
+    pub networks: Vec<NetBackendAttachment>,
+    pub guest_net_config: Option<NetConfig>,
+    pub hostname: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub vsock_cid: Option<u32>,
+    pub start_paused: bool,
+    pub wait_for_agent: bool,
+    pub auto_warmup_on_miss: bool,
+    pub agent_timeout: Duration,
+    pub qmp_timeout: Duration,
+    pub extra_qemu_args: Vec<String>,
+}
+
+impl VmSpec {
+    pub fn new(vm_id: impl Into<String>, image_id: impl Into<String>, guest: GuestPlatform) -> Self {
+        let host_cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(2);
+        Self {
+            vm_id: vm_id.into(),
+            image_id: image_id.into(),
+            guest,
+            macos_arm64_policy: MacosArm64Policy::Reject,
+            cpus: GuestPlatform::default_cpus(host_cpus),
+            memory_mib: guest.default_memory_mib(),
+            ephemeral: false,
+            base_raw_disk: None,
+            root_disk_size_bytes: None,
+            overlay_strategy: OverlayStrategy::Auto,
+            boot: BootConfig::None,
+            volumes: Vec::new(),
+            bind_mounts: Vec::new(),
+            networks: Vec::new(),
+            guest_net_config: None,
+            hostname: None,
+            env: Vec::new(),
+            vsock_cid: None,
+            start_paused: false,
+            wait_for_agent: true,
+            auto_warmup_on_miss: false,
+            agent_timeout: Duration::from_secs(60),
+            qmp_timeout: Duration::from_secs(15),
+            extra_qemu_args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedVmRecord {
+    pub vm_id: String,
+    pub pid: u32,
+    pub process_start_token: Option<String>,
+    pub ephemeral: bool,
+    pub instance_dir: PathBuf,
+    pub root_disk_path: Option<PathBuf>,
+    pub started_at_unix_ns: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleCleanupReport {
+    pub alive_vms: Vec<String>,
+    pub cleaned_vms: Vec<String>,
+    pub removed_locks_and_sockets: usize,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmMetrics {
+    pub vm_id: String,
+    pub backend: VmmBackendKind,
+    pub boot_kind: BootKind,
+    pub state: VmState,
+    pub pid: Option<u32>,
+    pub alive: bool,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub rss_bytes: Option<u64>,
+    pub root_disk_allocated_bytes: u64,
+    pub boot_duration_ms: u64,
+    pub restore_timings: Option<RestoreTimings>,
+    pub uptime_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct VmManagerConfig {
+    pub state_root: PathBuf,
+    pub runtime_override: Option<QemuRuntimePaths>,
+    pub host_override: Option<HostPlatform>,
+}
+
+impl VmManagerConfig {
+    pub fn new(state_root: impl Into<PathBuf>) -> Self {
+        Self {
+            state_root: state_root.into(),
+            runtime_override: None,
+            host_override: None,
+        }
+    }
+}
+
+/// High-level VM lifecycle orchestrator invoked directly by `oskitd`.
+#[derive(Debug, Clone)]
+pub struct VmManager {
+    host: HostPlatform,
+    instances_dir: PathBuf,
+    runtime: QemuRuntimePaths,
+    root_disk_mgr: RootDiskManager,
+    snapshots: SnapshotManager,
+}
+
+impl VmManager {
+    pub fn new(config: VmManagerConfig) -> VmmResult<Self> {
+        let host = match config.host_override {
+            Some(h) => h,
+            None => HostPlatform::current()?,
+        };
+        let instances_dir = config.state_root.join("instances");
+        fs::create_dir_all(&instances_dir)
+            .map_err(|e| VmmError::io_path(&instances_dir, e))?;
+        let canon_root =
+            fs::canonicalize(&config.state_root).unwrap_or_else(|_| config.state_root.clone());
+        let instances_dir = canon_root.join("instances");
+        let snapshots_dir = canon_root.join("snapshots");
+        let work_dir = canon_root.join("work");
+
+        let runtime = config
+            .runtime_override
+            .unwrap_or_else(QemuRuntimePaths::discover);
+        let root_disk_mgr = RootDiskManager::new();
+        let snapshots = SnapshotManager::new(snapshots_dir, work_dir, root_disk_mgr.clone())?;
+
+        Ok(Self {
+            host,
+            instances_dir,
+            runtime,
+            root_disk_mgr,
+            snapshots,
+        })
+    }
+
+    pub fn host_platform(&self) -> HostPlatform {
+        self.host
+    }
+
+    pub fn instances_dir(&self) -> &Path {
+        &self.instances_dir
+    }
+
+    pub fn runtime_paths(&self) -> &QemuRuntimePaths {
+        &self.runtime
+    }
+
+    pub fn snapshots(&self) -> &SnapshotManager {
+        &self.snapshots
+    }
+
+    pub fn host_capabilities(&self) -> HostCapabilitiesReport {
+        probe_host_capabilities()
+    }
+
+    pub fn snapshot_key_for(&self, spec: &VmSpec) -> VmmResult<SnapshotKey> {
+        let plan = AccelPlan::resolve_with_policy(self.host, spec.guest, spec.macos_arm64_policy)?;
+        let qemu_ver = if plan.uses_apple_vz() {
+            "apple-vz".to_string()
+        } else {
+            self.runtime
+                .binary_for(plan.effective_guest.arch())?
+                .version
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string())
+        };
+        Ok(SnapshotKey::new(
+            &spec.image_id,
+            plan.effective_guest,
+            spec.cpus,
+            spec.memory_mib,
+            qemu_ver,
+        ))
+    }
+
+    /// Scans `<state_root>/instances/*` after `oskitd` startup or host reboot, checks PID
+    /// liveness (verifying Linux `/proc/<pid>/stat` process start time against PID reuse),
+    /// removes stale sockets/lock files, and reclaims orphaned `--ephemeral` VM disks.
+    pub fn reconcile_stale_instances(&self) -> VmmResult<StaleCleanupReport> {
+        let mut report = StaleCleanupReport::default();
+        if !self.instances_dir.exists() {
+            return Ok(report);
+        }
+
+        for entry in fs::read_dir(&self.instances_dir)
+            .map_err(|e| VmmError::io_path(&self.instances_dir, e))?
+        {
+            let entry = entry.map_err(|e| VmmError::io_path(&self.instances_dir, e))?;
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let vm_id = entry.file_name().to_string_lossy().into_owned();
+            let state_path = dir.join(PERSISTED_STATE_FILENAME);
+            let pid_path = dir.join(PID_FILENAME);
+
+            let record = fs::read(&state_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<PersistedVmRecord>(&b).ok());
+            let pid = record.as_ref().map(|r| r.pid).or_else(|| {
+                fs::read_to_string(&pid_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+            });
+            let token = record
+                .as_ref()
+                .and_then(|r| r.process_start_token.as_deref());
+
+            if let Some(p) = pid
+                && is_vm_process_alive(p, token)
+            {
+                report.alive_vms.push(vm_id);
+                continue;
+            }
+
+            // Dead or crashed VM: clean stale sockets, PID/lock files, and ephemeral instance dirs.
+            let ephemeral = record.as_ref().is_some_and(|r| r.ephemeral);
+            if ephemeral {
+                report.reclaimed_bytes = report
+                    .reclaimed_bytes
+                    .saturating_add(dir_allocated_bytes(&dir));
+                unseal_and_remove_dir(&dir);
+                report.removed_locks_and_sockets += 1;
+            } else {
+                for stale_name in ["qmp.sock", "agent.sock", PID_FILENAME, PERSISTED_STATE_FILENAME]
+                {
+                    let p = dir.join(stale_name);
+                    if p.exists() && fs::remove_file(&p).is_ok() {
+                        report.removed_locks_and_sockets += 1;
+                    }
+                }
+                if let Ok(rd) = fs::read_dir(&dir) {
+                    for item in rd.flatten() {
+                        let name = item.file_name().to_string_lossy().into_owned();
+                        if name.ends_with(".lock") && fs::remove_file(item.path()).is_ok() {
+                            report.removed_locks_and_sockets += 1;
+                        }
+                    }
+                }
+            }
+            report.cleaned_vms.push(vm_id);
+        }
+
+        report.alive_vms.sort();
+        report.cleaned_vms.sort();
+        Ok(report)
+    }
+
+    /// Captures or refreshes a `SharedRam` CoW warmup snapshot for `spec`.
+    pub async fn warmup(&self, spec: VmSpec) -> VmmResult<SnapshotMetadata> {
+        let plan = AccelPlan::resolve_with_policy(self.host, spec.guest, spec.macos_arm64_policy)?;
+        if plan.uses_apple_vz() {
+            return Err(VmmError::InvalidConfig(
+                "QEMU SharedRam warmup is for QEMU guests; use RunningVm::save_apple_vz_state on darwin-arm64".to_string(),
+            ));
+        }
+        let qemu_bin = self.runtime.binary_for(plan.effective_guest.arch())?;
+        let key = SnapshotKey::new(
+            &spec.image_id,
+            plan.effective_guest,
+            spec.cpus,
+            spec.memory_mib,
+            qemu_bin
+                .version
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+        );
+        let boot = self.resolve_boot_config(&spec.boot, plan.effective_guest.arch(), &PathBuf::new())?;
+        self.snapshots
+            .create_warmup_snapshot(WarmupSnapshotRequest {
+                key,
+                plan,
+                qemu_bin: qemu_bin.path.clone(),
+                share_dir: self.runtime.share_dir.clone(),
+                base_raw_disk: spec.base_raw_disk,
+                root_disk_size_bytes: spec.root_disk_size_bytes,
+                overlay_strategy: spec.overlay_strategy,
+                boot,
+                wait_for_agent: spec.wait_for_agent,
+                agent_timeout: spec.agent_timeout,
+                qmp_timeout: spec.qmp_timeout,
+            })
+            .await
+    }
+
+    /// Boots a VM directly from disk/kernel/UEFI (`ColdRam`).
+    pub async fn boot_cold(&self, spec: VmSpec) -> VmmResult<RunningVm> {
+        self.boot_cold_with_kind(spec, BootKind::Cold).await
+    }
+
+    /// Fast-boots a VM from a local `SharedRam` CoW snapshot (`0.15s ~ 1.5s`), automatically
+    /// falling back to `boot_cold` (or building a warmup snapshot first if `auto_warmup_on_miss`
+    /// is enabled) when no matching snapshot exists.
+    pub async fn boot_warm(&self, spec: VmSpec) -> VmmResult<RunningVm> {
+        let plan = AccelPlan::resolve_with_policy(self.host, spec.guest, spec.macos_arm64_policy)?;
+        if plan.uses_apple_vz() {
+            return self.boot_apple_vz(spec, plan, BootKind::Cold).await;
+        }
+
+        let key = self.snapshot_key_for(&spec)?;
+        if self.snapshots.inspect_snapshot(&key)?.is_none() {
+            if spec.auto_warmup_on_miss {
+                info!(
+                    vm_id = %spec.vm_id,
+                    image = %spec.image_id,
+                    "no warm snapshot found; auto_warmup_on_miss=true, capturing snapshot first"
+                );
+                let _ = self.warmup(spec.clone()).await?;
+            } else {
+                debug!(
+                    vm_id = %spec.vm_id,
+                    image = %spec.image_id,
+                    "no warm snapshot found; seamlessly falling back to cold boot"
+                );
+                return self.boot_cold_with_kind(spec, BootKind::ColdFallback).await;
+            }
+        }
+
+        let qemu_bin = self
+            .runtime
+            .binary_for(plan.effective_guest.arch())?
+            .path
+            .clone();
+        let instance_dir = self.instances_dir.join(&spec.vm_id);
+        let (fs_servers, vhost_user_fs) = split_bind_mounts(&spec.bind_mounts);
+
+        let t0 = Instant::now();
+        let bundle = self
+            .snapshots
+            .restore_from_snapshot(RestoreSnapshotRequest {
+                vm_id: spec.vm_id.clone(),
+                key,
+                plan: plan.clone(),
+                qemu_bin,
+                share_dir: self.runtime.share_dir.clone(),
+                instance_dir: instance_dir.clone(),
+                ephemeral: spec.ephemeral,
+                base_raw_disk: spec.base_raw_disk.clone(),
+                root_disk_size_bytes: spec.root_disk_size_bytes,
+                overlay_strategy: spec.overlay_strategy,
+                volumes: spec.volumes.clone(),
+                fs_servers,
+                vhost_user_fs,
+                networks: spec.networks.clone(),
+                vsock_cid: spec.vsock_cid,
+                hostname: spec.hostname.clone(),
+                guest_net_config: spec.guest_net_config.clone(),
+                env: spec.env.clone(),
+                wait_for_agent: spec.wait_for_agent,
+                agent_timeout: spec.agent_timeout,
+                qmp_timeout: spec.qmp_timeout,
+            })
+            .await?;
+
+        let boot_duration_ms = t0.elapsed().as_millis() as u64;
+        if let Some(pid) = bundle.child.id() {
+            write_persisted_state(
+                &instance_dir,
+                &spec.vm_id,
+                pid,
+                spec.ephemeral,
+                bundle.root_disk.as_ref().map(|d| d.path.clone()),
+            )?;
+        }
+
+        Ok(RunningVm {
+            vm_id: spec.vm_id,
+            plan,
+            cpus: spec.cpus,
+            memory_mib: spec.memory_mib,
+            ephemeral: spec.ephemeral,
+            instance_dir,
+            root_disk: bundle.root_disk,
+            boot_kind: BootKind::WarmSnapshot,
+            boot_duration_ms,
+            restore_timings: Some(bundle.timings),
+            started_at: Instant::now(),
+            state: VmState::Running,
+            inner: RunningBackend::Qemu(Box::new(QemuRunningState {
+                child: Some(bundle.child),
+                qmp: Some(bundle.qmp),
+                qmp_endpoint: bundle.qmp_endpoint,
+                agent: bundle.agent,
+                agent_endpoint: bundle.agent_endpoint,
+                serial_log: bundle.serial_log,
+                stderr_log: bundle.stderr_log,
+            })),
+            cleaned: false,
+        })
+    }
+
+    async fn boot_cold_with_kind(&self, spec: VmSpec, boot_kind: BootKind) -> VmmResult<RunningVm> {
+        let plan = AccelPlan::resolve_with_policy(self.host, spec.guest, spec.macos_arm64_policy)?;
+        if plan.uses_apple_vz() {
+            return self.boot_apple_vz(spec, plan, boot_kind).await;
+        }
+
+        let t0 = Instant::now();
+        let qemu_bin = self
+            .runtime
+            .binary_for(plan.effective_guest.arch())?
+            .path
+            .clone();
+        let instance_dir = self.instances_dir.join(&spec.vm_id);
+        fs::create_dir_all(&instance_dir).map_err(|e| VmmError::io_path(&instance_dir, e))?;
+
+        let root_disk = if let Some(ref base_raw) = spec.base_raw_disk {
+            Some(self.root_disk_mgr.prepare_root_disk(&RootDiskPrepareOpts {
+                base_raw: base_raw.clone(),
+                instance_dir: instance_dir.clone(),
+                target_size_bytes: spec.root_disk_size_bytes,
+                vcpus: spec.cpus,
+                ephemeral: spec.ephemeral,
+                strategy: spec.overlay_strategy,
+            })?)
+        } else {
+            None
+        };
+
+        let boot =
+            self.resolve_boot_config(&spec.boot, plan.effective_guest.arch(), &instance_dir)?;
+        let qmp_ep = allocate_qmp_endpoint(&instance_dir)?;
+        let agent_ep = allocate_agent_serial_endpoint(&instance_dir)?;
+        let serial_log = instance_dir.join("serial.log");
+        let stderr_log = instance_dir.join("stderr.log");
+        let (fs_servers, vhost_user_fs) = split_bind_mounts(&spec.bind_mounts);
+
+        let direct_vols: Vec<DiskAttachment> =
+            spec.volumes.iter().map(|v| v.attachment.clone()).collect();
+
+        let args = QemuCommandBuilder::new(plan.clone(), spec.cpus, spec.memory_mib)
+            .memory_mode(MemoryBackendMode::ColdRam)
+            .storage(StorageLayout::Direct {
+                root: root_disk.clone(),
+                volumes: direct_vols,
+            })
+            .boot(boot)
+            .qmp(qmp_ep.clone())
+            .agent_serial(agent_ep.clone())
+            .vsock_cid(spec.vsock_cid)
+            .networks(spec.networks.clone())
+            .vhost_user_fs(vhost_user_fs)
+            .serial_console(SerialConsole::File(serial_log.clone()))
+            .share_dir(self.runtime.share_dir.clone())
+            .start_paused(spec.start_paused)
+            .extra_args(spec.extra_qemu_args.clone())
+            .build()?;
+
+        let mut child = spawn_qemu_process(&qemu_bin, &args, &stderr_log)?;
+        if let Some(pid) = child.id() {
+            write_persisted_state(
+                &instance_dir,
+                &spec.vm_id,
+                pid,
+                spec.ephemeral,
+                root_disk.as_ref().map(|d| d.path.clone()),
+            )?;
+        }
+
+        let startup_res: VmmResult<(Arc<QmpClient>, Option<Arc<AgentClient>>)> = async {
+            let qmp = Arc::new(
+                connect_qmp_with_child_check(
+                    &qmp_ep,
+                    spec.qmp_timeout,
+                    &mut child,
+                    &stderr_log,
+                    &serial_log,
+                )
+                .await?,
+            );
+            let agent = if spec.wait_for_agent && !spec.start_paused {
+                let client = Arc::new(
+                    connect_agent_with_child_check(
+                        &agent_ep,
+                        fs_servers,
+                        spec.agent_timeout,
+                        &mut child,
+                        &stderr_log,
+                        &serial_log,
+                    )
+                    .await?,
+                );
+                let mounts = spec
+                    .volumes
+                    .iter()
+                    .filter_map(|v| v.mount.clone())
+                    .collect();
+                let init_req = InitInstanceRequest {
+                    entropy_seed: generate_entropy_seed(),
+                    hostname: spec.hostname.clone().or_else(|| Some(spec.vm_id.clone())),
+                    network: spec.guest_net_config.clone(),
+                    mounts,
+                    env: spec.env.clone(),
+                    unix_time_ns: Some(now_unix_nanos()),
+                };
+                let _ = client.init_instance(&init_req).await?;
+                Some(client)
+            } else {
+                None
+            };
+            Ok((qmp, agent))
+        }
+        .await;
+
+        let (qmp, agent) = match startup_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(err);
+            }
+        };
+
+        let initial_state = if spec.start_paused {
+            VmState::Paused
+        } else {
+            VmState::Running
+        };
+
+        Ok(RunningVm {
+            vm_id: spec.vm_id,
+            plan,
+            cpus: spec.cpus,
+            memory_mib: spec.memory_mib,
+            ephemeral: spec.ephemeral,
+            instance_dir,
+            root_disk,
+            boot_kind,
+            boot_duration_ms: t0.elapsed().as_millis() as u64,
+            restore_timings: None,
+            started_at: Instant::now(),
+            state: initial_state,
+            inner: RunningBackend::Qemu(Box::new(QemuRunningState {
+                child: Some(child),
+                qmp: Some(qmp),
+                qmp_endpoint: qmp_ep,
+                agent,
+                agent_endpoint: agent_ep,
+                serial_log,
+                stderr_log,
+            })),
+            cleaned: false,
+        })
+    }
+
+    async fn boot_apple_vz(
+        &self,
+        spec: VmSpec,
+        plan: AccelPlan,
+        boot_kind: BootKind,
+    ) -> VmmResult<RunningVm> {
+        let t0 = Instant::now();
+        let instance_dir = self.instances_dir.join(&spec.vm_id);
+        fs::create_dir_all(&instance_dir).map_err(|e| VmmError::io_path(&instance_dir, e))?;
+
+        let root_disk = if let Some(ref base_raw) = spec.base_raw_disk {
+            Some(self.root_disk_mgr.prepare_root_disk(&RootDiskPrepareOpts {
+                base_raw: base_raw.clone(),
+                instance_dir: instance_dir.clone(),
+                target_size_bytes: spec.root_disk_size_bytes,
+                vcpus: spec.cpus,
+                ephemeral: spec.ephemeral,
+                strategy: spec.overlay_strategy,
+            })?)
+        } else {
+            None
+        };
+
+        let (linux_kernel, linux_initrd, linux_cmdline) = match &spec.boot {
+            BootConfig::DirectKernel {
+                kernel,
+                initrd,
+                cmdline,
+            } => (Some(kernel.clone()), initrd.clone(), Some(cmdline.clone())),
+            _ => (None, None, None),
+        };
+
+        let vz_cfg = AppleVzConfig {
+            vm_id: spec.vm_id.clone(),
+            cpus: spec.cpus,
+            memory_mib: spec.memory_mib,
+            root_disk: root_disk.clone(),
+            volumes: spec.volumes.iter().map(|v| v.attachment.clone()).collect(),
+            linux_kernel,
+            linux_initrd,
+            linux_cmdline,
+            serial_log: Some(instance_dir.join("serial.log")),
+            vsock_port: DEFAULT_VSOCK_PORT,
+            ..AppleVzConfig::default()
+        };
+
+        let mut driver = AppleVzMacDriver::start(vz_cfg).await?;
+        let (fs_servers, _) = split_bind_mounts(&spec.bind_mounts);
+        let agent = if spec.wait_for_agent {
+            match driver.connect_agent(fs_servers, spec.agent_timeout).await {
+                Ok(c) => Some(Arc::new(c)),
+                Err(e) => {
+                    let _ = driver.stop().await;
+                    cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
+        Ok(RunningVm {
+            vm_id: spec.vm_id,
+            plan,
+            cpus: spec.cpus,
+            memory_mib: spec.memory_mib,
+            ephemeral: spec.ephemeral,
+            instance_dir,
+            root_disk,
+            boot_kind,
+            boot_duration_ms: t0.elapsed().as_millis() as u64,
+            restore_timings: None,
+            started_at: Instant::now(),
+            state: VmState::Running,
+            inner: RunningBackend::AppleVz { driver, agent },
+            cleaned: false,
+        })
+    }
+
+    fn resolve_boot_config(
+        &self,
+        boot: &BootConfig,
+        arch: crate::platform::Arch,
+        instance_dir: &Path,
+    ) -> VmmResult<BootConfig> {
+        match boot {
+            BootConfig::Uefi { code, vars } if code.as_os_str().is_empty() => {
+                let pair = self.runtime.uefi_for(arch)?;
+                let vars_path = if !vars.as_os_str().is_empty() {
+                    vars.clone()
+                } else if let Some(ref tmpl) = pair.vars_template {
+                    if !instance_dir.as_os_str().is_empty() {
+                        let dst = instance_dir.join("uefi_vars.fd");
+                        fs::copy(tmpl, &dst).map_err(|e| VmmError::io_path(&dst, e))?;
+                        dst
+                    } else {
+                        tmpl.clone()
+                    }
+                } else {
+                    instance_dir.join("uefi_vars.fd")
+                };
+                Ok(BootConfig::Uefi {
+                    code: pair.code.clone(),
+                    vars: vars_path,
+                })
+            }
+            other => Ok(other.clone()),
+        }
+    }
+}
+
+struct QemuRunningState {
+    child: Option<Child>,
+    qmp: Option<Arc<QmpClient>>,
+    qmp_endpoint: QmpEndpoint,
+    agent: Option<Arc<AgentClient>>,
+    agent_endpoint: AgentSerialEndpoint,
+    serial_log: PathBuf,
+    stderr_log: PathBuf,
+}
+
+enum RunningBackend {
+    Qemu(Box<QemuRunningState>),
+    AppleVz {
+        driver: AppleVzMacDriver,
+        agent: Option<Arc<AgentClient>>,
+    },
+}
+
+/// Active running VM handle exposing unified lifecycle, agent RPC, QMP control, and metrics.
+pub struct RunningVm {
+    vm_id: String,
+    plan: AccelPlan,
+    cpus: u32,
+    memory_mib: u64,
+    ephemeral: bool,
+    instance_dir: PathBuf,
+    root_disk: Option<DiskAttachment>,
+    boot_kind: BootKind,
+    boot_duration_ms: u64,
+    restore_timings: Option<RestoreTimings>,
+    started_at: Instant,
+    state: VmState,
+    inner: RunningBackend,
+    cleaned: bool,
+}
+
+impl std::fmt::Debug for RunningVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningVm")
+            .field("vm_id", &self.vm_id)
+            .field("backend", &self.backend_kind())
+            .field("boot_kind", &self.boot_kind)
+            .field("state", &self.state)
+            .field("pid", &self.pid())
+            .finish()
+    }
+}
+
+impl RunningVm {
+    pub fn vm_id(&self) -> &str {
+        &self.vm_id
+    }
+
+    pub fn accel_plan(&self) -> &AccelPlan {
+        &self.plan
+    }
+
+    pub fn backend_kind(&self) -> VmmBackendKind {
+        match self.inner {
+            RunningBackend::Qemu(_) => VmmBackendKind::Qemu,
+            RunningBackend::AppleVz { .. } => VmmBackendKind::AppleVz,
+        }
+    }
+
+    pub fn boot_kind(&self) -> BootKind {
+        self.boot_kind
+    }
+
+    pub fn state(&self) -> VmState {
+        self.state
+    }
+
+    pub fn instance_dir(&self) -> &Path {
+        &self.instance_dir
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        match &self.inner {
+            RunningBackend::Qemu(q) => q.child.as_ref().and_then(Child::id),
+            RunningBackend::AppleVz { .. } => Some(std::process::id()),
+        }
+    }
+
+    pub fn agent(&self) -> Option<&Arc<AgentClient>> {
+        match &self.inner {
+            RunningBackend::Qemu(q) => q.agent.as_ref(),
+            RunningBackend::AppleVz { agent, .. } => agent.as_ref(),
+        }
+    }
+
+    pub fn qmp(&self) -> Option<&Arc<QmpClient>> {
+        match &self.inner {
+            RunningBackend::Qemu(q) => q.qmp.as_ref(),
+            RunningBackend::AppleVz { .. } => None,
+        }
+    }
+
+    pub fn qmp_endpoint(&self) -> Option<&QmpEndpoint> {
+        match &self.inner {
+            RunningBackend::Qemu(q) => Some(&q.qmp_endpoint),
+            RunningBackend::AppleVz { .. } => None,
+        }
+    }
+
+    pub fn agent_endpoint(&self) -> Option<&AgentSerialEndpoint> {
+        match &self.inner {
+            RunningBackend::Qemu(q) => Some(&q.agent_endpoint),
+            RunningBackend::AppleVz { .. } => None,
+        }
+    }
+
+    pub async fn pause(&mut self) -> VmmResult<()> {
+        if self.state == VmState::Stopped {
+            return Err(VmmError::Backend("cannot pause a stopped VM".to_string()));
+        }
+        match &self.inner {
+            RunningBackend::Qemu(q) => {
+                let qmp = q
+                    .qmp
+                    .as_ref()
+                    .ok_or_else(|| VmmError::Backend("QMP disconnected".to_string()))?;
+                qmp.stop().await?;
+            }
+            RunningBackend::AppleVz { driver, .. } => {
+                driver.pause().await?;
+            }
+        }
+        self.state = VmState::Paused;
+        Ok(())
+    }
+
+    pub async fn unpause(&mut self) -> VmmResult<()> {
+        if self.state == VmState::Stopped {
+            return Err(VmmError::Backend("cannot unpause a stopped VM".to_string()));
+        }
+        match &self.inner {
+            RunningBackend::Qemu(q) => {
+                let qmp = q
+                    .qmp
+                    .as_ref()
+                    .ok_or_else(|| VmmError::Backend("QMP disconnected".to_string()))?;
+                qmp.cont().await?;
+            }
+            RunningBackend::AppleVz { driver, .. } => {
+                driver.resume().await?;
+            }
+        }
+        self.state = VmState::Running;
+        Ok(())
+    }
+
+    /// Gracefully stops the VM (`OP_SHUTDOWN` -> QMP `system_powerdown` -> QMP `quit` -> `SIGKILL`).
+    pub async fn stop(&mut self, grace_timeout: Duration) -> VmmResult<()> {
+        if self.state == VmState::Stopped {
+            self.cleanup_on_exit();
+            return Ok(());
+        }
+
+        match &mut self.inner {
+            RunningBackend::Qemu(q) => {
+                let half = (grace_timeout / 2).max(Duration::from_millis(200));
+                if let Some(ref agent) = q.agent {
+                    let _ = agent.shutdown(false).await;
+                    if wait_child_bounded(&mut q.child, half).await {
+                        self.state = VmState::Stopped;
+                        self.cleanup_on_exit();
+                        return Ok(());
+                    }
+                }
+                if let Some(ref qmp) = q.qmp {
+                    if q.agent.is_some() {
+                        let _ = qmp.system_powerdown().await;
+                        if wait_child_bounded(&mut q.child, half).await {
+                            self.state = VmState::Stopped;
+                            self.cleanup_on_exit();
+                            return Ok(());
+                        }
+                    }
+                    let _ = qmp.quit().await;
+                    if wait_child_bounded(&mut q.child, Duration::from_secs(2)).await {
+                        self.state = VmState::Stopped;
+                        self.cleanup_on_exit();
+                        return Ok(());
+                    }
+                }
+                if let Some(mut child) = q.child.take() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+            }
+            RunningBackend::AppleVz { driver, agent } => {
+                if let Some(a) = agent {
+                    let _ = a.shutdown(false).await;
+                }
+                driver.stop().await?;
+            }
+        }
+
+        self.state = VmState::Stopped;
+        self.cleanup_on_exit();
+        Ok(())
+    }
+
+    /// Immediately terminates the VM process (`SIGKILL` / `TerminateProcess`).
+    pub async fn kill(&mut self) -> VmmResult<()> {
+        match &mut self.inner {
+            RunningBackend::Qemu(q) => {
+                if let Some(mut child) = q.child.take() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+            }
+            RunningBackend::AppleVz { driver, .. } => {
+                driver.stop().await?;
+            }
+        }
+        self.state = VmState::Stopped;
+        self.cleanup_on_exit();
+        Ok(())
+    }
+
+    /// Waits for the underlying VM process to exit and performs post-exit cleanup.
+    pub async fn wait(&mut self) -> VmmResult<Option<StdExitStatus>> {
+        let status = match &mut self.inner {
+            RunningBackend::Qemu(q) => match q.child.as_mut() {
+                Some(child) => {
+                    let st = child.wait().await?;
+                    q.child = None;
+                    Some(st)
+                }
+                None => None,
+            },
+            RunningBackend::AppleVz { driver, .. } => {
+                while driver.is_running() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                None
+            }
+        };
+        self.state = VmState::Stopped;
+        self.cleanup_on_exit();
+        Ok(status)
+    }
+
+    /// Samples live hypervisor process metrics, memory RSS, allocated disk bytes, and restore timings.
+    pub fn inspect_metrics(&mut self) -> VmMetrics {
+        let backend_kind = self.backend_kind();
+        let (pid, alive) = match &mut self.inner {
+            RunningBackend::Qemu(q) => match q.child.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(_)) => {
+                        self.state = VmState::Stopped;
+                        (None, false)
+                    }
+                    Ok(None) => (child.id(), true),
+                    Err(_) => (child.id(), false),
+                },
+                None => (None, false),
+            },
+            RunningBackend::AppleVz { driver, .. } => {
+                let running = driver.is_running();
+                if !running {
+                    self.state = VmState::Stopped;
+                }
+                (Some(std::process::id()), running)
+            }
+        };
+
+        let rss_bytes = pid.and_then(probe_process_rss_bytes);
+        let root_disk_allocated_bytes = self
+            .root_disk
+            .as_ref()
+            .and_then(|d| allocated_bytes(&d.path).ok())
+            .unwrap_or(0);
+
+        if !alive && self.state == VmState::Stopped {
+            let _ = format_failure_logs_if_qemu(&self.inner);
+        }
+
+        VmMetrics {
+            vm_id: self.vm_id.clone(),
+            backend: backend_kind,
+            boot_kind: self.boot_kind,
+            state: self.state,
+            pid,
+            alive,
+            cpus: self.cpus,
+            memory_mib: self.memory_mib,
+            rss_bytes,
+            root_disk_allocated_bytes,
+            boot_duration_ms: self.boot_duration_ms,
+            restore_timings: self.restore_timings,
+            uptime_ms: self.started_at.elapsed().as_millis() as u64,
+        }
+    }
+
+    /// Advises the Linux kernel (`pidfd_open` + `process_madvise(MADV_COLD)`) to reclaim cold
+    /// dirty pages of an idle long-running QEMU VM without evicting active working sets.
+    pub fn advise_idle_memory(&self) -> std::io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(pid) = self.pid() else {
+                return Ok(0);
+            };
+            advise_linux_qemu_cold(pid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(0)
+        }
+    }
+
+    fn cleanup_on_exit(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        cleanup_instance_files(&self.instance_dir, self.ephemeral, self.root_disk.as_ref());
+    }
+}
+
+impl Drop for RunningVm {
+    fn drop(&mut self) {
+        if let RunningBackend::Qemu(ref mut q) = self.inner
+            && let Some(ref mut child) = q.child
+            && let Ok(None) = child.try_wait()
+        {
+            let _ = child.start_kill();
+        }
+        self.cleanup_on_exit();
+    }
+}
+
+fn format_failure_logs_if_qemu(backend: &RunningBackend) -> Option<String> {
+    match backend {
+        RunningBackend::Qemu(q) => Some(format_failure_logs(&q.stderr_log, &q.serial_log)),
+        RunningBackend::AppleVz { .. } => None,
+    }
+}
+
+async fn wait_child_bounded(child_slot: &mut Option<Child>, timeout: Duration) -> bool {
+    let Some(ref mut child) = *child_slot else {
+        return true;
+    };
+    if let Ok(Ok(_)) = tokio::time::timeout(timeout, child.wait()).await {
+        *child_slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+fn split_bind_mounts(
+    mounts: &[HostBindMountAttachment],
+) -> (
+    HashMap<u32, Arc<HostFsServer>>,
+    Vec<VhostUserFsDescriptor>,
+) {
+    let mut fs_servers = HashMap::new();
+    let mut vhost_list = Vec::new();
+    for (idx, m) in mounts.iter().enumerate() {
+        fs_servers.insert(m.vol_id, Arc::clone(&m.server));
+        if m.spec.transport == BindMountTransport::VhostUserFs
+            && let Some(ref sock) = m.vhost_socket
+        {
+            let tag = format!("oskitfs{idx}");
+            vhost_list.push(m.spec.vhost_user_fs_descriptor(
+                sock.clone(),
+                tag,
+                m.dax_window_bytes,
+            ));
+        }
+    }
+    (fs_servers, vhost_list)
+}
+
+fn write_persisted_state(
+    instance_dir: &Path,
+    vm_id: &str,
+    pid: u32,
+    ephemeral: bool,
+    root_disk_path: Option<PathBuf>,
+) -> VmmResult<()> {
+    let pid_path = instance_dir.join(PID_FILENAME);
+    fs::write(&pid_path, format!("{pid}\n")).map_err(|e| VmmError::io_path(&pid_path, e))?;
+
+    let rec = PersistedVmRecord {
+        vm_id: vm_id.to_string(),
+        pid,
+        process_start_token: read_process_start_token(pid),
+        ephemeral,
+        instance_dir: instance_dir.to_path_buf(),
+        root_disk_path,
+        started_at_unix_ns: now_unix_nanos(),
+    };
+    let state_path = instance_dir.join(PERSISTED_STATE_FILENAME);
+    let raw = serde_json::to_vec_pretty(&rec)
+        .map_err(|e| VmmError::InvalidConfig(format!("failed serializing state: {e}")))?;
+    fs::write(&state_path, raw).map_err(|e| VmmError::io_path(&state_path, e))?;
+    Ok(())
+}
+
+fn cleanup_instance_files(
+    instance_dir: &Path,
+    ephemeral: bool,
+    root_disk: Option<&DiskAttachment>,
+) {
+    if ephemeral {
+        if let Some(disk) = root_disk {
+            let _ = RootDiskManager::cleanup_instance_disk(disk);
+        }
+        unseal_and_remove_dir(instance_dir);
+    } else {
+        for name in ["qmp.sock", "agent.sock", PID_FILENAME, PERSISTED_STATE_FILENAME] {
+            let _ = fs::remove_file(instance_dir.join(name));
+        }
+    }
+}
+
+fn unseal_and_remove_dir(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                unseal_and_remove_dir(&p);
+            } else {
+                let _ = unseal_writable(&p);
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn dir_allocated_bytes(dir: &Path) -> u64 {
+    let mut sum = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                sum = sum.saturating_add(dir_allocated_bytes(&p));
+            } else if let Ok(b) = allocated_bytes(&p) {
+                sum = sum.saturating_add(b);
+            }
+        }
+    }
+    sum
+}
+
+/// Checks whether a persisted hypervisor PID is still alive and belongs to the original VM process
+/// (guarding against PID wrap/reuse across host reboots via `/proc/<pid>/stat` start time).
+pub fn is_vm_process_alive(pid: u32, expected_start_token: Option<&str>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Reject zombie (`Z`) processes immediately because `kill(pid, 0)` still returns 0 for zombies!
+        if let Some(state_ch) = read_linux_proc_state(pid)
+            && state_ch == 'Z'
+        {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EPERM) {
+                return false;
+            }
+        }
+        if let Some(expected) = expected_start_token {
+            return read_process_start_token(pid).as_deref() == Some(expected);
+        }
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
+            let lower = comm.trim().to_ascii_lowercase();
+            return lower.contains("qemu") || lower.contains("oskit");
+        }
+        true
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = expected_start_token;
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let _ = expected_start_token;
+        const STILL_ACTIVE: u32 = 259;
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        unsafe {
+            CloseHandle(h);
+        }
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+pub fn read_process_start_token(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rparen = stat.rfind(')')?;
+        let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+        // Field 22 in `/proc/<pid>/stat` (1-indexed) is index 19 after `(comm)`.
+        fields.get(19).map(|s| (*s).to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_proc_state(pid: u32) -> Option<char> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    stat[rparen + 1..].split_whitespace().next()?.chars().next()
+}
+
+fn probe_process_rss_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return None;
+        }
+        Some(rss_pages.saturating_mul(page_size as u64))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn advise_linux_qemu_cold(pid: u32) -> std::io::Result<usize> {
+    const MADV_COLD: libc::c_int = 20;
+    let maps = match fs::read_to_string(format!("/proc/{pid}/maps")) {
+        Ok(m) => m,
+        Err(_) => return Ok(0),
+    };
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for line in maps.lines() {
+        if !line.contains("ram.bin") && !line.contains("rw-p") {
+            continue;
+        }
+        let Some(addr_part) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some((start_hex, end_hex)) = addr_part.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start_hex, 16),
+            usize::from_str_radix(end_hex, 16),
+        ) else {
+            continue;
+        };
+        let len = end.saturating_sub(start);
+        // Only target large guest RAM mappings (>= 32 MiB).
+        if len >= 32 * 1024 * 1024 {
+            ranges.push((start, len));
+        }
+    }
+    if ranges.is_empty() {
+        return Ok(0);
+    }
+
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if pidfd < 0 {
+        return Ok(0);
+    }
+
+    let mut advised_total = 0usize;
+    for (start, len) in ranges {
+        let iov = libc::iovec {
+            iov_base: start as *mut libc::c_void,
+            iov_len: len,
+        };
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_process_madvise,
+                pidfd as libc::c_int,
+                &iov as *const libc::iovec,
+                1usize,
+                MADV_COLD,
+                0 as libc::c_uint,
+            )
+        };
+        if ret > 0 {
+            advised_total = advised_total.saturating_add(ret as usize);
+        }
+    }
+    unsafe {
+        libc::close(pidfd as libc::c_int);
+    }
+    Ok(advised_total)
+}
