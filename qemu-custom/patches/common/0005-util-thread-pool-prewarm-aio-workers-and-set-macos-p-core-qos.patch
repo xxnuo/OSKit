@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xxnuo <alexcheery5@gmail.com>
+Date: Mon, 28 Dec 2026 22:03:39 +0800
+Subject: [PATCH] util/thread-pool: prewarm AIO workers and set macOS P-Core
+ QoS
+
+---
+ util/qemu-thread-posix.c | 10 ++++++++++
+ util/thread-pool.c       | 33 ++++++++++++++++++++++++++++++++-
+ 2 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index 089606c..9c76d85 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -21,6 +21,9 @@
+ #if defined(CONFIG_PTHREAD_SET_NAME_NP) || defined(CONFIG_PTHREAD_GET_NAME_NP)
+ #include <pthread_np.h>
+ #endif
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
+ 
+ /*
+  * This is not defined on Linux, but the man page indicates
+@@ -390,6 +393,13 @@ static void *qemu_thread_start(void *args)
+ 
+     if (qemu_thread_args->name) {
+         qemu_thread_set_name(qemu_thread_args->name);
++#ifdef __APPLE__
++        if (g_str_has_prefix(qemu_thread_args->name, "CPU ") ||
++            g_str_has_prefix(qemu_thread_args->name, "IO ") ||
++            strcmp(qemu_thread_args->name, "worker") == 0) {
++            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
++        }
++#endif
+     }
+     QEMU_TSAN_ANNOTATE_THREAD_NAME(qemu_thread_args->name);
+     g_free(qemu_thread_args->name);
+diff --git a/util/thread-pool.c b/util/thread-pool.c
+index 4e75191..5a8aa77 100644
+--- a/util/thread-pool.c
++++ b/util/thread-pool.c
+@@ -292,12 +292,43 @@ int coroutine_fn thread_pool_submit_co(ThreadPoolFunc *func, void *arg)
+     return tpc.ret;
+ }
+ 
++static int oskit_default_aio_min_threads(void)
++{
++    static gsize initialized;
++    static int cached_min_threads;
++
++    if (g_once_init_enter(&initialized)) {
++        const char *env = getenv("OSKIT_AIO_MIN_THREADS");
++        int val = -1;
++
++        if (env && *env != '\0') {
++            char *end = NULL;
++            long parsed = strtol(env, &end, 10);
++            if (end != env && *end == '\0' && parsed >= 0 && parsed <= 1024) {
++                val = (int)parsed;
++            }
++        }
++        if (val < 0) {
++            unsigned int cpus = g_get_num_processors();
++            val = (int)MIN(MAX(cpus, 1U), 8U);
++        }
++        cached_min_threads = val;
++        g_once_init_leave(&initialized, 1);
++    }
++    return cached_min_threads;
++}
++
+ void thread_pool_update_params(ThreadPoolAio *pool, AioContext *ctx)
+ {
++    int min_threads = ctx->thread_pool_min;
++
+     qemu_mutex_lock(&pool->lock);
+ 
+-    pool->min_threads = ctx->thread_pool_min;
+     pool->max_threads = ctx->thread_pool_max;
++    if (min_threads == 0) {
++        min_threads = MIN(oskit_default_aio_min_threads(), pool->max_threads);
++    }
++    pool->min_threads = min_threads;
+ 
+     /*
+      * We either have to:

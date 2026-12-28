@@ -1,0 +1,125 @@
+# Minimal x86_64-softmmu device configuration for OSKit (QEMU 11.2.0)
+#
+# Applied via QEMU configure `--with-devices-x86_64=oskit` after copying this
+# file to `configs/devices/x86_64-softmmu/oskit.mak`.
+# Keeps only the Q35 chipset (`q35` + `none`) and OSKit's PCIe/VirtIO whitelist.
+
+# Boards: keep Q35 only
+CONFIG_Q35=y
+CONFIG_ISAPC=n
+CONFIG_I440FX=n
+CONFIG_MICROVM=n
+CONFIG_NITRO_ENCLAVE=n
+CONFIG_XEN_EMU=n
+CONFIG_NITRO_MACHINE=n
+CONFIG_MULTIPROCESS=n
+
+# Disable broad PCI auto-inclusion and enable only required devices below
+CONFIG_PCI_DEVICES=n
+
+# System & platform devices:
+# - APPLESMC: required for macOS x86_64 guests
+# - ACPI_PCI: PCIe ACPI hotplug & enumeration
+# - FW_CFG_DMA: also builds ramfb (`-device ramfb`) for UEFI GOP framebuffer
+# - HYPERV: implied by PC when CONFIG_KVM is active (left unset so non-Linux
+#   builds without KVM do not hit Kconfig dependency contradictions)
+CONFIG_APPLESMC=y
+CONFIG_ACPI_PCI=y
+CONFIG_FW_CFG_DMA=y
+
+# Storage & PCIe topology
+CONFIG_PCIE_PORT=y
+CONFIG_PCIE_PCI_BRIDGE=n
+CONFIG_PXB=n
+CONFIG_CXL=n
+CONFIG_CXL_MEM_DEVICE=n
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_NVME_PCI=y
+CONFIG_AHCI_ICH9=y
+
+# Network, control channel, entropy & memory ballooning
+# Note: VHOST_VSOCK (depends on VHOST_KERNEL), VHOST_USER_FS (depends on
+# VHOST_USER), and VIRTIO_9P (depends on VIRTFS) all have `default y` in
+# upstream Kconfig and are intentionally left unset here so they enable
+# automatically on supported hosts without failing Kconfig on Windows/macOS.
+CONFIG_VIRTIO_NET=y
+CONFIG_VIRTIO_SERIAL=y
+CONFIG_VIRTIO_BALLOON=y
+CONFIG_VIRTIO_RNG=y
+
+# Minimal USB 3.0 (xHCI + Mass Storage + HID)
+CONFIG_USB_XHCI_PCI=y
+CONFIG_USB_XHCI_NEC=y
+CONFIG_USB_HUB=y
+CONFIG_USB_STORAGE_CLASSIC=y
+CONFIG_USB_STORAGE_BOT=y
+CONFIG_USB_STORAGE_UAS=y
+CONFIG_USB_HID=y
+
+# Disable unused x86/PC legacy & optional devices
+CONFIG_AMD_IOMMU=n
+CONFIG_VTD=n
+CONFIG_IOMMUFD=n
+CONFIG_FDC=n
+CONFIG_FDC_ISA=n
+CONFIG_ISA_DEBUG=n
+CONFIG_ISA_IPMI_BT=n
+CONFIG_ISA_IPMI_KCS=n
+CONFIG_PCI_IPMI_KCS=n
+CONFIG_PCI_IPMI_BT=n
+CONFIG_IPMI_SSIF=n
+CONFIG_PARALLEL=n
+CONFIG_PVPANIC_ISA=n
+CONFIG_QXL=n
+CONFIG_VGA_PCI=n
+CONFIG_VIRTIO_VGA=n
+CONFIG_SEV=n
+CONFIG_SGX=n
+CONFIG_TDX=n
+CONFIG_NVDIMM=n
+CONFIG_TEST_DEVICES=n
+CONFIG_TPM_CRB=n
+CONFIG_TPM_TIS_ISA=n
+CONFIG_E1000E_PCI_EXPRESS=n
+CONFIG_VMPORT=n
+CONFIG_VMMOUSE=n
+CONFIG_ADLIB=n
+CONFIG_CS4231A=n
+CONFIG_SB16=n
+CONFIG_GUS=n
+CONFIG_NE2000_ISA=n
+CONFIG_WDT_IB700=n
+
+# Disable unused VirtIO, vhost-user, VFIO & USB peripherals
+CONFIG_VIRTIO_IOMMU=n
+CONFIG_VIRTIO_CRYPTO=n
+CONFIG_VIRTIO_PMEM=n
+CONFIG_VIRTIO_MEM=n
+CONFIG_VIRTIO_SCSI=n
+CONFIG_VIRTIO_GPU=n
+CONFIG_VIRTIO_INPUT=n
+CONFIG_VIRTIO_INPUT_HOST=n
+CONFIG_VIRTIO_SND=n
+CONFIG_VIRTIO_RTC=n
+CONFIG_VHOST_SCSI=n
+CONFIG_VFIO_PCI=n
+CONFIG_VFIO_USER=n
+CONFIG_VHOST_USER_VSOCK=n
+CONFIG_VHOST_USER_I2C=n
+CONFIG_VHOST_USER_RNG=n
+CONFIG_VHOST_USER_GPIO=n
+CONFIG_VHOST_USER_SND=n
+CONFIG_VHOST_USER_BLK=n
+CONFIG_VHOST_USER_SCSI=n
+CONFIG_VHOST_USER_INPUT=n
+CONFIG_VHOST_USER_GPU=n
+CONFIG_VHOST_VDPA_DEV=n
+CONFIG_USB_TABLET_WACOM=n
+CONFIG_USB_AUDIO=n
+CONFIG_USB_SERIAL=n
+CONFIG_USB_NETWORK=n
+CONFIG_USB_SMARTCARD=n
+CONFIG_USB_STORAGE_MTP=n
+CONFIG_USB_CANOKEY=n
+CONFIG_USB_U2F=n

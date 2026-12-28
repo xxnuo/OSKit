@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xxnuo <alexcheery5@gmail.com>
+Date: Mon, 28 Dec 2026 21:58:32 +0800
+Subject: [PATCH] io/channel-file: enable binary file: migration channels on
+ Windows
+
+---
+ io/channel-file.c | 68 ++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 65 insertions(+), 3 deletions(-)
+
+diff --git a/io/channel-file.c b/io/channel-file.c
+index 2487ada..97e12ad 100644
+--- a/io/channel-file.c
++++ b/io/channel-file.c
+@@ -74,6 +74,9 @@ qio_channel_file_new_path(const char *path,
+ 
+     ioc = QIO_CHANNEL_FILE(object_new(TYPE_QIO_CHANNEL_FILE));
+ 
++#ifdef WIN32
++    flags |= O_BINARY;
++#endif
+     if (flags & O_CREAT) {
+         ioc->fd = qemu_create(path, flags & ~O_CREAT, mode, errp);
+     } else {
+@@ -223,9 +226,8 @@ static int qio_channel_file_set_blocking(QIOChannel *ioc,
+                                          Error **errp)
+ {
+ #ifdef WIN32
+-    /* not implemented */
+-    error_setg_errno(errp, errno, "Failed to set FD nonblocking");
+-    return -1;
++    /* Regular files are always ready on Windows; treat as no-op like POSIX. */
++    return 0;
+ #else
+     QIOChannelFile *fioc = QIO_CHANNEL_FILE(ioc);
+ 
+@@ -297,13 +299,73 @@ static void qio_channel_file_set_aio_fd_handler(QIOChannel *ioc,
+                                         opaque);
+ }
+ 
++#ifdef WIN32
++typedef struct QIOChannelFileWin32Source {
++    GSource parent;
++    QIOChannel *ioc;
++    GIOCondition condition;
++} QIOChannelFileWin32Source;
++
++static gboolean
++qio_channel_file_win32_prepare(GSource *source G_GNUC_UNUSED, gint *timeout)
++{
++    *timeout = 0;
++    return TRUE;
++}
++
++static gboolean
++qio_channel_file_win32_check(GSource *source G_GNUC_UNUSED)
++{
++    return TRUE;
++}
++
++static gboolean
++qio_channel_file_win32_dispatch(GSource *source,
++                                GSourceFunc callback,
++                                gpointer user_data)
++{
++    QIOChannelFunc func = (QIOChannelFunc)callback;
++    QIOChannelFileWin32Source *ssource = (QIOChannelFileWin32Source *)source;
++
++    return (*func)(ssource->ioc, ssource->condition, user_data);
++}
++
++static void
++qio_channel_file_win32_finalize(GSource *source)
++{
++    QIOChannelFileWin32Source *ssource = (QIOChannelFileWin32Source *)source;
++
++    object_unref(OBJECT(ssource->ioc));
++}
++
++static GSourceFuncs qio_channel_file_win32_funcs = {
++    qio_channel_file_win32_prepare,
++    qio_channel_file_win32_check,
++    qio_channel_file_win32_dispatch,
++    qio_channel_file_win32_finalize,
++};
++#endif
++
+ static GSource *qio_channel_file_create_watch(QIOChannel *ioc,
+                                               GIOCondition condition)
+ {
++#ifdef WIN32
++    GSource *source;
++    QIOChannelFileWin32Source *ssource;
++
++    source = g_source_new(&qio_channel_file_win32_funcs,
++                          sizeof(QIOChannelFileWin32Source));
++    ssource = (QIOChannelFileWin32Source *)source;
++    ssource->ioc = ioc;
++    object_ref(OBJECT(ioc));
++    ssource->condition = condition;
++    return source;
++#else
+     QIOChannelFile *fioc = QIO_CHANNEL_FILE(ioc);
+     return qio_channel_create_fd_watch(ioc,
+                                        fioc->fd,
+                                        condition);
++#endif
+ }
+ 
+ static void qio_channel_file_class_init(ObjectClass *klass,

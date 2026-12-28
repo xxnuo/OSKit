@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xxnuo <alexcheery5@gmail.com>
+Date: Mon, 28 Dec 2026 22:03:29 +0800
+Subject: [PATCH] mem/win32: support CoW file-backed RAM mapping for
+ memory-backend-file
+
+---
+ backends/hostmem-file.c   |   2 +-
+ include/qemu/mmap-alloc.h |   4 ++
+ include/system/memory.h   |   2 +-
+ system/memory.c           |   2 +-
+ system/physmem.c          |  24 +++++---
+ util/oslib-win32.c        | 126 ++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 148 insertions(+), 12 deletions(-)
+
+diff --git a/backends/hostmem-file.c b/backends/hostmem-file.c
+index 6ad9cad..a3b0081 100644
+--- a/backends/hostmem-file.c
++++ b/backends/hostmem-file.c
+@@ -39,7 +39,7 @@ struct HostMemoryBackendFile {
+ static bool
+ file_backend_memory_alloc(HostMemoryBackend *backend, Error **errp)
+ {
+-#ifndef CONFIG_POSIX
++#if !defined(CONFIG_POSIX) && !defined(_WIN32)
+     error_setg(errp, "backend '%s' not supported on this host",
+                object_get_typename(OBJECT(backend)));
+     return false;
+diff --git a/include/qemu/mmap-alloc.h b/include/qemu/mmap-alloc.h
+index 8344daa..c8261a7 100644
+--- a/include/qemu/mmap-alloc.h
++++ b/include/qemu/mmap-alloc.h
+@@ -1,6 +1,10 @@
+ #ifndef QEMU_MMAP_ALLOC_H
+ #define QEMU_MMAP_ALLOC_H
+ 
++#ifndef MAP_FAILED
++#define MAP_FAILED ((void *)-1)
++#endif
++
+ typedef enum {
+     QEMU_FS_TYPE_UNKNOWN = 0,
+     QEMU_FS_TYPE_TMPFS,
+diff --git a/include/system/memory.h b/include/system/memory.h
+index 027ca81..c140d5d 100644
+--- a/include/system/memory.h
++++ b/include/system/memory.h
+@@ -1166,7 +1166,7 @@ bool memory_region_init_resizeable_ram(MemoryRegion *mr,
+                                                        uint64_t length,
+                                                        void *host),
+                                        Error **errp);
+-#ifdef CONFIG_POSIX
++#if defined(CONFIG_POSIX) || defined(_WIN32)
+ 
+ /**
+  * memory_region_init_ram_from_file:  Initialize RAM memory region with a
+diff --git a/system/memory.c b/system/memory.c
+index 56c5dd6..1f1fb30 100644
+--- a/system/memory.c
++++ b/system/memory.c
+@@ -1562,7 +1562,7 @@ bool memory_region_init_resizeable_ram(MemoryRegion *mr,
+     return memory_region_set_ram_block(mr, rb);
+ }
+ 
+-#if defined(CONFIG_POSIX) && !defined(EMSCRIPTEN)
++#if (defined(CONFIG_POSIX) || defined(_WIN32)) && !defined(EMSCRIPTEN)
+ bool memory_region_init_ram_from_file(MemoryRegion *mr, Object *owner,
+                                       const char *name, uint64_t size,
+                                       uint64_t align, uint32_t ram_flags,
+diff --git a/system/physmem.c b/system/physmem.c
+index a7300bb..d1b0134 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -80,9 +80,7 @@
+ #include "migration/vmstate.h"
+ 
+ #include "qemu/range.h"
+-#ifndef _WIN32
+ #include "qemu/mmap-alloc.h"
+-#endif
+ 
+ #ifdef CONFIG_LIBDAXCTL
+ #include <daxctl/libdaxctl.h>
+@@ -1537,11 +1535,17 @@ long qemu_maxrampagesize(void)
+     return pagesize;
+ }
+ 
+-#if defined(CONFIG_POSIX) && !defined(EMSCRIPTEN)
++#if (defined(CONFIG_POSIX) || defined(_WIN32)) && !defined(EMSCRIPTEN)
+ static int64_t get_file_size(int fd)
+ {
+     int64_t size;
+-#if defined(__linux__)
++#if defined(_WIN32)
++    size = _lseeki64(fd, 0, SEEK_END);
++    if (size < 0) {
++        return -errno;
++    }
++    return size;
++#elif defined(__linux__)
+     struct stat st;
+ 
+     if (fstat(fd, &st) < 0) {
+@@ -1634,7 +1638,7 @@ static int file_ram_open(const char *path,
+ 
+     *created = false;
+     for (;;) {
+-        fd = open(path, readonly ? O_RDONLY : O_RDWR);
++        fd = open(path, (readonly ? O_RDONLY : O_RDWR) | O_BINARY);
+         if (fd >= 0) {
+             /*
+              * open(O_RDONLY) won't fail with EISDIR. Check manually if we
+@@ -1664,7 +1668,7 @@ static int file_ram_open(const char *path,
+                 return -ENOENT;
+             }
+             /* @path names a file that doesn't exist, create it */
+-            fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
++            fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_BINARY, 0644);
+             if (fd >= 0) {
+                 *created = true;
+                 break;
+@@ -1683,9 +1687,11 @@ static int file_ram_open(const char *path,
+                                        sanitized_name);
+             g_free(sanitized_name);
+ 
+-            fd = mkstemp(filename);
++            fd = g_mkstemp(filename);
+             if (fd >= 0) {
++#ifndef _WIN32
+                 unlink(filename);
++#endif
+                 g_free(filename);
+                 break;
+             }
+@@ -2303,7 +2309,7 @@ out_free:
+     }
+ }
+ 
+-#if defined(CONFIG_POSIX) && !defined(EMSCRIPTEN)
++#if (defined(CONFIG_POSIX) || defined(_WIN32)) && !defined(EMSCRIPTEN)
+ RAMBlock *qemu_ram_alloc_from_fd(ram_addr_t size, ram_addr_t max_size,
+                                  qemu_ram_resize_cb resized, MemoryRegion *mr,
+                                  uint32_t ram_flags, int fd, off_t offset,
+@@ -2582,7 +2588,7 @@ static void reclaim_ramblock(RAMBlock *block)
+         ;
+     } else if (xen_map_cache_enabled()) {
+         xen_invalidate_map_cache_entry(block->host);
+-#if !defined(_WIN32) && !defined(EMSCRIPTEN)
++#if !defined(EMSCRIPTEN)
+     } else if (block->fd >= 0) {
+         qemu_ram_munmap(block->fd, block->host, block->max_length);
+         close(block->fd);
+diff --git a/util/oslib-win32.c b/util/oslib-win32.c
+index 5f3e8f4..f92dfd6 100644
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -34,6 +34,7 @@
+ #include "qemu/sockets.h"
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
++#include "qemu/mmap-alloc.h"
+ #include <malloc.h>
+ 
+ static int get_allocation_granularity(void)
+@@ -894,6 +895,131 @@ void qemu_win32_map_free(void *ptr, HANDLE h, Error **errp)
+     CloseHandle(h);
+ }
+ 
++QemuFsType qemu_fd_getfs(int fd)
++{
++    return QEMU_FS_TYPE_UNKNOWN;
++}
++
++size_t qemu_fd_getpagesize(int fd)
++{
++    return qemu_real_host_page_size();
++}
++
++void *qemu_ram_mmap(int fd,
++                    size_t size,
++                    size_t align,
++                    uint32_t qemu_map_flags,
++                    off_t map_offset)
++{
++    const bool noreserve = qemu_map_flags & QEMU_MAP_NORESERVE;
++    const bool readonly = qemu_map_flags & QEMU_MAP_READONLY;
++    const bool shared = qemu_map_flags & QEMU_MAP_SHARED;
++    const size_t gran = MAX((size_t)get_allocation_granularity(),
++                            qemu_real_host_page_size());
++    HANDLE hFile = INVALID_HANDLE_VALUE;
++    HANDLE hMapping;
++    DWORD protect;
++    DWORD access;
++    uint64_t off64 = (uint64_t)map_offset;
++    uint64_t max_end = off64 + (uint64_t)size;
++    void *ptr = NULL;
++
++    if (noreserve) {
++        error_report("Skipping reservation of swap space is not supported");
++        errno = ENOTSUP;
++        return MAP_FAILED;
++    }
++
++    if (off64 % gran != 0) {
++        error_report("Win32 file mapping offset 0x%" PRIx64
++                     " must be aligned to allocation granularity 0x%zx",
++                     off64, gran);
++        errno = EINVAL;
++        return MAP_FAILED;
++    }
++
++    if (fd >= 0) {
++        intptr_t osf = _get_osfhandle(fd);
++        if (osf == -1 || (HANDLE)osf == INVALID_HANDLE_VALUE) {
++            errno = EBADF;
++            return MAP_FAILED;
++        }
++        hFile = (HANDLE)osf;
++    }
++
++    if (!shared && fd >= 0) {
++        /*
++         * OS-level Copy-on-Write mapping over a GENERIC_READ (O_RDONLY) or
++         * read-write file handle, matching POSIX MAP_PRIVATE semantics so
++         * warm snapshot RAM files remain immutable across concurrent VMs.
++         */
++        protect = PAGE_WRITECOPY;
++        access = FILE_MAP_COPY;
++    } else if (readonly) {
++        protect = PAGE_READONLY;
++        access = FILE_MAP_READ;
++    } else {
++        protect = PAGE_READWRITE;
++        access = FILE_MAP_ALL_ACCESS;
++    }
++
++    {
++        DWORD max_hi = (fd >= 0 && (!shared || readonly))
++                       ? 0 : (DWORD)(max_end >> 32);
++        DWORD max_lo = (fd >= 0 && (!shared || readonly))
++                       ? 0 : (DWORD)(max_end & 0xffffffffU);
++        hMapping = CreateFileMapping(hFile, NULL, protect,
++                                     max_hi, max_lo, NULL);
++    }
++    if (hMapping == NULL) {
++        errno = (GetLastError() == ERROR_ACCESS_DENIED) ? EACCES : ENOMEM;
++        return MAP_FAILED;
++    }
++
++    align = MAX(align, gran);
++    if (align <= gran) {
++        ptr = MapViewOfFile(hMapping, access,
++                            (DWORD)(off64 >> 32),
++                            (DWORD)(off64 & 0xffffffffU),
++                            size);
++    } else {
++        int attempt;
++        for (attempt = 0; attempt < 8 && ptr == NULL; attempt++) {
++            void *placeholder = VirtualAlloc(NULL, size + align,
++                                             MEM_RESERVE, PAGE_NOACCESS);
++            uintptr_t aligned_addr;
++            if (!placeholder) {
++                break;
++            }
++            aligned_addr = QEMU_ALIGN_UP((uintptr_t)placeholder, align);
++            VirtualFree(placeholder, 0, MEM_RELEASE);
++            ptr = MapViewOfFileEx(hMapping, access,
++                                  (DWORD)(off64 >> 32),
++                                  (DWORD)(off64 & 0xffffffffU),
++                                  size, (LPVOID)aligned_addr);
++        }
++    }
++
++    /*
++     * Closing the section handle keeps the mapped view alive until
++     * UnmapViewOfFile() is called in qemu_ram_munmap().
++     */
++    CloseHandle(hMapping);
++
++    if (ptr == NULL) {
++        errno = ENOMEM;
++        return MAP_FAILED;
++    }
++    return ptr;
++}
++
++void qemu_ram_munmap(int fd, void *ptr, size_t size)
++{
++    if (ptr && ptr != MAP_FAILED) {
++        UnmapViewOfFile(ptr);
++    }
++}
++
+ int qemu_shm_alloc(size_t size, Error **errp)
+ {
+     error_setg(errp, "Shared memory is not supported.");

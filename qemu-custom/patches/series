@@ -1,0 +1,5 @@
+windows/0001-whpx-x86-allow-opt-in-paused-snapshot-migration-with-full-vcpu-a.patch
+windows/0002-io-channel-file-enable-binary-file-migration-channels-on-windows.patch
+windows/0003-whpx-arm64-support-opt-in-paused-snapshot-migration-with-vgicv3.patch
+windows/0004-mem-win32-support-cow-file-backed-ram-mapping-for-memory-backend.patch
+common/0005-util-thread-pool-prewarm-aio-workers-and-set-macos-p-core-qos.patch

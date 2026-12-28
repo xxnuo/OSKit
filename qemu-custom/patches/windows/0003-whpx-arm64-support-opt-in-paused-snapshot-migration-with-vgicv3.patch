@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xxnuo <alexcheery5@gmail.com>
+Date: Mon, 28 Dec 2026 22:02:06 +0800
+Subject: [PATCH] whpx/arm64: support opt-in paused snapshot migration with
+ vGICv3 and vtimer state
+
+---
+ hw/arm/Kconfig             |   2 +-
+ hw/intc/arm_gicv3_whpx.c   | 238 ++++++++++++++++++++++++++++++++++++-
+ target/arm/whpx/whpx-all.c | 115 ++++++++++++++++--
+ 3 files changed, 342 insertions(+), 13 deletions(-)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index e9f796f..6521307 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -2,7 +2,7 @@ config ARM_VIRT
+     bool
+     default y
+     depends on ARM
+-    depends on TCG || KVM || HVF
++    depends on TCG || KVM || HVF || WHPX
+     imply PCI_DEVICES
+     imply TEST_DEVICES
+     imply TPM_TIS_SYSBUS
+diff --git a/hw/intc/arm_gicv3_whpx.c b/hw/intc/arm_gicv3_whpx.c
+index 849a005..2bea39e 100644
+--- a/hw/intc/arm_gicv3_whpx.c
++++ b/hw/intc/arm_gicv3_whpx.c
+@@ -11,6 +11,7 @@
+ #include "qapi/error.h"
+ #include "hw/intc/arm_gicv3_common.h"
+ #include "qemu/error-report.h"
++#include "qemu/memalign.h"
+ #include "qemu/module.h"
+ #include "system/runstate.h"
+ #include "system/whpx.h"
+@@ -32,6 +33,8 @@ struct WHPXARMGICv3Class {
+     ResettablePhases parent_phases;
+ };
+ 
++#define WHPX_GICD_IROUTER_IRM (1ULL << 31)
++
+ OBJECT_DECLARE_TYPE(GICv3State, WHPXARMGICv3Class, WHPX_GICV3)
+ 
+ /* TODO: Implement GIC state save-restore */
+@@ -41,11 +44,235 @@ static void whpx_gicv3_check(GICv3State *s)
+ 
+ static void whpx_gicv3_put(GICv3State *s)
+ {
++    struct whpx_state *whpx = &whpx_global;
++    size_t page_size = qemu_real_host_page_size();
++    size_t global_entries, global_bytes, global_alloc;
++    WHV_ARM64_GLOBAL_INTERRUPT_CONTROLLER_STATE *gstate;
++    WHV_ARM64_LOCAL_INTERRUPT_CONTROLLER_STATE *lstate;
++    UINT32 written = 0;
++    HRESULT hr;
++    uint32_t i, irq, idx;
++
+     whpx_gicv3_check(s);
++
++    if (!whpx->migration_allowed || !whpx->partition ||
++        !whp_dispatch.WHvGetVirtualProcessorState ||
++        !whp_dispatch.WHvSetVirtualProcessorState) {
++        return;
++    }
++
++    global_entries = (s->num_irq > GIC_INTERNAL) ? (s->num_irq - GIC_INTERNAL) : 0;
++    global_bytes = offsetof(WHV_ARM64_GLOBAL_INTERRUPT_CONTROLLER_STATE,
++                            Interrupts) +
++                   global_entries * sizeof(WHV_ARM64_GLOBAL_INTERRUPT_STATE);
++    global_alloc = ROUND_UP(MAX(global_bytes, sizeof(*gstate)), page_size);
++    gstate = qemu_memalign(page_size, global_alloc);
++    memset(gstate, 0, global_alloc);
++
++    hr = whp_dispatch.WHvGetVirtualProcessorState(
++        whpx->partition, WHV_ANY_VP,
++        WHvVirtualProcessorStateTypeGlobalInterruptState,
++        gstate, global_alloc, &written);
++    if (FAILED(hr)) {
++        gstate->Version = WHV_ARM64_GLOBAL_INTERRUPT_CONTROLLER_STATE_VERSION_CURRENT;
++        gstate->GicVersion = 3;
++        gstate->NumInterrupts = global_entries;
++        for (idx = 0; idx < global_entries; idx++) {
++            gstate->Interrupts[idx].InterruptId = GIC_INTERNAL + idx;
++        }
++    }
++
++    gstate->GicdCtlrEnableGrp1A = !!(s->gicd_ctlr & GICD_CTLR_EN_GRP1NS);
++    for (idx = 0; idx < gstate->NumInterrupts; idx++) {
++        WHV_ARM64_GLOBAL_INTERRUPT_STATE *entry = &gstate->Interrupts[idx];
++        irq = entry->InterruptId;
++        if (irq < GIC_INTERNAL || irq >= s->num_irq) {
++            continue;
++        }
++        entry->TargetMpidr = (uint32_t)(extract64(s->gicd_irouter[irq], 0, 24) |
++                             (extract64(s->gicd_irouter[irq], 32, 8) << 24));
++        entry->InterruptState.Enabled = !!gicv3_gicd_enabled_test(s, irq);
++        entry->InterruptState.EdgeTriggered = !!gicv3_gicd_edge_trigger_test(s, irq);
++        entry->InterruptState.Asserted = !!gicv3_gicd_level_test(s, irq);
++        entry->InterruptState.SetPending = !!gicv3_gicd_pending_test(s, irq);
++        entry->InterruptState.Active = !!gicv3_gicd_active_test(s, irq);
++        entry->InterruptState.Direct = !(s->gicd_irouter[irq] & WHPX_GICD_IROUTER_IRM);
++        entry->InterruptState.GicrIpriorityrConfigured = s->gicd_ipriority[irq];
++    }
++
++    hr = whp_dispatch.WHvSetVirtualProcessorState(
++        whpx->partition, WHV_ANY_VP,
++        WHvVirtualProcessorStateTypeGlobalInterruptState,
++        gstate, global_alloc);
++    if (FAILED(hr) && runstate_check(RUN_STATE_INMIGRATE)) {
++        warn_report("WHPX: Failed to restore global GICv3 state: hr=%08lx", hr);
++    }
++    qemu_vfree(gstate);
++
++    lstate = qemu_memalign(page_size, ROUND_UP(sizeof(*lstate), page_size));
++    for (i = 0; i < s->num_cpu; i++) {
++        GICv3CPUState *c = &s->cpu[i];
++        size_t local_alloc = ROUND_UP(sizeof(*lstate), page_size);
++        uint32_t b;
++
++        memset(lstate, 0, local_alloc);
++        written = 0;
++        hr = whp_dispatch.WHvGetVirtualProcessorState(
++            whpx->partition, i,
++            WHvVirtualProcessorStateTypeInterruptControllerState,
++            lstate, local_alloc, &written);
++        if (FAILED(hr)) {
++            lstate->Version = WHV_ARM64_INTERRUPT_CONTROLLER_STATE_VERSION_CURRENT;
++            lstate->GicVersion = 3;
++        }
++
++        lstate->IccIgrpen1El1 = c->icc_igrpen[GICV3_G1NS];
++        lstate->GicrCtlrEnableLpis = !!(c->gicr_ctlr & GICR_CTLR_ENABLE_LPIS);
++        lstate->IccBpr1El1 = c->icc_bpr[GICV3_G1NS];
++        lstate->IccPmrEl1 = c->icc_pmr_el1;
++        lstate->GicrPropbaser = c->gicr_propbaser;
++        lstate->GicrPendbaser = c->gicr_pendbaser;
++        for (b = 0; b < 4; b++) {
++            lstate->IchAp1REl2[b] = (uint32_t)c->icc_apr[GICV3_G1NS][b];
++        }
++        for (b = 0; b < GIC_INTERNAL; b++) {
++            lstate->BankedInterruptState[b].Enabled =
++                extract32(c->gicr_ienabler0, b, 1);
++            lstate->BankedInterruptState[b].EdgeTriggered =
++                extract32(c->edge_trigger, b, 1);
++            lstate->BankedInterruptState[b].SetPending =
++                extract32(c->gicr_ipendr0, b, 1);
++            lstate->BankedInterruptState[b].Active =
++                extract32(c->gicr_iactiver0, b, 1);
++            lstate->BankedInterruptState[b].GicrIpriorityrConfigured =
++                c->gicr_ipriorityr[b];
++        }
++
++        hr = whp_dispatch.WHvSetVirtualProcessorState(
++            whpx->partition, i,
++            WHvVirtualProcessorStateTypeInterruptControllerState,
++            lstate, local_alloc);
++        if (FAILED(hr) && runstate_check(RUN_STATE_INMIGRATE)) {
++            warn_report("WHPX: Failed to restore vCPU %u GICv3 state: hr=%08lx",
++                        i, hr);
++        }
++    }
++    qemu_vfree(lstate);
+ }
+ 
+ static void whpx_gicv3_get(GICv3State *s)
+ {
++    struct whpx_state *whpx = &whpx_global;
++    size_t page_size = qemu_real_host_page_size();
++    size_t global_entries, global_bytes, global_alloc;
++    WHV_ARM64_GLOBAL_INTERRUPT_CONTROLLER_STATE *gstate;
++    WHV_ARM64_LOCAL_INTERRUPT_CONTROLLER_STATE *lstate;
++    UINT32 written = 0;
++    HRESULT hr;
++    uint32_t i, irq, idx;
++
++    if (!whpx->migration_allowed || !whpx->partition ||
++        !whp_dispatch.WHvGetVirtualProcessorState) {
++        return;
++    }
++
++    global_entries = (s->num_irq > GIC_INTERNAL) ? (s->num_irq - GIC_INTERNAL) : 0;
++    global_bytes = offsetof(WHV_ARM64_GLOBAL_INTERRUPT_CONTROLLER_STATE,
++                            Interrupts) +
++                   global_entries * sizeof(WHV_ARM64_GLOBAL_INTERRUPT_STATE);
++    global_alloc = ROUND_UP(MAX(global_bytes, sizeof(*gstate)), page_size);
++    gstate = qemu_memalign(page_size, global_alloc);
++    memset(gstate, 0, global_alloc);
++
++    hr = whp_dispatch.WHvGetVirtualProcessorState(
++        whpx->partition, WHV_ANY_VP,
++        WHvVirtualProcessorStateTypeGlobalInterruptState,
++        gstate, global_alloc, &written);
++    if (SUCCEEDED(hr)) {
++        if (gstate->GicdCtlrEnableGrp1A) {
++            s->gicd_ctlr |= GICD_CTLR_EN_GRP1NS;
++        } else {
++            s->gicd_ctlr &= ~GICD_CTLR_EN_GRP1NS;
++        }
++        for (idx = 0; idx < gstate->NumInterrupts; idx++) {
++            const WHV_ARM64_GLOBAL_INTERRUPT_STATE *entry = &gstate->Interrupts[idx];
++            irq = entry->InterruptId;
++            if (irq < GIC_INTERNAL || irq >= s->num_irq) {
++                continue;
++            }
++            gicv3_gicd_group_set(s, irq);
++            gicv3_gicd_enabled_replace(s, irq, entry->InterruptState.Enabled);
++            gicv3_gicd_edge_trigger_replace(s, irq,
++                                            entry->InterruptState.EdgeTriggered);
++            gicv3_gicd_level_replace(s, irq, entry->InterruptState.Asserted);
++            gicv3_gicd_pending_replace(s, irq, entry->InterruptState.SetPending);
++            gicv3_gicd_active_replace(s, irq, entry->InterruptState.Active);
++            s->gicd_ipriority[irq] = entry->InterruptState.GicrIpriorityrConfigured;
++            s->gicd_irouter[irq] =
++                (uint64_t)(entry->TargetMpidr & 0x00ffffffU) |
++                ((uint64_t)(entry->TargetMpidr >> 24) << 32) |
++                (entry->InterruptState.Direct ? 0 : WHPX_GICD_IROUTER_IRM);
++        }
++    } else {
++        warn_report("WHPX: Failed to query global GICv3 state: hr=%08lx", hr);
++    }
++    qemu_vfree(gstate);
++
++    lstate = qemu_memalign(page_size, ROUND_UP(sizeof(*lstate), page_size));
++    for (i = 0; i < s->num_cpu; i++) {
++        GICv3CPUState *c = &s->cpu[i];
++        size_t local_alloc = ROUND_UP(sizeof(*lstate), page_size);
++        uint32_t b;
++
++        memset(lstate, 0, local_alloc);
++        written = 0;
++        hr = whp_dispatch.WHvGetVirtualProcessorState(
++            whpx->partition, i,
++            WHvVirtualProcessorStateTypeInterruptControllerState,
++            lstate, local_alloc, &written);
++        if (FAILED(hr)) {
++            warn_report("WHPX: Failed to query vCPU %u GICv3 state: hr=%08lx",
++                        i, hr);
++            continue;
++        }
++
++        c->icc_sre_el1 = 0x7;
++        c->icc_igrpen[GICV3_G1NS] = lstate->IccIgrpen1El1;
++        if (lstate->GicrCtlrEnableLpis) {
++            c->gicr_ctlr |= GICR_CTLR_ENABLE_LPIS;
++        } else {
++            c->gicr_ctlr &= ~GICR_CTLR_ENABLE_LPIS;
++        }
++        c->icc_bpr[GICV3_G1NS] = lstate->IccBpr1El1;
++        c->icc_pmr_el1 = lstate->IccPmrEl1;
++        c->gicr_propbaser = lstate->GicrPropbaser;
++        c->gicr_pendbaser = lstate->GicrPendbaser;
++        c->gicr_igroupr0 = 0xffffffffU;
++        c->gicr_ienabler0 = 0;
++        c->edge_trigger = 0;
++        c->gicr_ipendr0 = 0;
++        c->gicr_iactiver0 = 0;
++        for (b = 0; b < 4; b++) {
++            c->icc_apr[GICV3_G1NS][b] = lstate->IchAp1REl2[b];
++        }
++        for (b = 0; b < GIC_INTERNAL; b++) {
++            if (lstate->BankedInterruptState[b].Enabled) {
++                c->gicr_ienabler0 |= (1U << b);
++            }
++            if (lstate->BankedInterruptState[b].EdgeTriggered) {
++                c->edge_trigger |= (1U << b);
++            }
++            if (lstate->BankedInterruptState[b].SetPending) {
++                c->gicr_ipendr0 |= (1U << b);
++            }
++            if (lstate->BankedInterruptState[b].Active) {
++                c->gicr_iactiver0 |= (1U << b);
++            }
++            c->gicr_ipriorityr[b] =
++                lstate->BankedInterruptState[b].GicrIpriorityrConfigured;
++        }
++    }
++    qemu_vfree(lstate);
+ }
+ 
+ static void whpx_gicv3_set_irq(void *opaque, int irq, int level)
+@@ -198,10 +425,13 @@ static void whpx_gicv3_realize(DeviceState *dev, Error **errp)
+         return;
+     }
+ 
+-    error_setg(&s->migration_blocker,
+-        "Live migration disabled because GIC state save/restore not supported on WHPX");
+-    if (migrate_add_blocker(&s->migration_blocker, errp) < 0) {
+-        error_report_err(*errp);
++    if (!whpx_global.migration_allowed) {
++        error_setg(&s->migration_blocker,
++            "Live migration disabled because GIC state save/restore requires "
++            "-accel whpx,migration=on");
++        if (migrate_add_blocker(&s->migration_blocker, errp) < 0) {
++            error_report_err(*errp);
++        }
+     }
+ }
+ 
+diff --git a/target/arm/whpx/whpx-all.c b/target/arm/whpx/whpx-all.c
+index ded42c9..c3732d8 100644
+--- a/target/arm/whpx/whpx-all.c
++++ b/target/arm/whpx/whpx-all.c
+@@ -23,6 +23,7 @@
+ #include "qapi/qapi-types-common.h"
+ #include "qapi/qapi-visit-common.h"
+ #include "migration/blocker.h"
++#include "migration/vmstate.h"
+ #include "accel/accel-cpu-target.h"
+ #include <winerror.h>
+ 
+@@ -416,7 +417,10 @@ int whpx_vcpu_run(CPUState *cpu)
+     do {
+         bool advance_pc = false;
+         if (cpu->vcpu_dirty) {
+-            whpx_set_registers(cpu, WHPX_LEVEL_RUNTIME_STATE);
++            int level = vcpu->need_full_state ? WHPX_LEVEL_FULL_STATE
++                                              : WHPX_LEVEL_RUNTIME_STATE;
++            whpx_set_registers(cpu, level);
++            vcpu->need_full_state = false;
+             cpu->vcpu_dirty = false;
+         }
+ 
+@@ -561,6 +565,16 @@ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level)
+ 
+     assert(write_list_to_cpustate(arm_cpu));
+     aarch64_restore_sp(env, arm_current_el(env));
++
++    /*
++     * Ensure the active stack pointer in WHvArm64RegisterSp is reflected in
++     * both env->xregs[31] and the banked sp_el[] / cpreg list for migration.
++     */
++    clean_whv_register_value(&val);
++    whpx_get_reg(cpu, WHvArm64RegisterSp, &val);
++    env->xregs[31] = val.Reg64;
++    aarch64_save_sp(env, arm_current_el(env));
++    assert(write_cpustate_to_list(arm_cpu, false));
+ }
+ 
+ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
+@@ -614,17 +628,25 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
+         }
+     }
+ 
+-    if (level == WHPX_LEVEL_RESET_STATE) {
++    clean_whv_register_value(&val);
++    val.Reg64 = env->xregs[31];
++    whpx_set_reg(cpu, WHvArm64RegisterSp, val);
++
++    if (level >= WHPX_LEVEL_FULL_STATE) {
++        clean_whv_register_value(&val);
++        val.Reg64 = GET_IDREG(&arm_cpu->isar, MIDR);
++        whpx_set_reg(cpu, WHvArm64RegisterMidrEl1, val);
++
++        clean_whv_register_value(&val);
++        val.Reg64 = GET_IDREG(&arm_cpu->isar, MPIDR);
++        whpx_set_reg(cpu, WHvArm64RegisterMpidrEl1, val);
++
+         /*
+          * WHPX keeps the "vCPU is in a low-power wait" state (entered when the
+          * guest executes WFI/WFE) in WHvRegisterInternalActivityState, and that
+          * state is not affected by writing the architectural registers above.
+-         * If the guest happened to be idle when the reset was requested, the
+-         * vCPU would stay suspended forever.
+-         *
+-         * StartupSuspend is the bit WHP uses to hold a vCPU that has not been
+-         * started yet, and it is how secondary vCPUs are parked until PSCI
+-         * CPU_ON releases them.
++         * Synchronize StartupSuspend with arm_cpu->power_state on reset, init,
++         * and snapshot loadvm so online secondary vCPUs wake up immediately.
+          */
+         WHV_REGISTER_NAME name = WHvRegisterInternalActivityState;
+         bool powered_off = arm_cpu->power_state == PSCI_OFF;
+@@ -647,6 +669,70 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
+ }
+ 
+ static uint32_t max_vcpu_index;
++static Error *whpx_migration_blocker;
++
++typedef struct WHPXArmVTimerState {
++    uint64_t cntvct_el0;
++} WHPXArmVTimerState;
++
++static WHPXArmVTimerState whpx_vtimer;
++
++static void whpx_vtimer_vm_state_change(void *opaque, bool running,
++                                        RunState state)
++{
++    WHPXArmVTimerState *s = opaque;
++
++    if (!running && whpx_global.partition != NULL) {
++        WHV_REGISTER_VALUE val;
++        clean_whv_register_value(&val);
++        whpx_get_global_reg(WHvArm64RegisterCntvctEl0, &val);
++        s->cntvct_el0 = val.Reg64;
++    }
++}
++
++static int whpx_vtimer_pre_save(void *opaque)
++{
++    WHPXArmVTimerState *s = opaque;
++
++    if (runstate_is_running() && whpx_global.partition != NULL) {
++        WHV_REGISTER_VALUE val;
++        clean_whv_register_value(&val);
++        whpx_get_global_reg(WHvArm64RegisterCntvctEl0, &val);
++        s->cntvct_el0 = val.Reg64;
++    }
++    return 0;
++}
++
++static int whpx_vtimer_post_load(void *opaque, int version_id)
++{
++    WHPXArmVTimerState *s = opaque;
++
++    if (whpx_global.partition != NULL) {
++        WHV_REGISTER_VALUE val;
++        clean_whv_register_value(&val);
++        val.Reg64 = s->cntvct_el0;
++        whpx_set_global_reg(WHvArm64RegisterCntvctEl0, val);
++    }
++    return 0;
++}
++
++static bool whpx_vtimer_needed(void *opaque)
++{
++    return whpx_global.migration_allowed;
++}
++
++static const VMStateDescription vmstate_whpx_vtimer = {
++    .name = "whpx-arm-vtimer",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = whpx_vtimer_needed,
++    .pre_save = whpx_vtimer_pre_save,
++    .post_load = whpx_vtimer_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64(cntvct_el0, WHPXArmVTimerState),
++        VMSTATE_END_OF_LIST()
++    },
++};
+ 
+ static void whpx_cpu_update_state(void *opaque, bool running, RunState state)
+ {
+@@ -790,8 +876,19 @@ int whpx_init_vcpu(CPUState *cpu)
+     uint32_t sregs_match_len = ARRAY_SIZE(whpx_sreg_match);
+     uint32_t sregs_cnt = 0;
+     WHV_REGISTER_VALUE val;
++    Error *local_error = NULL;
+     int i;
+ 
++    if (!whpx->migration_allowed && whpx_migration_blocker == NULL) {
++        error_setg(&whpx_migration_blocker,
++                   "State blocked due to missing dirty memory tracking support; "
++                   "use -accel whpx,migration=on for paused snapshot migration");
++        if (migrate_add_blocker(&whpx_migration_blocker, &local_error) < 0) {
++            error_report_err(local_error);
++            return -EINVAL;
++        }
++    }
++
+     hr = whp_dispatch.WHvCreateVirtualProcessor(
+         whpx->partition, cpu->cpu_index, 0);
+     if (FAILED(hr)) {
+@@ -1024,6 +1121,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+     }
+ 
+     whpx_memory_init();
++    vmstate_register(NULL, 0, &vmstate_whpx_vtimer, &whpx_vtimer);
++    qemu_add_vm_change_state_handler(whpx_vtimer_vm_state_change, &whpx_vtimer);
+ 
+     return 0;
+ 
