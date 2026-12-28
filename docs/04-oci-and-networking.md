@@ -2,7 +2,7 @@
 
 ## 1. OCI 虚拟机镜像分发规范
 
-为了直接复用现有的容器镜像生态（GitHub Container Registry `ghcr.io`、Docker Hub、Harbor、阿里云 ACR 等），OSKit 采用**完全兼容 OCI Image Specification v1** 的清单结构分发系统镜像与二开定制层。
+为了直接兼容现有的容器镜像生态（开发与跨设备联调阶段优先使用**本地/局域网临时 OCI Registry**，暂不推送公网 GHCR；生产可无缝对接任意 Harbor、Docker Registry v2、GHCR 等），OSKit 采用**完全兼容 OCI Image Specification v1** 的清单结构分发系统镜像与二开定制层，并内置 `oskit registry insecure add <host:port>`（参考 `kiri registry insecure`）开箱支持局域网无 TLS 临时镜像仓库。
 
 ### 1.1 Manifest 与 MediaType 定义
 

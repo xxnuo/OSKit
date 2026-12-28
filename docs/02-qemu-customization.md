@@ -1,13 +1,14 @@
 # QEMU 11.2.0 深度裁剪、跨平台加速与定制开发方案
 
-## 1. 源码目录与双轨跟踪策略
+## 1. 源码目录、GitHub Fork 与 Git Submodule 跟踪策略
 
-按项目规范，我们将上游 QEMU 源码完整克隆至 `/home/xxnuo/projects/OSKit/QEMU`，并采用**“源码树分支开发 + 声明式补丁集导出”双轨模式**：
+按已确认决策，我们在 GitHub 下建立 **`https://github.com/xxnuo/QEMU.git` Fork**（基于上游 `v11.2.0` tag 拉出 `oskit-11.2` 定制开发分支），并将 `/home/xxnuo/projects/OSKit/QEMU` 作为 **Git Submodule** 挂载到主仓中进行源码跟踪与定制开发；同时在 `qemu-custom/` 中保留白名单 Kconfig、跨平台构建脚本与补丁导出工具（便于后续升级上游大版本时审阅 diff 与 rebase）：
 
 ```text
 OSKit/
-├── QEMU/                          # 克隆自上游 QEMU (锚定 v11.2.0 tag，维护 oskit-11.2 分支)
-└── qemu-custom/                   # OSKit 裁剪配置、补丁清单与跨平台自动化构建脚本
+├── .gitmodules                    # 绑定 OSKit/QEMU -> https://github.com/xxnuo/QEMU.git (branch = oskit-11.2)
+├── QEMU/                          # Git Submodule：完整 QEMU 11.2.0 定制源码树
+└── qemu-custom/                   # OSKit 裁剪配置、补丁导出备份与跨平台自动化构建脚本
     ├── VERSION                    # 锁定上游基线版本、commit hash 与依赖库版本 (libslirp, liburing, zstd)
     ├── configs/
     │   ├── x86_64-oskit.mak       # x86_64-softmmu 最小白名单设备 Kconfig (仅 Q35)

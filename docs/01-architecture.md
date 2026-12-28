@@ -8,14 +8,14 @@ OSKit 在使用体验和系统架构上完整借鉴 Docker 与 `kiri`（纯 Rust
 
 ```mermaid
 flowchart LR
-    subgraph Clients["客户端与上层调用方"]
-        CLI["oskit CLI (Docker 风格命令)"]
-        RK["RunnerKit v2 (oskit-client Rust SDK)"]
-        HTTP["REST / Unix Socket / Named Pipe 调用方"]
+    subgraph Clients["客户端与上层调用方 (Kiri 同级 Docker 协议兼容)"]
+        DockerCLI["原版 docker CLI / docker compose (--context oskit)"]
+        CLI["oskit CLI (无缝透传 Docker 命令 + VM 专属增强命令)"]
+        RK["RunnerKit v2 (oskit-client / Docker Socket)"]
     end
 
     subgraph HostDaemon["宿主机守护进程 (oskitd)"]
-        API["HTTP/1.1 & Streaming API 层"]
+        API["Docker Engine HTTP API (v1.24~1.48) & Hijack 流升级层"]
         Engine["Engine 状态机 (redb: state.db / images.db)"]
         Img["oskit-image (OCI 分块拉取/推送/OSKitfile 构建)"]
         Store["oskit-store (Reflink Raw / 256K QCOW2 / Block Volume)"]
@@ -28,9 +28,9 @@ flowchart LR
         Proc["用户任务进程 / PTY / ConPTY / Actions Runner"]
     end
 
+    DockerCLI --> API
     CLI --> API
     RK --> API
-    HTTP --> API
     API --> Engine
     Engine --> Img
     Engine --> Store
@@ -80,36 +80,48 @@ OSKit/
 
 ---
 
-## 3. 完整对齐 Docker 的 CLI 与本地 API 体系
+## 3. Kiri 同等级的 Docker Engine API (v1.48) 协议级兼容体系
 
-OSKit 不发明晦涩的虚拟机专有命令（无需手写几百个字符的 `qemu-system-*` 参数或 libvirt XML），所有核心概念与 Docker 保持 1:1 映射：
+按明确决策，OSKit 的 Docker 兼容层**直接对齐 `kiri` 的完整兼容等级**：不仅 `oskit` CLI 命令与 Docker 一致，守护进程 `oskitd` 更直接在底层实现 **Docker Engine HTTP API（v1.24 ~ v1.48）** 并自动注册 `oskit` Docker Context（`docker context create oskit`）。
 
-| Docker 概念 | OSKit 对应概念 | CLI 命令示例 |
+这意味着：**原版 `docker` CLI、`docker compose` 以及任何标准 Docker SDK 均无需修改即可直连 `oskitd`，像编排容器一样编排 Linux / Windows / macOS 虚拟机**（例如通过一份 `compose.yaml` 用 `docker --context oskit compose up -d` 同时拉起一台 Windows 构建机 + 一台 Linux 服务机并自动内网互通）。
+
+### 3.1 CLI 路由与 Docker Context 协同（借鉴 `kiri/src/docker.rs` + `daemon/`）
+
+- **标准 Docker 生态直连**：
+  - `oskit setup` 自动创建名为 `oskit` 的非侵入式 Docker Context（指向 `~/.oskit/run/docker.sock` 或 Windows `npipe:////./pipe/oskit`，绝不强改宿主机已有 Docker Engine 的 `/var/run/docker.sock`）。
+  - 用户可直接运行 `docker --context oskit run --rm -it ...` 或切换上下文后直接用 `docker`、`docker compose`。
+- **`oskit` CLI 双模调度**：
+  - 当执行 40+ 个标准 Docker 子命令（`oskit run`、`oskit ps`、`oskit exec`、`oskit logs`、`oskit attach`、`oskit stop`、`oskit rm`、`oskit cp`、`oskit pull`、`oskit push`、`oskit images`、`oskit commit`、`oskit compose`、`oskit volume`、`oskit network` 等）时：支持与 `kiri` 一致地绑定 `DOCKER_HOST` 驱动标准客户端或内置轻量协议层，100% 保留 TTY、信号透传与退出码语义；`oskit build` 直接路由至内置 VM 镜像构建器（处理 `OSKitfile` / `Dockerfile`）。
+  - 同时提供虚拟机专属增强子命令：
+    - `oskit engine start | stop | restart | status [--json]`
+    - `oskit warmup <image>` / `oskit snapshot ls | rm | prune`（管理本地 `SharedRam` CoW 快照）
+    - `oskit image bootstrap linux | windows | macos`（从官方源合成基准 VM 镜像）
+    - `oskit registry insecure | mirror ...`（配置本地/局域网临时 OCI Registry 与镜像源）
+    - `oskit storage status | reclaim`（在线空间回收与稀疏打洞）
+    - `oskit doctor [--json]`（硬件虚拟化 KVM/WHPX/HVF 权限与依赖一键诊断）
+
+### 3.2 Docker Engine API v1.48 端点与虚拟机语义映射
+
+参考 `kiri/crates/kiri/src/daemon/{http.rs, api.rs, ops.rs}`，内置零重型框架开销的高性能 HTTP/1.1 服务端（支持 `Content-Length`、`Transfer-Encoding: chunked`、`100-continue`、大文件 tar 流以及 `Connection: Upgrade` TCP/tty 双向流劫持）：
+
+| Docker Engine API 路由域 | 核心端点 | OSKit 虚拟机底层映射语义 |
 |---|---|---|
-| Container | VM Instance（支持持久实例与 `--rm` 瞬态实例） | `oskit run --rm -it -v cargo:/cache -p 8080:80 ubuntu:24.04 bash` |
-| Image | OCI VM Image（含 OS/Arch、基础盘层、增量层与默认配置） | `oskit pull ghcr.io/oskit/windows-2025:amd64` / `oskit images` |
-| Dockerfile | `OSKitfile`（声明式二开定制虚拟机系统镜像） | `oskit build -t my-runner:win-rust -f OSKitfile .` |
-| `docker commit` | 将交互修改后的虚拟机固化为新 OCI 镜像层 | `oskit commit dev-mac my-runner:macos-xcode26` |
-| `docker exec` | 免 SSH 通过 `oskit-agent` 在 VM 内拉起交互/后台进程 | `oskit exec -it win-build pwsh` |
-| `docker logs / cp` | 实例控制台/主进程实时输出流；宿主机与 VM 双向高速传文件 | `oskit logs -f rk-job-1` / `oskit cp ./app.zip win-build:C:/work/` |
-| Volume | Named Block Volume（原生块设备卷）与 Host Bind Mount | `oskit volume create rk-cache --size 100G` / `oskit volume ls` |
-| Network | 用户态虚拟子网（支持多 VM 域名互访与端口映射） | `oskit network create ci-net` / `oskit network ls` |
-| 特有增强命令 | 预热/管理本地 `SharedRam` 极速热启动快照与环境自检 | `oskit warmup <image>` / `oskit snapshot ls` / `oskit doctor` |
+| **Containers (VMs)** | `POST /containers/create`, `/start`, `/stop`, `/kill`, `/restart`, `/pause`, `/unpause`, `/wait`, `DELETE /containers/{id}`, `GET /containers/json`, `/containers/{id}/json` | 每个 Container ID 对应一台 OSKit VM 实例；`pause/unpause` 映射为 QMP `stop`/`cont`；`HostConfig.NanoCpus` -> `-smp`；`HostConfig.Memory` -> Guest RAM；`--storage-opt size=80G` -> 根盘在线扩容；`--rm` / `AutoRemove` -> 启用 `--ephemeral` (`cache.no-flush=on`) 并在退出时销毁实例盘 |
+| **Exec & Streams** | `POST /containers/{id}/exec`, `/exec/{id}/start`, `/exec/{id}/resize`, `/exec/{id}/json`, `/containers/{id}/attach`, `/containers/{id}/logs` | HTTP Hijack 升级为裸双向流（支持 Docker 8 字节 multiplexed stream 头与 raw TTY 模式），直接桥接至 `oskit-proto` 的 `OP_EXEC_START` / `OP_STDIN` / `OP_STDOUT` / `OP_RESIZE_PTY` |
+| **Archive (`docker cp`)** | `GET / PUT /containers/{id}/archive` | 宿主机与 Guest `oskit-agent` 之间直接流式解包/打包 tar 流，落盘至目标路径 |
+| **Images & Build** | `POST /images/create` (pull), `/images/{name}/push`, `/images/{name}/tag`, `/commit`, `/build`, `/images/load`, `GET /images/get`, `/images/json` | 对接 `oskit-image` OCI 分块推拉引擎与 `OSKitfile` 构建器；支持 `?platform=windows/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64` 跨系统多架构选择 |
+| **Volumes** | `POST /volumes/create`, `GET /volumes`, `/volumes/{name}`, `DELETE /volumes/{name}`, `/volumes/prune` | 默认创建原生高性能块设备卷（Named Block Volume，`DriverOpts` 支持 `size=100G`、`mode=cow`、`fs=ext4\|ntfs\|apfs`）；`HostConfig.Binds` 宿主机路径自动路由至 `vhost-user-fs` / `oskit-fs` |
+| **Networks** | `POST /networks/create`, `GET /networks`, `/networks/{id}/connect`, `/disconnect`, `DELETE /networks/{id}` | 对接 `oskit-net` 用户态虚拟交换机、IPAM 地址池、嵌入式 DNS 服务发现与 `PortBindings` (`-p`) |
+| **System & Events** | `GET /_ping`, `/version`, `/info`, `/events`, `/system/df` | 报告 Engine API `1.48`、宿主机硬件加速能力与存储占用；`/events` 实时推送 VM `create/start/die/destroy` 事件流供 `docker compose` 与 `RunnerKit` 订阅 |
 
-### 3.1 智能高性能默认参数（一键开箱即用）
+### 3.3 智能高性能默认参数（一键开箱即用）
 
-用户执行一行最简命令 `oskit run -it ghcr.io/oskit/windows:11` 时，OSKit 自动完成全部调优，无需传任何底层虚拟化开关：
+用户执行一行最简命令 `oskit run -it local-reg:5000/oskit/windows:11`（或 `docker --context oskit run -it ...`）时，OSKit 自动完成全部调优，无需传任何底层虚拟化开关：
 
-- **架构与加速器自动决策**：检测镜像架构与宿主机架构，同构自动启用 `KVM` / `WHPX` / `HVF`（macOS ARM64 跑 macOS ARM64 自动路由至 `AppleVzMacDriver`），异构自动启用 `MTTCG (tb-size=1024)`。
-- **动态资源配比**：未显式传 `--cpus` / `--memory` 时，按客体系统类型分配黄金默认值（Linux 默认 `min(4, host_cpus/2)` 核 + `4 GiB` 内存；Windows / macOS 默认 `min(4, host_cpus/2)` 核 + `6 GiB` 内存，避免类似 macOS Sequoia `2 GiB` 触发内核内存压力导致磁盘缓存剧烈抖动的问题）。
-- **热快照自动命中**：若该镜像与资源规格已存在本地 `FAST_BOOT` 快照，自动走 `SharedRam` CoW 亚秒/秒级热恢复；若不存在，冷启动并在首次就绪时可选自动生成快照缓存。
-
-### 3.2 本地守护进程通信接口
-
-- **监听端点**：
-  - Linux / macOS：`unix://$HOME/.oskit/run/oskit.sock`（无需 root 即可在当前用户态运行全部功能）
-  - Windows：`\\.\pipe\oskit` Named Pipe
-- **协议规范**：HTTP/1.1 JSON + 二进制流升级（Hijack Upgrade，用于 `run -it`、`exec -it` 的双向终端流、`logs -f` 实时日志流及 `cp` tar 流），同时暴露 `/v1/events` 生命周期事件流供 `RunnerKit` 实时订阅实例状态变化。
+- **架构与加速器自动决策**：检测镜像 `os/architecture` 与宿主机平台，同构自动启用 `KVM` / `WHPX` / `HVF`（`darwin-arm64` 跑 `darwin/arm64` 自动路由至 `AppleVzMacDriver`），异构自动启用 `MTTCG (tb-size=1024)`。
+- **动态资源配比**：未显式传 `--cpus` / `--memory` 时，按客体系统类型分配黄金默认值（Linux 默认 `min(4, host_cpus/2)` 核 + `4 GiB` 内存；Windows / macOS 默认 `min(4, host_cpus/2)` 核 + `6 GiB` 内存）。
+- **热快照自动命中**：若该镜像与资源规格已存在本地 `FAST_BOOT` 快照，自动走 `SharedRam` CoW 亚秒/秒级热恢复；若不存在，冷启动并在首次就绪时支持自动生成快照缓存。
 
 ---
 
