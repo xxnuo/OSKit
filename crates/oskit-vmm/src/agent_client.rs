@@ -308,7 +308,7 @@ impl AgentClient {
                             path.display()
                         )));
                     }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 Err(e) => return Err(AgentError::Io(e)),
             }
@@ -361,7 +361,7 @@ impl AgentClient {
                             "connecting to agent TCP {addr} timed out: {e}"
                         )));
                     }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 Err(e) => return Err(AgentError::Io(e)),
             }
@@ -844,9 +844,8 @@ async fn perform_hello_handshake(
                 "OP_HELLO handshake timed out after {timeout:?}"
             )));
         }
-        // Retry every 200ms in case QEMU `virtserialport` accepted the host Unix socket while
-        // the guest kernel was still booting before opening `/dev/virtio-ports/org.oskit.agent.0`.
-        let attempt_wait = left.min(Duration::from_millis(200));
+        // Retry quickly (30ms) so SharedRam warm restores handshake immediately after `cont`.
+        let attempt_wait = left.min(Duration::from_millis(30));
         match tokio::time::timeout(
             attempt_wait,
             call_raw_inner(writer, state, stream_id, Opcode::Hello, &payload),

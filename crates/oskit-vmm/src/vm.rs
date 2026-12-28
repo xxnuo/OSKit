@@ -816,6 +816,10 @@ impl RunningVm {
         self.boot_kind
     }
 
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral
+    }
+
     pub fn state(&self) -> VmState {
         self.state
     }

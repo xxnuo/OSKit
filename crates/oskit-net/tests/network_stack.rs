@@ -929,7 +929,7 @@ fn tap_vhost_detection_and_qemu_args() {
     };
     let unix_args = unix.qemu_args("net0");
     assert!(unix_args[1].contains("stream,id=net0,server=off,addr.type=unix"));
-    assert!(unix_args[3].contains("virtio-net-pci,netdev=net0,mac=52:55:0a:58:00:10,mq=on,rx_queue_size=1024,tx_queue_size=1024,host_mtu=9000"));
+    assert!(unix_args[3].contains("virtio-net-pci,netdev=net0,mac=52:55:0a:58:00:10,rx_queue_size=1024,tx_queue_size=256,host_mtu=9000"));
 
     let tcp = NetBackendAttachment::StreamTcp {
         addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),

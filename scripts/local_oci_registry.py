@@ -488,12 +488,19 @@ class RegistryHandler(BaseHTTPRequestHandler):
         if not head_only:
             self._write_safe(body)
 
-    def _send_error_json(self, status: int, code: str, message: str, detail: Any = None) -> None:
-        self.close_connection = True
+    def _send_error_json(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        detail: Any = None,
+        head_only: bool = False,
+    ) -> None:
         err: dict[str, Any] = {"code": code, "message": message}
         if detail is not None:
             err["detail"] = detail
-        self._send_json(status, {"errors": [err]})
+        # Never break HTTP/1.1 keep-alive framing: omit body on HEAD requests.
+        self._send_json(status, {"errors": [err]}, head_only=head_only)
 
     def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
@@ -601,7 +608,7 @@ class RegistryHandler(BaseHTTPRequestHandler):
         try:
             total_size = p.stat().st_size
         except FileNotFoundError:
-            self._send_error_json(404, "BLOB_UNKNOWN", f"blob unknown: {digest}")
+            self._send_error_json(404, "BLOB_UNKNOWN", f"blob unknown: {digest}", head_only=head_only)
             return
 
         range_hdr = self.headers.get("Range")
@@ -651,7 +658,7 @@ class RegistryHandler(BaseHTTPRequestHandler):
     def _serve_manifest(self, repo: str, ref: str, head_only: bool) -> None:
         meta = self.store.get_manifest_meta(repo, ref)
         if meta is None:
-            self._send_error_json(404, "MANIFEST_UNKNOWN", f"manifest unknown: {repo}:{ref}")
+            self._send_error_json(404, "MANIFEST_UNKNOWN", f"manifest unknown: {repo}:{ref}", head_only=head_only)
             return
         digest = meta["digest"]
         media_type = meta["media_type"]
@@ -659,7 +666,7 @@ class RegistryHandler(BaseHTTPRequestHandler):
         try:
             size = p.stat().st_size
         except FileNotFoundError:
-            self._send_error_json(404, "MANIFEST_UNKNOWN", f"manifest blob missing: {digest}")
+            self._send_error_json(404, "MANIFEST_UNKNOWN", f"manifest blob missing: {digest}", head_only=head_only)
             return
         self.send_response(200)
         self._send_common_headers(size, media_type)
@@ -697,11 +704,11 @@ class RegistryHandler(BaseHTTPRequestHandler):
         if m:
             repo = urllib.parse.unquote(m.group(1))
             if not is_valid_repo_name(repo):
-                self._send_error_json(400, "NAME_INVALID", f"invalid repository name: {repo}")
+                self._send_error_json(400, "NAME_INVALID", f"invalid repository name: {repo}", head_only=head_only)
                 return
             tags = self.store.list_tags(repo)
             if tags is None:
-                self._send_error_json(404, "NAME_UNKNOWN", f"repository unknown: {repo}")
+                self._send_error_json(404, "NAME_UNKNOWN", f"repository unknown: {repo}", head_only=head_only)
                 return
             self._send_json(200, {"name": repo, "tags": paginate(tags, query)}, head_only=head_only)
             return
@@ -711,7 +718,7 @@ class RegistryHandler(BaseHTTPRequestHandler):
             repo = urllib.parse.unquote(m.group(1))
             digest = m.group(2)
             if not is_valid_repo_name(repo):
-                self._send_error_json(400, "NAME_INVALID", f"invalid repository name: {repo}")
+                self._send_error_json(400, "NAME_INVALID", f"invalid repository name: {repo}", head_only=head_only)
                 return
             self._serve_blob(digest, head_only=head_only)
             return
@@ -721,12 +728,12 @@ class RegistryHandler(BaseHTTPRequestHandler):
             repo = urllib.parse.unquote(m.group(1))
             ref = urllib.parse.unquote(m.group(2))
             if not is_valid_repo_name(repo) or not is_valid_reference(ref):
-                self._send_error_json(400, "NAME_INVALID", f"invalid manifest path: {repo}:{ref}")
+                self._send_error_json(400, "NAME_INVALID", f"invalid manifest path: {repo}:{ref}", head_only=head_only)
                 return
             self._serve_manifest(repo, ref, head_only=head_only)
             return
 
-        self._send_error_json(404, "UNSUPPORTED", f"route not found: {path}")
+        self._send_error_json(404, "UNSUPPORTED", f"route not found: {path}", head_only=head_only)
 
     def do_POST(self) -> None:  # noqa: N802
         path, query = self._parse_target()

@@ -84,6 +84,9 @@ def make_isolated_env(work_dir: pathlib.Path, extra: dict[str, str] | None = Non
     env["DOCKER_CONFIG"] = str(docker_cfg)
     env["OSKIT_HOME"] = str(oskit_home)
     env["RUNNERKIT_HOME"] = str(rk_home)
+    runtime_dir = REPO_ROOT / ".tmp" / "runtime"
+    if runtime_dir.is_dir():
+        env.setdefault("OSKIT_RUNTIME_DIR", str(runtime_dir))
     if extra:
         env.update(extra)
     return env
@@ -692,6 +695,7 @@ def suite_fio(
 
 
 def build_compose_yaml(image: str, probe_port: int, nonce: str) -> str:
+    resp_body = f"PEER_OK:{nonce}"
     return f"""services:
   peer:
     image: {image}
@@ -699,20 +703,13 @@ def build_compose_yaml(image: str, probe_port: int, nonce: str) -> str:
       - /bin/sh
       - -c
       - |
-        if command -v python3 >/dev/null 2>&1; then
-          python3 -c "
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        class H(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200); self.end_headers(); self.wfile.write(b'PEER_OK:{nonce}')
-            def log_message(self, *a): pass
-        HTTPServer(('0.0.0.0', 8080), H).serve_forever()
-        "
-        elif command -v busybox >/dev/null 2>&1; then
-          mkdir -p /tmp/www && echo -n 'PEER_OK:{nonce}' > /tmp/www/index.html
-          busybox httpd -f -p 8080 -h /tmp/www
+        if command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx httpd; then
+          mkdir -p /tmp/www && printf '%s' '{resp_body}' > /tmp/www/index.html
+          exec busybox httpd -f -p 8080 -h /tmp/www
         else
-          while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: {len("PEER_OK:" + nonce)}\\r\\n\\r\\nPEER_OK:{nonce}' | nc -l -p 8080; done
+          while true; do
+            printf 'HTTP/1.1 200 OK\\r\\nContent-Length: {len(resp_body)}\\r\\nConnection: close\\r\\n\\r\\n{resp_body}' | nc -l -p 8080 >/dev/null 2>&1 || true
+          done
         fi
 
   app:
@@ -725,23 +722,23 @@ def build_compose_yaml(image: str, probe_port: int, nonce: str) -> str:
       - |
         set -e
         fetch() {{
-          if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 "$1"
-          elif command -v wget >/dev/null 2>&1; then wget -qO- -T 5 "$1"
-          elif command -v python3 >/dev/null 2>&1; then python3 -c "import urllib.request,sys; print(urllib.request.urlopen(sys.argv[1],timeout=5).read().decode(),end='')" "$1"
+          if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 "$$1"
+          elif command -v wget >/dev/null 2>&1; then wget -qO- -T 5 "$$1"
           else echo "NO_HTTP_CLIENT"; exit 1; fi
         }}
         i=0
-        while [ $i -lt 30 ]; do
-          if OUT=$(fetch http://peer:8080/ 2>/dev/null) && echo "$OUT" | grep -q "PEER_OK:{nonce}"; then
-            echo "DNS_PEER_OK:$OUT"
+        OUT=""
+        while [ "$$i" -lt 30 ]; do
+          if OUT=$$(fetch http://peer:8080/ 2>/dev/null) && echo "$$OUT" | grep -q "{resp_body}"; then
+            echo "DNS_PEER_OK:$$OUT"
             break
           fi
-          i=$((i+1)); sleep 1
+          i=$$((i+1)); sleep 1
         done
-        echo "$OUT" | grep -q "PEER_OK:{nonce}"
-        HOST_OUT=$(fetch http://host.oskit.internal:{probe_port}/probe)
-        echo "HOST_PROBE:$HOST_OUT"
-        echo "$HOST_OUT" | grep -q "OSKIT_PROBE_OK:{nonce}"
+        echo "$$OUT" | grep -q "{resp_body}"
+        HOST_OUT=$$(fetch http://host.oskit.internal:{probe_port}/probe)
+        echo "HOST_PROBE:$$HOST_OUT"
+        echo "$$HOST_OUT" | grep -q "OSKIT_PROBE_OK:{nonce}"
         echo "COMPOSE_ALL_OK"
         sleep 20
 """
@@ -1242,7 +1239,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--runnerkit-bin", type=pathlib.Path, default=None, help="Path to runnerkit binary")
     parser.add_argument("--docker-bin", type=pathlib.Path, default=pathlib.Path("/usr/bin/docker"))
     parser.add_argument("--work-dir", type=pathlib.Path, default=DEFAULT_WORK_DIR)
-    parser.add_argument("--base-image", default=None, help="Base Linux OSKit VM image reference for guest suites")
+    parser.add_argument("--base-image", default="oskit/linux-base:24.04", help="Base Linux OSKit VM image reference for guest suites")
+    parser.add_argument("--import-disk", type=pathlib.Path, default=REPO_ROOT / ".tmp" / "base-linux-amd64" / "base.raw", help="Optional local base.raw to import into isolated OSKIT_HOME")
+    parser.add_argument("--import-kernel", type=pathlib.Path, default=REPO_ROOT / ".tmp" / "base-linux-amd64" / "vmlinuz", help="Optional local vmlinuz to import into isolated OSKIT_HOME")
     parser.add_argument("--oskit-endpoint", default=None, help="Optional oskitd endpoint (e.g. unix:///path/oskit.sock)")
     parser.add_argument("--suites", default="all", help="Comma-separated suites: all,boot,fio,docker,oci,runnerkit")
     parser.add_argument("--cold-runs", type=int, default=1)
@@ -1274,9 +1273,9 @@ def main() -> int:
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     env = make_isolated_env(work_dir)
-    if args.oskit_endpoint:
-        env["OSKIT_ENDPOINT"] = args.oskit_endpoint
-        env["DOCKER_HOST"] = args.oskit_endpoint
+    if not args.oskit_endpoint:
+        args.oskit_endpoint = f"unix://{work_dir / 'oskit-home' / 'run' / 'docker.sock'}"
+    env["OSKIT_HOST"] = args.oskit_endpoint
 
     oskit_bin = detect_binary(
         args.oskit_bin,
@@ -1340,6 +1339,21 @@ def main() -> int:
         if oskit_bin is None and any(s in suites for s in ("boot", "docker", "oci")):
             raise BenchError("oskit binary not found; build OSKit or pass --oskit-bin")
 
+        if oskit_bin is not None and args.base_image and args.import_disk and args.import_disk.is_file():
+            import_cmd = [
+                str(oskit_bin),
+                "image",
+                "import-base",
+                "--tag",
+                args.base_image,
+                "--disk",
+                str(args.import_disk.resolve()),
+            ]
+            if args.import_kernel and args.import_kernel.is_file():
+                import_cmd.extend(["--kernel", str(args.import_kernel.resolve())])
+            log(f"[init] importing base image {args.base_image} from {args.import_disk}")
+            run_cmd(import_cmd, env=env, timeout=180)
+
         for s in suites:
             if stop_requested.is_set():
                 break
@@ -1366,6 +1380,8 @@ def main() -> int:
                 results.append(SuiteResult(s, "FAIL", details=[str(exc)]))
     finally:
         terminate_proc(reg_proc, "local_oci_registry")
+        if oskit_bin is not None and oskit_bin.is_file():
+            run_cmd([str(oskit_bin), "engine", "stop"], env=env, timeout=30, check=False)
 
     print_summary(results)
     report_path = args.json_out.resolve() if args.json_out else (work_dir / "report.json")

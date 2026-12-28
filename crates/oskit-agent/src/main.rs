@@ -100,11 +100,11 @@ pub fn run_agent_loop(cfg: &Config, stop: &Arc<AtomicBool>) -> Result<(), String
         platform::start_pid1_reaper(Arc::clone(&stop));
     }
 
-    let mut backoff_ms = 100u64;
+    let mut backoff_ms = 15u64;
     while !stop.load(Ordering::Relaxed) {
         match transport::connect(cfg) {
             Ok(conn) => {
-                backoff_ms = 100;
+                backoff_ms = 15;
                 let res = server::serve_connection(conn, Arc::clone(&state), stop);
                 if let Err(err) = res {
                     eprintln!("oskit-agent: connection closed: {err}");
@@ -120,11 +120,11 @@ pub fn run_agent_loop(cfg: &Config, stop: &Arc<AtomicBool>) -> Result<(), String
                 eprintln!("oskit-agent: connect failed ({err}), retrying in {backoff_ms}ms");
                 let mut waited = 0u64;
                 while waited < backoff_ms && !stop.load(Ordering::Relaxed) {
-                    let step = (backoff_ms - waited).min(50);
+                    let step = (backoff_ms - waited).min(15);
                     thread::sleep(Duration::from_millis(step));
                     waited += step;
                 }
-                backoff_ms = (backoff_ms * 2).min(1000);
+                backoff_ms = (backoff_ms * 2).min(500);
             }
         }
     }

@@ -1192,6 +1192,7 @@ impl OskitEngine {
             if idx == 0 {
                 primary_net_cfg = Some(NetConfig {
                     iface: Some("eth0".to_string()),
+                    mac: Some(format_mac(mac)),
                     ip_cidr: Some(format!("{ip}/{prefix_len}")),
                     gateway: Some(gw.to_string()),
                     dns: vec![gw.to_string()],
@@ -1267,13 +1268,10 @@ impl OskitEngine {
 
         base_spec.guest_net_config = primary_net_cfg;
 
-        // 3. Boot VM: prefer SharedRam `boot_warm` when snapshot exists and no live NIC PCI device
-        //    is required for `-p` host port forwarding or custom multi-VM networks; otherwise `boot_cold`.
-        let has_host_port_forwards = updated_ports
-            .values()
-            .any(|opt| opt.as_ref().is_some_and(|v| !v.is_empty()));
-        let has_custom_net = updated_net_endpoints.keys().any(|k| k != "bridge");
-        let prefer_warm = has_warm_snapshot && !has_host_port_forwards && !has_custom_net;
+        // 3. Boot VM: prefer SharedRam `boot_warm` whenever a matching snapshot exists and
+        //    at most one NIC is attached (matching the snapshot's baked template `virtio-net-pci`
+        //    while live-connecting `oskit-net` for `host.oskit.internal`, DNS, `-p`, and custom nets).
+        let prefer_warm = has_warm_snapshot && vm_attachments.len() <= 1;
 
         let mut stream_handles: Vec<StreamServerHandle> = Vec::new();
         let running_vm = if prefer_warm {
@@ -1285,9 +1283,36 @@ impl OskitEngine {
                     mount: Some(m.clone()), // `serial: None` -> snapshot restore assigns `oskit-slot-01..N`
                 })
                 .collect();
+            let inst_dir = self.vm_mgr.instances_dir().join(&warm_spec.vm_id);
+            let _ = fs::create_dir_all(&inst_dir);
+            if let Some(att) = vm_attachments.first() {
+                let mut bound_backend = None;
+                #[cfg(unix)]
+                {
+                    let sock = inst_dir.join("net0.sock");
+                    if sock.as_os_str().len() < 95
+                        && let Ok((backend, handle)) = att.serve_unix_stream(&sock)
+                    {
+                        stream_handles.push(handle);
+                        bound_backend = Some(backend);
+                    }
+                }
+                if bound_backend.is_none()
+                    && let Ok((backend, handle)) = att.serve_tcp_stream(0).await
+                {
+                    stream_handles.push(handle);
+                    bound_backend = Some(backend);
+                }
+                if let Some(backend) = bound_backend {
+                    warm_spec.networks.push(backend);
+                }
+            }
             match self.vm_mgr.boot_warm(warm_spec).await {
                 Ok(vm) => vm,
                 Err(warm_err) => {
+                    for h in stream_handles.drain(..) {
+                        h.shutdown().await;
+                    }
                     warn!(
                         container_id = %container.id,
                         error = %warm_err,
@@ -1559,7 +1584,12 @@ impl OskitEngine {
             rt.stop_requested.notify_waiters();
             {
                 let mut vm = rt.vm.lock().await;
-                let _ = vm.stop(Duration::from_secs(3)).await;
+                if !vm.is_ephemeral()
+                    && let Some(ag) = rt.agent.as_ref()
+                {
+                    let _ = tokio::time::timeout(Duration::from_millis(400), ag.sync_fs()).await;
+                }
+                let _ = vm.kill().await;
             }
             let handles: Vec<StreamServerHandle> = {
                 let mut sh = rt.stream_handles.lock().await;
@@ -1791,7 +1821,15 @@ impl OskitEngine {
         Ok(HttpResp::empty(204))
     }
 
-    async fn handle_container_wait(&self, id_or_name: &str) -> Result<HttpResp, HttpError> {
+    async fn handle_container_wait(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        req: &HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let condition = req
+            .query_param("condition")
+            .unwrap_or("not-running")
+            .to_string();
         let maybe_c = self
             .state_db
             .find_container(id_or_name)
@@ -1818,48 +1856,76 @@ impl OskitEngine {
             )));
         };
 
-        if c.status == "exited" || c.status == "dead" {
-            return HttpResp::json(
-                200,
-                &ContainerWaitResponse {
-                    status_code: c.exit_code,
-                    error: None,
-                },
-            );
-        }
-
+        // Per Docker Engine API spec, `POST /containers/{id}/wait` MUST flush HTTP 200 headers
+        // immediately so clients (`docker run --rm`) know the wait is registered before calling
+        // `POST /containers/{id}/start`, then emit the JSON body once the condition is met.
+        let (tx, resp) = HttpResp::chunked_stream("application/json");
+        let engine = Arc::clone(self);
+        let cid = c.id.clone();
+        let initial_status = c.status.clone();
+        let initial_exit_code = c.exit_code;
         let hub = self.get_or_create_io_hub(&c)?;
         let mut exit_rx = hub.subscribe_exit();
-        let code = loop {
-            if let Some(ec) = *exit_rx.borrow() {
-                break ec;
-            }
-            if exit_rx.changed().await.is_err() {
-                let latest = self
-                    .state_db
-                    .find_container(&c.id)
-                    .ok()
-                    .flatten()
-                    .map(|r| r.exit_code)
-                    .or_else(|| {
-                        self.recent_exits
+
+        tokio::spawn(async move {
+            let code = if condition == "not-running"
+                && (initial_status == "exited" || initial_status == "dead")
+            {
+                initial_exit_code
+            } else if condition == "not-running" && initial_status == "created" {
+                // `docker run` without `--rm` sends `condition=next-exit` or `not-running`; if
+                // already exited return immediately, otherwise wait for exit.
+                loop {
+                    if let Some(ec) = *exit_rx.borrow() {
+                        break ec;
+                    }
+                    if exit_rx.changed().await.is_err() {
+                        break engine
+                            .recent_exits
                             .read()
                             .unwrap_or_else(|e| e.into_inner())
-                            .get(&c.id)
+                            .get(&cid)
                             .copied()
-                    })
-                    .unwrap_or(0);
-                break latest;
-            }
-        };
+                            .unwrap_or(0);
+                    }
+                }
+            } else {
+                // `next-exit` or `removed`: wait until the next exit transition.
+                loop {
+                    if exit_rx.changed().await.is_err() {
+                        break engine
+                            .recent_exits
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&cid)
+                            .copied()
+                            .unwrap_or(0);
+                    }
+                    if let Some(ec) = *exit_rx.borrow() {
+                        break ec;
+                    }
+                }
+            };
 
-        HttpResp::json(
-            200,
-            &ContainerWaitResponse {
+            if condition == "removed" {
+                for _ in 0..40 {
+                    if engine.state_db.find_container(&cid).ok().flatten().is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+
+            let mut body = serde_json::to_vec(&ContainerWaitResponse {
                 status_code: code,
                 error: None,
-            },
-        )
+            })
+            .unwrap_or_else(|_| b"{\"StatusCode\":0}".to_vec());
+            body.push(b'\n');
+            let _ = tx.send(Bytes::from(body)).await;
+        });
+
+        Ok(resp)
     }
 
     fn handle_container_resize(&self, id_or_name: &str, req: &HttpReq) -> Result<HttpResp, HttpError> {
@@ -2954,7 +3020,7 @@ impl OskitEngine {
             if let Some(id) = rest.strip_suffix("/wait")
                 && method == "POST"
             {
-                return self.handle_container_wait(id).await;
+                return self.handle_container_wait(id, &req).await;
             }
             if let Some(id) = rest.strip_suffix("/resize")
                 && method == "POST"

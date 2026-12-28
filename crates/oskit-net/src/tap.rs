@@ -135,7 +135,7 @@ impl NetBackendAttachment {
                     ),
                     "-device".to_string(),
                     format!(
-                        "virtio-net-pci,netdev={netdev_id},mac={mac_str},mq=on,rx_queue_size={DEFAULT_QUEUE_SIZE},tx_queue_size={DEFAULT_QUEUE_SIZE},host_mtu={mtu},mrg_rxbuf=on"
+                        "virtio-net-pci,netdev={netdev_id},mac={mac_str},rx_queue_size={DEFAULT_QUEUE_SIZE},tx_queue_size=256,host_mtu={mtu},mrg_rxbuf=on"
                     ),
                 ]
             }
@@ -149,7 +149,7 @@ impl NetBackendAttachment {
                     ),
                     "-device".to_string(),
                     format!(
-                        "virtio-net-pci,netdev={netdev_id},mac={mac_str},mq=on,rx_queue_size={DEFAULT_QUEUE_SIZE},tx_queue_size={DEFAULT_QUEUE_SIZE},host_mtu={mtu},mrg_rxbuf=on"
+                        "virtio-net-pci,netdev={netdev_id},mac={mac_str},rx_queue_size={DEFAULT_QUEUE_SIZE},tx_queue_size=256,host_mtu={mtu},mrg_rxbuf=on"
                     ),
                 ]
             }

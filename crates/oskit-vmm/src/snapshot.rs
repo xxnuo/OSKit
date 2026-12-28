@@ -31,7 +31,11 @@ use crate::platform::{AccelPlan, GuestPlatform, HostPlatform};
 use crate::qmp::QmpClient;
 
 /// Bump whenever the pre-attached 16-slot PCI/virtio device topology changes.
-pub const SNAPSHOT_DEVICE_LAYOUT_REV: u32 = 1;
+pub const SNAPSHOT_DEVICE_LAYOUT_REV: u32 = 2;
+
+/// Fixed template PCI MAC address baked into SharedRam snapshots; each restored VM
+/// updates its guest NIC MAC via `OP_INIT_INSTANCE` immediately after `cont`.
+pub const SNAPSHOT_TEMPLATE_NIC_MAC: [u8; 6] = [0x02, 0x4F, 0x00, 0x00, 0x00, 0x02];
 
 pub const RAM_BIN_FILENAME: &str = "ram.bin";
 pub const VMSTATE_BIN_FILENAME: &str = "vmstate.bin";
@@ -394,6 +398,7 @@ impl SnapshotManager {
 
         let qmp_ep = allocate_qmp_endpoint(stage_run_dir)?;
         let agent_ep = allocate_agent_serial_endpoint(stage_run_dir)?;
+        let (template_net, _dummy_net_guard) = bind_dummy_net_stream(stage_run_dir)?;
         let serial_log = stage_run_dir.join("serial.log");
         let stderr_log = stage_run_dir.join("stderr.log");
 
@@ -405,6 +410,7 @@ impl SnapshotManager {
             .boot(effective_boot)
             .qmp(qmp_ep.clone())
             .agent_serial(agent_ep.clone())
+            .networks(vec![template_net])
             .serial_console(SerialConsole::File(serial_log.clone()))
             .share_dir(req.share_dir.clone())
             .build()?;
@@ -588,6 +594,52 @@ impl SnapshotManager {
         let serial_log = req.instance_dir.join("serial.log");
         let stderr_log = req.instance_dir.join("stderr.log");
 
+        // Ensure PCI NIC topology matches the baked template NIC (`SNAPSHOT_TEMPLATE_NIC_MAC`, MTU 9000).
+        let mut _dummy_net_guard = None;
+        let restore_networks: Vec<NetBackendAttachment> = if req.networks.is_empty() {
+            let (dummy, guard) = bind_dummy_net_stream(&req.instance_dir)?;
+            _dummy_net_guard = Some(guard);
+            vec![dummy]
+        } else {
+            req.networks
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    if i == 0 {
+                        match n {
+                            NetBackendAttachment::StreamUnix { socket_path, mtu, .. } => {
+                                NetBackendAttachment::StreamUnix {
+                                    socket_path: socket_path.clone(),
+                                    mac: SNAPSHOT_TEMPLATE_NIC_MAC,
+                                    mtu: *mtu,
+                                }
+                            }
+                            NetBackendAttachment::StreamTcp { addr, mtu, .. } => {
+                                NetBackendAttachment::StreamTcp {
+                                    addr: *addr,
+                                    mac: SNAPSHOT_TEMPLATE_NIC_MAC,
+                                    mtu: *mtu,
+                                }
+                            }
+                            NetBackendAttachment::TapVhost {
+                                ifname,
+                                mtu,
+                                queues,
+                                ..
+                            } => NetBackendAttachment::TapVhost {
+                                ifname: ifname.clone(),
+                                mac: SNAPSHOT_TEMPLATE_NIC_MAC,
+                                mtu: *mtu,
+                                queues: *queues,
+                            },
+                        }
+                    } else {
+                        n.clone()
+                    }
+                })
+                .collect()
+        };
+
         // Step 2: Launch QEMU with `share=off,readonly=on,rom=off` + `-S -incoming defer`.
         let args = QemuCommandBuilder::new(req.plan.clone(), req.key.cpus, req.key.memory_mib)
             .memory_mode(MemoryBackendMode::WarmRestore {
@@ -599,7 +651,7 @@ impl SnapshotManager {
             .qmp(qmp_ep.clone())
             .agent_serial(agent_ep.clone())
             .vsock_cid(req.vsock_cid)
-            .networks(req.networks.clone())
+            .networks(restore_networks)
             .vhost_user_fs(req.vhost_user_fs.clone())
             .serial_console(SerialConsole::File(serial_log.clone()))
             .share_dir(req.share_dir.clone())
@@ -1121,4 +1173,78 @@ pub(crate) fn now_unix_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+/// Keeps a lightweight dummy `-netdev stream` server open while a warmup capture
+/// or network-less restored VM runs, so the snapshot's baked `virtio-net-pci` device
+/// always connects cleanly without blocking QEMU startup.
+struct DummyNetStreamGuard {
+    task: tokio::task::JoinHandle<()>,
+    sock_path: Option<PathBuf>,
+}
+
+impl Drop for DummyNetStreamGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+        if let Some(ref p) = self.sock_path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn bind_dummy_net_stream(dir: &Path) -> VmmResult<(NetBackendAttachment, DummyNetStreamGuard)> {
+    #[cfg(unix)]
+    {
+        let sock = dir.join("net0-dummy.sock");
+        if sock.as_os_str().len() < 95 {
+            let _ = fs::remove_file(&sock);
+            if let Ok(listener) = tokio::net::UnixListener::bind(&sock) {
+                let task = tokio::spawn(async move {
+                    let mut conns = Vec::new();
+                    while let Ok((stream, _)) = listener.accept().await {
+                        conns.push(stream);
+                    }
+                });
+                return Ok((
+                    NetBackendAttachment::StreamUnix {
+                        socket_path: sock.clone(),
+                        mac: SNAPSHOT_TEMPLATE_NIC_MAC,
+                        mtu: 9000,
+                    },
+                    DummyNetStreamGuard {
+                        task,
+                        sock_path: Some(sock),
+                    },
+                ));
+            }
+        }
+    }
+
+    let std_listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| VmmError::io_path(dir, e))?;
+    let addr = std_listener
+        .local_addr()
+        .map_err(|e| VmmError::io_path(dir, e))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| VmmError::io_path(dir, e))?;
+    let listener = tokio::net::TcpListener::from_std(std_listener)
+        .map_err(|e| VmmError::io_path(dir, e))?;
+    let task = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            conns.push(stream);
+        }
+    });
+    Ok((
+        NetBackendAttachment::StreamTcp {
+            addr,
+            mac: SNAPSHOT_TEMPLATE_NIC_MAC,
+            mtu: 9000,
+        },
+        DummyNetStreamGuard {
+            task,
+            sock_path: None,
+        },
+    ))
 }

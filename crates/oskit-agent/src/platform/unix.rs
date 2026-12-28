@@ -14,10 +14,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use oskit_proto::CAP_TRIM;
@@ -30,7 +28,13 @@ use oskit_proto::{
 use super::{ProcessWaiter, PtyControl, SignalControl, SpawnedProcess};
 
 #[cfg(target_os = "linux")]
-static PID1_REAPER: OnceLock<Mutex<HashMap<i32, Option<i32>>>> = OnceLock::new();
+struct Pid1ReaperState {
+    reaped: HashMap<i32, i32>,
+    active_children: usize,
+}
+
+#[cfg(target_os = "linux")]
+static PID1_REAPER: OnceLock<(Mutex<Pid1ReaperState>, Condvar)> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
 pub fn init_pid1() {
@@ -62,28 +66,47 @@ pub fn init_pid1() {
             libc::mount(c_src.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), *flags, data_ptr);
         }
     }
-    let _ = PID1_REAPER.set(Mutex::new(HashMap::new()));
+    let _ = PID1_REAPER.set((
+        Mutex::new(Pid1ReaperState {
+            reaped: HashMap::new(),
+            active_children: 0,
+        }),
+        Condvar::new(),
+    ));
 }
 
 #[cfg(target_os = "linux")]
 pub fn start_pid1_reaper(stop: Arc<AtomicBool>) {
     thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
-            loop {
-                let mut status: libc::c_int = 0;
-                let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-                if pid <= 0 {
-                    break;
+            let mut status: libc::c_int = 0;
+            // Blocking waitpid(-1, ..., 0) wakes immediately on kernel SIGCHLD without hrtimer/nanosleep jitter.
+            let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+            if pid > 0 {
+                if let Some((lock, cvar)) = PID1_REAPER.get() {
+                    if let Ok(mut st) = lock.lock() {
+                        st.active_children = st.active_children.saturating_sub(1);
+                        st.reaped.insert(pid, status);
+                        cvar.notify_all();
+                    }
                 }
-                if let Some(map_lock) = PID1_REAPER.get() {
-                    if let Ok(mut map) = map_lock.lock() {
-                        if let Some(slot) = map.get_mut(&pid) {
-                            *slot = Some(status);
+            } else {
+                let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EINTR {
+                    continue;
+                }
+                // ECHILD: block on futex Condvar (zero timer/nanosleep) until a child is spawned.
+                if let Some((lock, cvar)) = PID1_REAPER.get() {
+                    if let Ok(mut st) = lock.lock() {
+                        while st.active_children == 0 && !stop.load(Ordering::Relaxed) {
+                            st = match cvar.wait(st) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
                         }
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(25));
         }
     });
 }
@@ -320,6 +343,13 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
             return false;
         };
         let mut ok = true;
+        if let Some(ref mac) = net.mac {
+            let _ = run_cmd("ip", &["link", "set", "dev", &iface, "down"]);
+            if let Err(e) = run_cmd("ip", &["link", "set", "dev", &iface, "address", mac]) {
+                warnings.push(e);
+                ok = false;
+            }
+        }
         if let Err(e) = run_cmd("ip", &["link", "set", &iface, "up"]) {
             warnings.push(e);
             ok = false;
@@ -542,18 +572,17 @@ fn decode_wait_status(status: libc::c_int) -> (i32, Option<i32>) {
 impl ProcessWaiter for UnixWaiter {
     fn wait(self: Box<Self>) -> (i32, Option<i32>) {
         #[cfg(target_os = "linux")]
-        if let Some(map_lock) = PID1_REAPER.get() {
-            loop {
-                if let Ok(mut map) = map_lock.lock() {
-                    if let Some(Some(status)) = map.get(&self.pid).copied() {
-                        map.remove(&self.pid);
+        if let Some((lock, cvar)) = PID1_REAPER.get() {
+            if let Ok(mut st) = lock.lock() {
+                loop {
+                    if let Some(status) = st.reaped.remove(&self.pid) {
                         return decode_wait_status(status);
                     }
-                    if !map.contains_key(&self.pid) {
-                        break;
-                    }
+                    st = match cvar.wait(st) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
                 }
-                thread::sleep(Duration::from_millis(5));
             }
         }
         let mut status: libc::c_int = 0;
@@ -867,9 +896,10 @@ pub(super) fn impl_spawn_exec(
     }
 
     #[cfg(target_os = "linux")]
-    if let Some(map_lock) = PID1_REAPER.get() {
-        if let Ok(mut map) = map_lock.lock() {
-            map.insert(pid, None);
+    if let Some((lock, cvar)) = PID1_REAPER.get() {
+        if let Ok(mut st) = lock.lock() {
+            st.active_children += 1;
+            cvar.notify_all();
         }
     }
 

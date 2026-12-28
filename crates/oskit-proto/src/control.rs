@@ -71,6 +71,8 @@ pub struct NetConfig {
     #[serde(default)]
     pub iface: Option<String>,
     #[serde(default)]
+    pub mac: Option<String>,
+    #[serde(default)]
     pub ip_cidr: Option<String>,
     #[serde(default)]
     pub gateway: Option<String>,
@@ -370,6 +372,7 @@ mod tests {
             hostname: Some("runner-42".into()),
             network: Some(NetConfig {
                 iface: Some("eth0".into()),
+                mac: Some("02:4f:00:00:00:42".into()),
                 ip_cidr: Some("10.88.0.2/24".into()),
                 gateway: Some("10.88.0.1".into()),
                 dns: vec!["10.88.0.1".into()],
