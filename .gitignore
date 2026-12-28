@@ -1,0 +1,12 @@
+# Build artifacts
+/target/
+/dist/
+/QEMU/build*/
+
+# Project-local temporary workspace (never use /tmp)
+/.tmp/
+
+# OS / Editor metadata
+.DS_Store
+Thumbs.db
+*.swp
