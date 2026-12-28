@@ -71,3 +71,4 @@ OSKit 覆盖 **2 大处理器架构（AMD64 / ARM64）× 3 大操作系统（Lin
 - [03-storage-and-fastboot.md](file:///home/xxnuo/projects/OSKit/docs/03-storage-and-fastboot.md)：三层极速存储引擎设计、`anymacfs` 实证经验继承与红线、跨平台 `SharedRam` CoW 内存快照方案
 - [04-oci-and-networking.md](file:///home/xxnuo/projects/OSKit/docs/04-oci-and-networking.md)：OCI 虚拟机分块镜像规范（本地临时 Registry 验证）、`OSKitfile` 二开定制工作流与免特权高性能网络栈
 - [05-runnerkit-integration-and-roadmap.md](file:///home/xxnuo/projects/OSKit/docs/05-runnerkit-integration-and-roadmap.md)：RunnerKit v2 守护进程底座重构架构、双层 CI 缓存、5 阶段实施路线图与本机 + 异构真机联调验收方案
+- [06-phase2-plan.md](file:///home/xxnuo/projects/OSKit/docs/06-phase2-plan.md)：第二阶段（二期）架构规划——定制 10 MiB Linux 6.18 双架构内核、`linux/arm64` 跨架构与多架构 OCI Index、L3 `/dev/fuse` 宿主目录直挂闭环、跨平台交付包及 RunnerKit v2 多机集群与实时 Web 监控面板
