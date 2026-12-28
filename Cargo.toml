@@ -1,0 +1,103 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/oskit-proto",
+    "crates/oskit-agent",
+    "crates/oskit-store",
+    "crates/oskit-net",
+    "crates/oskit-image",
+    "crates/oskit-vmm",
+    "crates/oskit-client",
+    "crates/oskit",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+oskit-proto = { path = "crates/oskit-proto", default-features = false }
+oskit-store = { path = "crates/oskit-store" }
+oskit-net = { path = "crates/oskit-net" }
+oskit-image = { path = "crates/oskit-image" }
+oskit-vmm = { path = "crates/oskit-vmm" }
+oskit-client = { path = "crates/oskit-client" }
+
+anyhow = "1"
+thiserror = "2"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "rt",
+    "macros",
+    "net",
+    "io-util",
+    "io-std",
+    "fs",
+    "sync",
+    "time",
+    "process",
+    "signal",
+] }
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive", "env"] }
+redb = "5.0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+flate2 = "1"
+tar = "0.4"
+zstd = { version = "0.13", features = ["zstdmt"] }
+ruzstd = "0.9"
+smoltcp = { version = "0.12", default-features = false, features = [
+    "std",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-dhcpv4",
+    "socket-tcp",
+    "socket-udp",
+    "socket-icmp",
+    "socket-dhcpv4",
+    "socket-tcp-cubic",
+] }
+rand = "0.8"
+uuid = { version = "1", features = ["v4", "serde"] }
+regex-lite = "0.1"
+libc = "0.2"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

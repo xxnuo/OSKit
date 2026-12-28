@@ -1,0 +1,4 @@
+[submodule "QEMU"]
+	path = QEMU
+	url = https://github.com/xxnuo/QEMU.git
+	branch = oskit-11.2

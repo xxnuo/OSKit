@@ -1,0 +1,47 @@
+[package]
+name = "oskit"
+description = "Docker-compatible high-performance multi-OS virtualization CLI and daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "oskit"
+
+[[bin]]
+name = "oskit"
+path = "src/main.rs"
+
+[dependencies]
+oskit-proto = { workspace = true, features = ["tokio"] }
+oskit-store = { workspace = true }
+oskit-net = { workspace = true }
+oskit-image = { workspace = true }
+oskit-vmm = { workspace = true }
+oskit-client = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+redb = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+flate2 = { workspace = true }
+tar = { workspace = true }
+zstd = { workspace = true }
+ruzstd = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+regex-lite = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

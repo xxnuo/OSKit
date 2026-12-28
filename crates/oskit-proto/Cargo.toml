@@ -1,0 +1,17 @@
+[package]
+name = "oskit-proto"
+description = "Multiplexed binary control and micro-batch filesystem wire protocol for OSKit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+tokio = ["dep:tokio", "dep:bytes"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
