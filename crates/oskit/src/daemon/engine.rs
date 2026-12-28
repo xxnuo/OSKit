@@ -1,0 +1,3507 @@
+//! Core Docker Engine API v1.48 & `/oskit/v1/*` orchestrator (`OskitEngine`).
+
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::fs;
+use std::future::Future;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anyhow::Result;
+use base64::Engine as _;
+use bytes::Bytes;
+use oskit_client::{
+    ContainerConfig, ContainerCreateRequest, ContainerCreateResponse, ContainerInspect,
+    ContainerPort, ContainerState, ContainerSummary, ContainerWaitResponse, EndpointSettings,
+    EventActor, EventMessage, ExecCreateRequest, ExecCreateResponse, ExecInspect,
+    ExecProcessConfig, ExecStartRequest as ApiExecStartRequest, HostConfig, Mount, MountPoint,
+    NetworkSettings, PortBinding, StreamType, SystemDataUsage, SystemInfo, VersionComponent,
+    VersionPlatform, VersionResponse, encode_mux_frame,
+};
+use oskit_image::{BootMode, ImageDb, ImageRecord};
+use oskit_net::{
+    NetBackendAttachment, NetworkConfig, NetworkManager, Protocol, StreamServerHandle,
+    VirtualNetwork, VmEndpointConfig, format_mac, mac_for_ip,
+};
+use oskit_proto::{ArchiveCompression, ExecStartRequest as ProtoExecStartRequest, MountSpec, NetConfig};
+use oskit_store::{
+    BindMountSpec, BindMountTransport, HostFsServer, OverlayStrategy, VolumeCreateOpts,
+    VolumeFsType, VolumeLease, VolumeManager, VolumeMountMode, parse_size_bytes,
+    probe_reflink_capability,
+};
+use oskit_vmm::{
+    AgentClient, AttachedVolumeSpec, BootConfig, BootKind, ExecOutput as VmmExecOutput,
+    GuestPlatform, HostBindMountAttachment, QemuRuntimePaths, RunningVm, VmManager,
+    VmManagerConfig, VmSpec, escape_qemu_path, probe_host_capabilities, read_process_start_token,
+};
+use regex_lite::Regex;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::api_types::ContainerPruneResponse;
+use crate::daemon::builder::parse_env_pairs;
+use crate::daemon::http::{
+    API_VERSION, HttpError, HttpReq, HttpResp, PrefixedIo, RequestHandler, StreamBodyReader,
+};
+use crate::daemon::logs::{ContainerIoHub, LiveLogEvent};
+use crate::daemon::statedb::{
+    PersistedContainer, PersistedMount, PersistedMountKind, PersistedNetworkEndpoint, StateDb,
+};
+use crate::paths::{OskitPaths, now_rfc3339, now_unix_nanos, now_unix_secs, user_home_dir};
+
+const EVENT_HISTORY_CAP: usize = 512;
+
+/// Live runtime handles held in memory while a container/VM is running or paused.
+pub(crate) struct ActiveContainerRuntime {
+    pub vm: Arc<AsyncMutex<RunningVm>>,
+    pub agent: Option<Arc<AgentClient>>,
+    pub volume_leases: Mutex<Vec<VolumeLease>>,
+    pub stream_handles: AsyncMutex<Vec<StreamServerHandle>>,
+    pub attached_networks: Mutex<Vec<Arc<VirtualNetwork>>>,
+    pub stop_requested: Notify,
+}
+
+/// Active or completed `docker exec` session tracked by `OskitEngine`.
+pub(crate) struct ExecSessionRecord {
+    pub id: String,
+    pub container_id: String,
+    pub req: ExecCreateRequest,
+    pub started: Mutex<bool>,
+    pub running: Mutex<bool>,
+    pub exit_code: Mutex<Option<i64>>,
+    pub pid: Mutex<Option<i64>>,
+    pub resize_tx: Mutex<Option<mpsc::UnboundedSender<(u16, u16)>>>,
+}
+
+/// Central daemon engine shared across all HTTP listener connections.
+pub struct OskitEngine {
+    pub paths: OskitPaths,
+    pub state_db: StateDb,
+    pub image_db: ImageDb,
+    pub volume_mgr: VolumeManager,
+    pub net_mgr: NetworkManager,
+    pub vm_mgr: VmManager,
+    pub(crate) daemon_id: String,
+    pub(crate) running: RwLock<HashMap<String, Arc<ActiveContainerRuntime>>>,
+    pub(crate) io_hubs: RwLock<HashMap<String, Arc<ContainerIoHub>>>,
+    pub(crate) recent_exits: RwLock<HashMap<String, i64>>,
+    pub(crate) exec_sessions: RwLock<HashMap<String, Arc<ExecSessionRecord>>>,
+    pub(crate) event_tx: broadcast::Sender<EventMessage>,
+    pub(crate) event_history: Mutex<VecDeque<EventMessage>>,
+    pub(crate) id_seq: AtomicU64,
+}
+
+impl OskitEngine {
+    pub fn new(paths: OskitPaths) -> Result<Arc<Self>> {
+        paths.ensure_dirs()?;
+
+        let state_db = StateDb::open(paths.state_db_path())?;
+        let image_db = ImageDb::open(paths.images_dir())?;
+        let volume_mgr = VolumeManager::new(paths.volumes_dir())?;
+        let net_mgr = NetworkManager::new()?;
+
+        let runtime_paths = discover_runtime_paths_robust();
+        let vm_mgr = VmManager::new(VmManagerConfig {
+            state_root: paths.vmm_dir(),
+            runtime_override: Some(runtime_paths),
+            host_override: None,
+        })?;
+
+        let (event_tx, _) = broadcast::channel(512);
+        let engine = Arc::new(Self {
+            paths,
+            state_db,
+            image_db,
+            volume_mgr,
+            net_mgr,
+            vm_mgr,
+            daemon_id: Uuid::new_v4().to_string(),
+            running: RwLock::new(HashMap::new()),
+            io_hubs: RwLock::new(HashMap::new()),
+            recent_exits: RwLock::new(HashMap::new()),
+            exec_sessions: RwLock::new(HashMap::new()),
+            event_tx,
+            event_history: Mutex::new(VecDeque::with_capacity(EVENT_HISTORY_CAP)),
+            id_seq: AtomicU64::new(1),
+        });
+
+        engine.reconcile_on_startup()?;
+        Ok(engine)
+    }
+
+    fn reconcile_on_startup(&self) -> Result<()> {
+        // 1. Reconcile stale hypervisor PIDs, locks, sockets, and transient disks.
+        let stale_report = self.vm_mgr.reconcile_stale_instances()?;
+
+        // 2. Restore persisted custom networks into NetworkManager.
+        for persisted_net in self.state_db.list_networks()? {
+            if self.net_mgr.get_network(&persisted_net.name).is_some() {
+                continue;
+            }
+            let mut cfg = NetworkConfig::new(&persisted_net.name);
+            cfg.internal = persisted_net.internal;
+            if let Some(ref cidr) = persisted_net.subnet_cidr
+                && let Ok(sub) = cidr.parse()
+            {
+                cfg.subnet = Some(sub);
+            }
+            if let Some(ref gw) = persisted_net.gateway
+                && let Ok(ip) = gw.parse()
+            {
+                cfg.gateway = Some(ip);
+            }
+            let _ = self.net_mgr.create_network(cfg);
+        }
+
+        // 3. Reconcile container records in state.db and initialize I/O hubs.
+        for mut c in self.state_db.list_containers()? {
+            let was_active = c.status == "running" || c.status == "paused";
+            if was_active && !stale_report.alive_vms.contains(&c.id) {
+                if c.auto_remove {
+                    let _ = fs::remove_dir_all(self.paths.container_dir(&c.id));
+                    let _ = fs::remove_dir_all(self.vm_mgr.instances_dir().join(&c.id));
+                    let _ = self.state_db.remove_container(&c.id);
+                    continue;
+                }
+                c.status = "exited".to_string();
+                c.pid = None;
+                c.process_start_token = None;
+                c.finished_at = now_rfc3339();
+                if c.exit_code == 0 {
+                    c.exit_code = 137;
+                }
+                self.state_db.put_container(&c)?;
+            }
+
+            let initial_exit = (c.status == "exited").then_some(c.exit_code);
+            let tty = c.config.tty.unwrap_or(false);
+            if let Ok(hub) = ContainerIoHub::new(&self.paths.container_dir(&c.id), tty, initial_exit)
+            {
+                self.io_hubs
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(c.id.clone(), Arc::new(hub));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn shutdown_all(&self) {
+        let active: Vec<(String, Arc<ActiveContainerRuntime>)> = {
+            let mut guard = self.running.write().unwrap_or_else(|e| e.into_inner());
+            guard.drain().collect()
+        };
+        for (_, rt) in active {
+            rt.stop_requested.notify_waiters();
+            let mut vm = rt.vm.lock().await;
+            let _ = vm.stop(Duration::from_secs(2)).await;
+            drop(vm);
+            let handles: Vec<StreamServerHandle> = {
+                let mut sh = rt.stream_handles.lock().await;
+                std::mem::take(&mut *sh)
+            };
+            for h in handles {
+                h.shutdown().await;
+            }
+            let leases: Vec<VolumeLease> = {
+                let mut vl = rt.volume_leases.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *vl)
+            };
+            drop(leases);
+        }
+        self.net_mgr.shutdown_all().await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Event emission
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn emit_event(
+        &self,
+        obj_type: &str,
+        action: &str,
+        actor_id: &str,
+        mut attributes: HashMap<String, String>,
+    ) {
+        let secs = now_unix_secs();
+        let nanos = now_unix_nanos();
+        let from = attributes.get("image").cloned();
+        if obj_type == "container" && !attributes.contains_key("name") {
+            if let Ok(Some(c)) = self.state_db.find_container(actor_id) {
+                attributes.insert("name".to_string(), c.name);
+            }
+        }
+        let ev = EventMessage {
+            r#type: obj_type.to_string(),
+            action: action.to_string(),
+            actor: Some(EventActor {
+                id: actor_id.to_string(),
+                attributes,
+            }),
+            scope: Some("local".to_string()),
+            time: secs,
+            time_nano: nanos,
+            status: Some(action.to_string()),
+            id: Some(actor_id.to_string()),
+            from,
+        };
+        {
+            let mut hist = self.event_history.lock().unwrap_or_else(|e| e.into_inner());
+            if hist.len() >= EVENT_HISTORY_CAP {
+                hist.pop_front();
+            }
+            hist.push_back(ev.clone());
+        }
+        let _ = self.event_tx.send(ev);
+    }
+
+    // -----------------------------------------------------------------------
+    // VM Spec Builder helpers
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn resolve_image_base_raw(&self, record: &ImageRecord) -> Result<PathBuf, HttpError> {
+        if let Some(ref p) = record.base_raw_path
+            && p.is_file()
+        {
+            return Ok(p.clone());
+        }
+        if !record.chunk_digests.is_empty() {
+            return self
+                .image_db
+                .materialize_base_raw(&record.id, 0, true)
+                .map_err(|e| HttpError::internal(format!("failed materializing base.raw: {e}")));
+        }
+        Err(HttpError::bad_request(format!(
+            "image `{}` has no bootable VM disk layer",
+            record.id
+        )))
+    }
+
+    pub(crate) fn guest_platform_for_image(record: &ImageRecord) -> Result<GuestPlatform, HttpError> {
+        let os = record.config.os.as_str();
+        let arch = record.config.architecture.as_str();
+        let norm_os = match os {
+            "darwin" => "macos",
+            other => other,
+        };
+        GuestPlatform::from_str(&format!("{norm_os}/{arch}"))
+            .map_err(|e| HttpError::bad_request(e.to_string()))
+    }
+
+    pub(crate) fn build_vm_spec_for_image(
+        &self,
+        vm_id: &str,
+        record: &ImageRecord,
+        cpus: u32,
+        memory_mib: u64,
+        root_disk_size_bytes: Option<u64>,
+        ephemeral: bool,
+    ) -> Result<VmSpec, HttpError> {
+        let guest = Self::guest_platform_for_image(record)?;
+        let base_raw = self.resolve_image_base_raw(record).ok();
+
+        let boot = match record.config.boot.mode {
+            BootMode::DirectKernel => {
+                let kernel_name = record
+                    .config
+                    .boot
+                    .kernel_filename
+                    .as_deref()
+                    .unwrap_or("vmlinuz");
+                let kernel_path = record.boot_dir.as_ref().map(|d| d.join(kernel_name));
+                if let Some(kp) = kernel_path.filter(|p| p.is_file()) {
+                    let initrd = record
+                        .config
+                        .boot
+                        .initrd_filename
+                        .as_deref()
+                        .and_then(|iname| record.boot_dir.as_ref().map(|d| d.join(iname)))
+                        .filter(|p| p.is_file());
+                    let cmdline = record
+                        .config
+                        .boot
+                        .cmdline
+                        .clone()
+                        .unwrap_or_else(|| default_linux_kernel_cmdline(guest));
+                    BootConfig::DirectKernel {
+                        kernel: kp,
+                        initrd,
+                        cmdline,
+                    }
+                } else {
+                    BootConfig::None
+                }
+            }
+            BootMode::Uefi => BootConfig::Uefi {
+                code: PathBuf::new(),
+                vars: PathBuf::new(),
+            },
+            BootMode::AppleVz => {
+                let kernel_name = record
+                    .config
+                    .boot
+                    .kernel_filename
+                    .as_deref()
+                    .unwrap_or("vmlinuz");
+                let kernel_path = record
+                    .boot_dir
+                    .as_ref()
+                    .map(|d| d.join(kernel_name))
+                    .filter(|p| p.is_file());
+                if let Some(kp) = kernel_path {
+                    let initrd = record
+                        .config
+                        .boot
+                        .initrd_filename
+                        .as_deref()
+                        .and_then(|iname| record.boot_dir.as_ref().map(|d| d.join(iname)))
+                        .filter(|p| p.is_file());
+                    let cmdline = record
+                        .config
+                        .boot
+                        .cmdline
+                        .clone()
+                        .unwrap_or_else(|| default_linux_kernel_cmdline(guest));
+                    BootConfig::DirectKernel {
+                        kernel: kp,
+                        initrd,
+                        cmdline,
+                    }
+                } else {
+                    BootConfig::None
+                }
+            }
+        };
+
+        let mut spec = VmSpec::new(vm_id, record.id.clone(), guest);
+        spec.cpus = cpus.max(1);
+        spec.memory_mib = memory_mib.max(64);
+        spec.ephemeral = ephemeral;
+        spec.base_raw_disk = base_raw;
+        spec.root_disk_size_bytes = root_disk_size_bytes;
+        spec.overlay_strategy = OverlayStrategy::Auto;
+        spec.boot = boot;
+        spec.wait_for_agent = true;
+        Ok(spec)
+    }
+
+    // -----------------------------------------------------------------------
+    // System & Events Handlers
+    // -----------------------------------------------------------------------
+
+    fn handle_version(&self) -> Result<HttpResp, HttpError> {
+        let kernel = read_host_kernel_release();
+        let resp = VersionResponse {
+            platform: Some(VersionPlatform {
+                name: "OSKit Virtualization Engine".to_string(),
+            }),
+            components: vec![VersionComponent {
+                name: "Engine".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                details: Some(HashMap::from([
+                    ("ApiVersion".to_string(), json!(API_VERSION)),
+                    ("MinAPIVersion".to_string(), json!("1.24")),
+                    ("Os".to_string(), json!("linux")),
+                    ("Arch".to_string(), json!(go_arch_name())),
+                    ("KernelVersion".to_string(), json!(kernel)),
+                ])),
+            }],
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            api_version: API_VERSION.to_string(),
+            min_api_version: Some("1.24".to_string()),
+            git_commit: Some("oskit-main".to_string()),
+            go_version: Some(format!("rustc-{}", env!("CARGO_PKG_VERSION"))),
+            os: Some("linux".to_string()),
+            arch: Some(go_arch_name().to_string()),
+            kernel_version: Some(kernel),
+            build_time: None,
+        };
+        HttpResp::json(200, &resp)
+    }
+
+    fn handle_info(&self) -> Result<HttpResp, HttpError> {
+        let containers = self
+            .state_db
+            .list_containers()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let images = self
+            .image_db
+            .list()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        let mut running = 0i64;
+        let mut paused = 0i64;
+        let mut stopped = 0i64;
+        for c in &containers {
+            match c.status.as_str() {
+                "running" => running += 1,
+                "paused" => paused += 1,
+                _ => stopped += 1,
+            }
+        }
+
+        let caps = probe_host_capabilities();
+        let reflink_supported =
+            probe_reflink_capability(&self.paths.images_dir()).is_ok_and(|r| r.supported);
+        let driver = if reflink_supported {
+            "oskit-reflink"
+        } else {
+            "oskit-qcow2"
+        };
+        let accel = if caps.kvm_available {
+            "kvm"
+        } else if caps.whpx_available {
+            "whpx"
+        } else if caps.apple_vz_available {
+            "apple-vz"
+        } else if caps.hvf_available {
+            "hvf"
+        } else {
+            "mttcg"
+        };
+
+        let mut extra = HashMap::new();
+        extra.insert("Accelerator".to_string(), json!(accel));
+        extra.insert("ReflinkSupported".to_string(), json!(reflink_supported));
+        extra.insert("IoUringAvailable".to_string(), json!(caps.io_uring_available));
+
+        let info = SystemInfo {
+            id: self.daemon_id.clone(),
+            containers: containers.len() as i64,
+            containers_running: running,
+            containers_paused: paused,
+            containers_stopped: stopped,
+            images: images.len() as i64,
+            driver: Some(driver.to_string()),
+            operating_system: Some(format!("OSKit ({})", std::env::consts::OS)),
+            os_type: Some("linux".to_string()),
+            architecture: Some(std::env::consts::ARCH.to_string()),
+            ncpu: Some(caps.host_cpus as i64),
+            mem_total: Some(read_host_total_memory_bytes() as i64),
+            name: Some(read_host_hostname()),
+            server_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            kernel_version: Some(read_host_kernel_release()),
+            docker_root_dir: Some(self.paths.root.display().to_string()),
+            default_runtime: Some("oskit-vmm".to_string()),
+            labels: vec![format!("io.oskit.accel={accel}")],
+            experimental_build: Some(false),
+            index_server_address: Some("https://index.docker.io/v1/".to_string()),
+            extra,
+        };
+        HttpResp::json(200, &info)
+    }
+
+    fn handle_events(&self, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let filters = req.query_map_vec("filters").map_err(HttpError::bad_request)?;
+        let since = req
+            .query_param("since")
+            .and_then(parse_timestamp_secs);
+        let until = req
+            .query_param("until")
+            .and_then(parse_timestamp_secs);
+
+        let historical: Vec<EventMessage> = {
+            let hist = self.event_history.lock().unwrap_or_else(|e| e.into_inner());
+            hist.iter()
+                .filter(|ev| {
+                    since.is_none_or(|s| ev.time >= s)
+                        && until.is_none_or(|u| ev.time <= u)
+                        && event_matches_filters(ev, &filters)
+                })
+                .cloned()
+                .collect()
+        };
+
+        let mut rx = self.event_tx.subscribe();
+        let (tx, resp) = HttpResp::ndjson_stream();
+
+        tokio::spawn(async move {
+            for ev in historical {
+                if let Ok(mut line) = serde_json::to_vec(&ev) {
+                    line.push(b'\n');
+                    if tx.send(Bytes::from(line)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+
+            if let Some(u) = until
+                && now_unix_secs() >= u
+            {
+                return;
+            }
+
+            loop {
+                let wait_until = until.map(|u| {
+                    let rem = (u - now_unix_secs()).max(0) as u64;
+                    Duration::from_secs(rem)
+                });
+                let next_ev = if let Some(dur) = wait_until {
+                    match tokio::time::timeout(dur, rx.recv()).await {
+                        Ok(res) => res,
+                        Err(_) => break,
+                    }
+                } else {
+                    rx.recv().await
+                };
+
+                match next_ev {
+                    Ok(ev) => {
+                        if let Some(u) = until
+                            && ev.time > u
+                        {
+                            break;
+                        }
+                        if event_matches_filters(&ev, &filters)
+                            && let Ok(mut line) = serde_json::to_vec(&ev)
+                        {
+                            line.push(b'\n');
+                            if tx.send(Bytes::from(line)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        Ok(resp)
+    }
+
+    fn handle_df(&self) -> Result<HttpResp, HttpError> {
+        let images = self.build_image_summaries(true)?;
+        let layers_size: i64 = images.iter().map(|i| i.size).sum();
+        let containers = self.build_container_summaries(true, &HashMap::new())?;
+        let volumes = self.build_volume_list()?.volumes;
+        let usage = SystemDataUsage {
+            layers_size,
+            images,
+            containers,
+            volumes,
+            build_cache: Vec::new(),
+        };
+        HttpResp::json(200, &usage)
+    }
+
+    // -----------------------------------------------------------------------
+    // Container Lifecycle Handlers
+    // -----------------------------------------------------------------------
+
+    fn alloc_hex64_id(&self) -> String {
+        let seq = self.id_seq.fetch_add(1, Ordering::Relaxed);
+        let a = Uuid::new_v4().simple().to_string();
+        let b = Uuid::new_v4().simple().to_string();
+        let mut out = format!("{a}{b}");
+        let suffix = format!("{seq:08x}");
+        out.replace_range(56..64, &suffix);
+        out
+    }
+
+    async fn handle_container_create(
+        self: &Arc<Self>,
+        req: &HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let create_req: ContainerCreateRequest = req.json_body()?;
+        let image_ref = create_req
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HttpError::bad_request("Image is required"))?;
+
+        let image_rec = self
+            .image_db
+            .inspect(image_ref)
+            .map_err(|_| HttpError::not_found(format!("No such image: {image_ref}")))?;
+
+        let id = self.alloc_hex64_id();
+        let name = match req.query_param("name").map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_name) => {
+                let clean = raw_name.trim_start_matches('/');
+                if clean.is_empty() {
+                    return Err(HttpError::bad_request("invalid empty container name"));
+                }
+                if self
+                    .state_db
+                    .container_name_exists(clean)
+                    .map_err(|e| HttpError::internal(e.to_string()))?
+                {
+                    return Err(HttpError::conflict(format!(
+                        "Conflict. The container name \"/{clean}\" is already in use."
+                    )));
+                }
+                clean.to_string()
+            }
+            None => format!("oskit-{}", &id[..12]),
+        };
+
+        let host_cfg = create_req.host_config.clone().unwrap_or_default();
+        let cpus = if let Some(nano) = host_cfg.nano_cpus.filter(|&n| n > 0) {
+            (((nano + 999_999_999) / 1_000_000_000).max(1)) as u32
+        } else if let Some(cnt) = host_cfg.cpu_count.filter(|&c| c > 0) {
+            cnt as u32
+        } else {
+            image_rec.config.defaults.cpus.max(1)
+        };
+
+        let memory_mib = if let Some(mem_bytes) = host_cfg.memory.filter(|&m| m > 0) {
+            ((mem_bytes as u64) / (1024 * 1024)).max(64)
+        } else {
+            image_rec.config.defaults.memory_mib.max(64)
+        };
+
+        let root_disk_size_bytes = match host_cfg
+            .storage_opt
+            .as_ref()
+            .and_then(|m| m.get("size"))
+        {
+            Some(sz_str) => Some(
+                parse_size_bytes(sz_str)
+                    .map_err(|e| HttpError::bad_request(format!("invalid StorageOpt.size: {e}")))?,
+            ),
+            None => None,
+        };
+
+        let mut merged_labels: HashMap<String, String> = image_rec
+            .config
+            .runtime
+            .labels
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Some(ref req_labels) = create_req.labels {
+            for (k, v) in req_labels {
+                merged_labels.insert(k.clone(), v.clone());
+            }
+        }
+
+        let auto_remove = host_cfg.auto_remove.unwrap_or(false);
+        let label_ephemeral = merged_labels
+            .get("io.oskit.ephemeral")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        let ephemeral = auto_remove || label_ephemeral;
+
+        let merged_env = merge_env_lists(&image_rec.config.runtime.env, create_req.env.as_deref());
+        let working_dir = create_req
+            .working_dir
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| image_rec.config.runtime.workdir.clone());
+
+        let (effective_cmd, path, args, command_display) = resolve_container_command(
+            create_req.entrypoint.as_deref(),
+            create_req.cmd.as_deref(),
+            &image_rec.config.runtime.entrypoint,
+            &image_rec.config.runtime.cmd,
+        );
+
+        let mounts = self.parse_container_mounts(&host_cfg)?;
+
+        let hostname = create_req
+            .hostname
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id[..12].to_string());
+        let tty = create_req.tty.unwrap_or(false);
+
+        let config = ContainerConfig {
+            hostname: Some(hostname),
+            domainname: create_req.domainname.clone(),
+            user: create_req
+                .user
+                .clone()
+                .or_else(|| image_rec.config.runtime.user.clone()),
+            attach_stdin: create_req.attach_stdin,
+            attach_stdout: create_req.attach_stdout.or(Some(true)),
+            attach_stderr: create_req.attach_stderr.or(Some(true)),
+            exposed_ports: create_req.exposed_ports.clone(),
+            tty: Some(tty),
+            open_stdin: create_req.open_stdin,
+            stdin_once: create_req.stdin_once,
+            env: Some(merged_env),
+            cmd: create_req.cmd.clone().or_else(|| {
+                if effective_cmd.is_empty() {
+                    None
+                } else {
+                    Some(effective_cmd)
+                }
+            }),
+            image: Some(image_ref.to_string()),
+            volumes: create_req.volumes.clone(),
+            working_dir,
+            entrypoint: create_req.entrypoint.clone(),
+            labels: Some(merged_labels.clone()),
+            stop_signal: create_req.stop_signal.clone(),
+            stop_timeout: create_req.stop_timeout,
+        };
+
+        // Pre-populate requested network endpoints (e.g. aliases from NetworkingConfig / NetworkMode).
+        let mut initial_networks = HashMap::new();
+        let net_disabled = create_req.network_disabled.unwrap_or(false)
+            || host_cfg
+                .network_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("none"));
+        if !net_disabled {
+            let primary_net_name = match host_cfg.network_mode.as_deref() {
+                None | Some("") | Some("default") | Some("bridge") => "bridge".to_string(),
+                Some(custom) => custom.to_string(),
+            };
+            let mut aliases = Vec::new();
+            if let Some(ref nc) = create_req.networking_config {
+                for (net_k, ep_cfg) in &nc.endpoints_config {
+                    let net_aliases = ep_cfg.aliases.clone().unwrap_or_default();
+                    if net_k == &primary_net_name || net_k == "default" {
+                        aliases.extend(net_aliases);
+                    } else {
+                        initial_networks.insert(
+                            net_k.clone(),
+                            PersistedNetworkEndpoint {
+                                network_name: net_k.clone(),
+                                aliases: net_aliases,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            initial_networks.insert(
+                primary_net_name.clone(),
+                PersistedNetworkEndpoint {
+                    network_name: primary_net_name,
+                    aliases,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let container_dir = self.paths.container_dir(&id);
+        let io_hub = Arc::new(
+            ContainerIoHub::new(&container_dir, tty, None)
+                .map_err(|e| HttpError::internal(format!("failed creating container logs: {e}")))?,
+        );
+        let log_path = io_hub.console_log_path().to_path_buf();
+
+        let platform = req
+            .query_param("platform")
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "{}/{}",
+                    image_rec.config.os, image_rec.config.architecture
+                )
+            });
+
+        let created_unix = now_unix_secs();
+        let created_rfc = now_rfc3339();
+        let active_ports = host_cfg.port_bindings.clone().unwrap_or_default();
+
+        let persisted = PersistedContainer {
+            id: id.clone(),
+            name: name.clone(),
+            image: image_ref.to_string(),
+            image_id: image_rec.id.clone(),
+            platform,
+            command_display,
+            path,
+            args,
+            created_unix,
+            created_rfc3339: created_rfc,
+            started_at: "0001-01-01T00:00:00Z".to_string(),
+            finished_at: "0001-01-01T00:00:00Z".to_string(),
+            status: "created".to_string(),
+            exit_code: 0,
+            error: String::new(),
+            restart_count: 0,
+            pid: None,
+            process_start_token: None,
+            boot_kind: None,
+            cpus,
+            memory_mib,
+            root_disk_size_bytes,
+            ephemeral,
+            auto_remove,
+            config,
+            host_config: host_cfg,
+            mounts,
+            networks: initial_networks,
+            active_ports,
+            log_path,
+        };
+
+        self.state_db
+            .put_container(&persisted)
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        self.io_hubs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), io_hub);
+
+        let mut attrs = merged_labels;
+        attrs.insert("image".to_string(), persisted.image.clone());
+        attrs.insert("name".to_string(), name);
+        self.emit_event("container", "create", &id, attrs);
+
+        HttpResp::json(
+            201,
+            &ContainerCreateResponse {
+                id,
+                warnings: Vec::new(),
+            },
+        )
+    }
+
+    fn parse_container_mounts(
+        &self,
+        host_cfg: &HostConfig,
+    ) -> Result<Vec<PersistedMount>, HttpError> {
+        let mut out = Vec::new();
+        let mut seen_targets = std::collections::HashSet::new();
+
+        if let Some(ref binds) = host_cfg.binds {
+            for bind in binds {
+                let parsed = self.parse_single_bind_spec(bind)?;
+                if seen_targets.insert(parsed.destination.clone()) {
+                    out.push(parsed);
+                }
+            }
+        }
+
+        if let Some(ref mounts) = host_cfg.mounts {
+            for m in mounts {
+                let target = m
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| HttpError::bad_request("Mount target is required"))?
+                    .to_string();
+                if !seen_targets.insert(target.clone()) {
+                    continue;
+                }
+                let src = m.source.clone().unwrap_or_default();
+                let mtype = m.r#type.as_deref().unwrap_or("volume");
+                let ro = m.read_only.unwrap_or(false);
+                if mtype.eq_ignore_ascii_case("bind") || is_host_filesystem_path(&src) {
+                    let host_path = PathBuf::from(&src);
+                    if !host_path.exists() {
+                        fs::create_dir_all(&host_path).map_err(|e| {
+                            HttpError::bad_request(format!(
+                                "bind source `{}` invalid: {e}",
+                                host_path.display()
+                            ))
+                        })?;
+                    }
+                    out.push(PersistedMount {
+                        kind: PersistedMountKind::BindMount { host_path },
+                        source: src,
+                        destination: target,
+                        read_only: ro,
+                        mode: if ro { "ro" } else { "rw" }.to_string(),
+                    });
+                } else {
+                    let vol_name = if src.is_empty() {
+                        format!("vol-{}", &Uuid::new_v4().simple().to_string()[..12])
+                    } else {
+                        src
+                    };
+                    self.ensure_named_volume_exists(&vol_name)?;
+                    let vol_info = self
+                        .volume_mgr
+                        .inspect_volume(&vol_name)
+                        .map_err(|e| HttpError::bad_request(e.to_string()))?;
+                    let mode_opt = vol_info
+                        .metadata
+                        .driver_opts
+                        .get("mode")
+                        .map(|s| s.as_str())
+                        .unwrap_or(if ro { "ro" } else { "rw" });
+                    let mode = if ro { "ro" } else { mode_opt }.to_string();
+                    out.push(PersistedMount {
+                        kind: PersistedMountKind::NamedVolume {
+                            volume_name: vol_name.clone(),
+                            mode: mode.clone(),
+                        },
+                        source: vol_info.path.display().to_string(),
+                        destination: target,
+                        read_only: ro,
+                        mode,
+                    });
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn parse_single_bind_spec(&self, spec: &str) -> Result<PersistedMount, HttpError> {
+        let (src, dst, opts) = split_docker_bind(spec)
+            .ok_or_else(|| HttpError::bad_request(format!("invalid volume bind spec `{spec}`")))?;
+        let mut ro = false;
+        let mut cow = false;
+        if let Some(opt_str) = opts {
+            for tok in opt_str.split(',') {
+                match tok.trim() {
+                    "ro" | "readonly" => ro = true,
+                    "cow" => cow = true,
+                    "rw" | "z" | "Z" | "cached" | "delegated" | "consistent" | "" => {}
+                    _ => {}
+                }
+            }
+        }
+
+        if is_host_filesystem_path(src) {
+            let host_path = PathBuf::from(src);
+            if !host_path.exists() {
+                fs::create_dir_all(&host_path).map_err(|e| {
+                    HttpError::bad_request(format!(
+                        "failed creating host bind path `{}`: {e}",
+                        host_path.display()
+                    ))
+                })?;
+            }
+            let canon = fs::canonicalize(&host_path).unwrap_or(host_path);
+            Ok(PersistedMount {
+                source: canon.display().to_string(),
+                kind: PersistedMountKind::BindMount { host_path: canon },
+                destination: dst.to_string(),
+                read_only: ro,
+                mode: if ro { "ro" } else { "rw" }.to_string(),
+            })
+        } else {
+            self.ensure_named_volume_exists(src)?;
+            let vol_info = self
+                .volume_mgr
+                .inspect_volume(src)
+                .map_err(|e| HttpError::bad_request(e.to_string()))?;
+            let default_cow = vol_info
+                .metadata
+                .driver_opts
+                .get("mode")
+                .is_some_and(|m| m.eq_ignore_ascii_case("cow"));
+            let mode = if ro {
+                "ro"
+            } else if cow || default_cow {
+                "cow"
+            } else {
+                "rw"
+            };
+            Ok(PersistedMount {
+                kind: PersistedMountKind::NamedVolume {
+                    volume_name: src.to_string(),
+                    mode: mode.to_string(),
+                },
+                source: vol_info.path.display().to_string(),
+                destination: dst.to_string(),
+                read_only: ro,
+                mode: mode.to_string(),
+            })
+        }
+    }
+
+    pub(crate) fn ensure_named_volume_exists(&self, name: &str) -> Result<(), HttpError> {
+        if self.volume_mgr.inspect_volume(name).is_ok() {
+            return Ok(());
+        }
+        self.volume_mgr
+            .create_volume(
+                name,
+                VolumeCreateOpts {
+                    size_bytes: Some(1024 * 1024 * 1024), // 1 GiB sparse default for auto-created volumes
+                    fs_type: VolumeFsType::Ext4FastCache,
+                    ..Default::default()
+                },
+            )
+            .map(|_| ())
+            .map_err(|e| HttpError::bad_request(format!("failed creating volume `{name}`: {e}")))
+    }
+
+    pub(crate) async fn start_container_by_id(
+        self: &Arc<Self>,
+        id_or_name: &str,
+    ) -> Result<(), HttpError> {
+        let mut container = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+
+        if container.status == "running" {
+            return Err(HttpError::not_modified("container already started"));
+        }
+
+        let image_rec = self
+            .image_db
+            .inspect(&container.image_id)
+            .or_else(|_| self.image_db.inspect(&container.image))
+            .map_err(|_| {
+                HttpError::not_found(format!("No such image: {}", container.image))
+            })?;
+
+        let io_hub = self.get_or_create_io_hub(&container)?;
+        io_hub.reset_for_start();
+
+        let mut base_spec = self.build_vm_spec_for_image(
+            &container.id,
+            &image_rec,
+            container.cpus,
+            container.memory_mib,
+            container.root_disk_size_bytes,
+            container.ephemeral,
+        )?;
+        base_spec.hostname = container.config.hostname.clone();
+        base_spec.env = parse_env_pairs(container.config.env.as_deref().unwrap_or(&[]));
+
+        // Check whether a SharedRam CoW warmup snapshot is available for `(image_id, guest, cpus, memory_mib)`.
+        let snap_key = self
+            .vm_mgr
+            .snapshot_key_for(&base_spec)
+            .map_err(|e| HttpError::bad_request(e.to_string()))?;
+        let has_warm_snapshot = self
+            .vm_mgr
+            .snapshots()
+            .inspect_snapshot(&snap_key)
+            .ok()
+            .flatten()
+            .is_some();
+
+        // 1. Acquire L2 Named Block Volume leases & L3 HostFsServer mounts.
+        let mut volume_leases: Vec<VolumeLease> = Vec::new();
+        let mut raw_vol_mounts: Vec<(oskit_store::DiskAttachment, MountSpec)> = Vec::new();
+        let mut bind_mounts: Vec<HostBindMountAttachment> = Vec::new();
+
+        for pm in &container.mounts {
+            match &pm.kind {
+                PersistedMountKind::NamedVolume { volume_name, mode } => {
+                    let mount_mode = match mode.as_str() {
+                        "ro" => VolumeMountMode::ReadOnly,
+                        "cow" => VolumeMountMode::SharedCow,
+                        _ => VolumeMountMode::ExclusiveRw,
+                    };
+                    let lease = match self.volume_mgr.acquire_mount_with_opts(
+                        volume_name,
+                        &container.id,
+                        mount_mode,
+                        container.cpus,
+                        container.ephemeral,
+                    ) {
+                        Ok(l) => l,
+                        Err(e) => return Err(HttpError::conflict(e.to_string())),
+                    };
+                    let vol_info = self.volume_mgr.inspect_volume(volume_name).ok();
+                    let fs_type_str = match vol_info.map(|v| v.metadata.fs_type) {
+                        Some(VolumeFsType::Ext4 | VolumeFsType::Ext4FastCache) | None => {
+                            Some("ext4".to_string())
+                        }
+                        Some(VolumeFsType::Ntfs) => Some("ntfs".to_string()),
+                        Some(VolumeFsType::Apfs) => Some("apfs".to_string()),
+                        Some(VolumeFsType::Raw) => None,
+                    };
+                    let mspec = MountSpec {
+                        device: None,
+                        label: None,
+                        serial: None,
+                        target: pm.destination.clone(),
+                        fs_type: fs_type_str,
+                        options: Vec::new(),
+                        read_only: pm.read_only,
+                    };
+                    raw_vol_mounts.push((lease.attachment.clone(), mspec));
+                    volume_leases.push(lease);
+                }
+                PersistedMountKind::BindMount { host_path } => {
+                    let vol_id = bind_mounts.len() as u32;
+                    let server = Arc::new(
+                        HostFsServer::new(host_path, pm.read_only)
+                            .map_err(|e| HttpError::bad_request(e.to_string()))?,
+                    );
+                    let mut spec = BindMountSpec::new(
+                        host_path.clone(),
+                        pm.destination.clone(),
+                        pm.read_only,
+                        image_rec.config.os == "linux",
+                    );
+                    // Multiplex L3 oskit-fs over AgentClient virtio-serial so both cold and warm
+                    // snapshot VMs work seamlessly without external virtiofsd processes.
+                    spec.transport = BindMountTransport::OskitFs;
+                    bind_mounts.push(HostBindMountAttachment {
+                        vol_id,
+                        spec,
+                        server,
+                        vhost_socket: None,
+                        dax_window_bytes: 0,
+                    });
+                }
+            }
+        }
+        base_spec.bind_mounts = bind_mounts;
+
+        // 2. Attach container to `oskit-net` virtual switch, register Split-Horizon DNS,
+        //    and bind `-p` host port forwarders.
+        let mut attached_networks: Vec<Arc<VirtualNetwork>> = Vec::new();
+        let mut vm_attachments = Vec::new();
+        let mut updated_net_endpoints: HashMap<String, PersistedNetworkEndpoint> = HashMap::new();
+        let mut updated_ports: HashMap<String, Option<Vec<PortBinding>>> =
+            container.host_config.port_bindings.clone().unwrap_or_default();
+        let mut primary_net_cfg: Option<NetConfig> = None;
+
+        let net_names: Vec<(String, Vec<String>)> = container
+            .networks
+            .iter()
+            .map(|(k, v)| (k.clone(), v.aliases.clone()))
+            .collect();
+
+        for (idx, (net_key, mut aliases)) in net_names.into_iter().enumerate() {
+            let vnet = self
+                .net_mgr
+                .get_network(&net_key)
+                .ok_or_else(|| HttpError::not_found(format!("network `{net_key}` not found")))?;
+            let short_id = container.id[..12].to_string();
+            if !aliases.contains(&short_id) {
+                aliases.push(short_id);
+            }
+            // Generate deterministic unique MAC before IP allocation using container ID + index,
+            // or allocate IP via attach_vm with locally administered MAC.
+            let mac = mac_from_container_id(&container.id, idx as u8);
+            let _ = mac_for_ip;
+            let vm_att = vnet
+                .attach_vm(VmEndpointConfig {
+                    vm_id: container.id.clone(),
+                    name: container.name.clone(),
+                    mac,
+                    ip: None,
+                    aliases: aliases.clone(),
+                })
+                .map_err(|e| HttpError::conflict(e.to_string()))?;
+
+            let ip = vm_att.ip();
+            let prefix_len = vm_att.subnet().prefix_len() as i64;
+            let gw = vm_att.gateway_ip();
+
+            if idx == 0 {
+                primary_net_cfg = Some(NetConfig {
+                    iface: Some("eth0".to_string()),
+                    ip_cidr: Some(format!("{ip}/{prefix_len}")),
+                    gateway: Some(gw.to_string()),
+                    dns: vec![gw.to_string()],
+                    mtu: Some(vm_att.mtu() as u32),
+                });
+
+                // Bind `-p` PortBindings on primary network!
+                if let Some(ref pb_map) = container.host_config.port_bindings {
+                    for (port_proto, bindings_opt) in pb_map {
+                        let Some((guest_port, proto)) = parse_port_proto(port_proto) else {
+                            continue;
+                        };
+                        let Some(bindings) = bindings_opt else {
+                            continue;
+                        };
+                        let mut bound_list = Vec::with_capacity(bindings.len());
+                        for b in bindings {
+                            let host_ip: IpAddr = b
+                                .host_ip
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("0.0.0.0")
+                                .parse()
+                                .unwrap_or_else(|_| IpAddr::from([0, 0, 0, 0]));
+                            let req_port: u16 = b
+                                .host_port
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("0")
+                                .parse()
+                                .unwrap_or(0);
+                            let bound = match vm_att
+                                .add_port_forward(host_ip, req_port, guest_port, proto)
+                                .await
+                            {
+                                Ok(bf) => bf,
+                                Err(e) => {
+                                    for net in &attached_networks {
+                                        net.detach_vm(&container.id).await;
+                                    }
+                                    vnet.detach_vm(&container.id).await;
+                                    return Err(HttpError::internal(format!(
+                                        "port forward bind failed for {port_proto}: {e}"
+                                    )));
+                                }
+                            };
+                            bound_list.push(PortBinding {
+                                host_ip: Some(bound.actual_host_addr.ip().to_string()),
+                                host_port: Some(bound.actual_host_addr.port().to_string()),
+                            });
+                        }
+                        updated_ports.insert(port_proto.clone(), Some(bound_list));
+                    }
+                }
+            }
+
+            updated_net_endpoints.insert(
+                vnet.name().to_string(),
+                PersistedNetworkEndpoint {
+                    network_id: vnet.id().to_string(),
+                    network_name: vnet.name().to_string(),
+                    endpoint_id: format!("ep-{}-{idx}", &container.id[..16]),
+                    ip_address: ip.to_string(),
+                    ip_prefix_len: prefix_len,
+                    gateway: gw.to_string(),
+                    mac_address: format_mac(mac),
+                    aliases,
+                },
+            );
+            attached_networks.push(vnet);
+            vm_attachments.push(vm_att);
+        }
+
+        base_spec.guest_net_config = primary_net_cfg;
+
+        // 3. Boot VM: prefer SharedRam `boot_warm` when snapshot exists and no live NIC PCI device
+        //    is required for `-p` host port forwarding or custom multi-VM networks; otherwise `boot_cold`.
+        let has_host_port_forwards = updated_ports
+            .values()
+            .any(|opt| opt.as_ref().is_some_and(|v| !v.is_empty()));
+        let has_custom_net = updated_net_endpoints.keys().any(|k| k != "bridge");
+        let prefer_warm = has_warm_snapshot && !has_host_port_forwards && !has_custom_net;
+
+        let mut stream_handles: Vec<StreamServerHandle> = Vec::new();
+        let running_vm = if prefer_warm {
+            let mut warm_spec = base_spec.clone();
+            warm_spec.volumes = raw_vol_mounts
+                .iter()
+                .map(|(att, m)| AttachedVolumeSpec {
+                    attachment: att.clone(),
+                    mount: Some(m.clone()), // `serial: None` -> snapshot restore assigns `oskit-slot-01..N`
+                })
+                .collect();
+            match self.vm_mgr.boot_warm(warm_spec).await {
+                Ok(vm) => vm,
+                Err(warm_err) => {
+                    warn!(
+                        container_id = %container.id,
+                        error = %warm_err,
+                        "boot_warm failed; seamlessly falling back to boot_cold"
+                    );
+                    match self
+                        .boot_cold_with_networks(
+                            base_spec,
+                            &raw_vol_mounts,
+                            &vm_attachments,
+                            &mut stream_handles,
+                        )
+                        .await
+                    {
+                        Ok(vm) => vm,
+                        Err(e) => {
+                            for net in &attached_networks {
+                                net.detach_vm(&container.id).await;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        } else {
+            match self
+                .boot_cold_with_networks(
+                    base_spec,
+                    &raw_vol_mounts,
+                    &vm_attachments,
+                    &mut stream_handles,
+                )
+                .await
+            {
+                Ok(vm) => vm,
+                Err(e) => {
+                    for net in &attached_networks {
+                        net.detach_vm(&container.id).await;
+                    }
+                    return Err(e);
+                }
+            }
+        };
+
+        let pid = running_vm.pid();
+        let start_token = pid.and_then(read_process_start_token);
+        let boot_kind_str = match running_vm.boot_kind() {
+            BootKind::Cold => "cold",
+            BootKind::WarmSnapshot => "warm_snapshot",
+            BootKind::ColdFallback => "cold_fallback",
+        }
+        .to_string();
+        let agent = running_vm.agent().cloned();
+
+        container.status = "running".to_string();
+        container.started_at = now_rfc3339();
+        container.finished_at = "0001-01-01T00:00:00Z".to_string();
+        container.exit_code = 0;
+        container.error.clear();
+        container.pid = pid;
+        container.process_start_token = start_token;
+        container.boot_kind = Some(boot_kind_str);
+        container.networks = updated_net_endpoints;
+        container.active_ports = updated_ports;
+        self.state_db
+            .put_container(&container)
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        let runtime = Arc::new(ActiveContainerRuntime {
+            vm: Arc::new(AsyncMutex::new(running_vm)),
+            agent: agent.clone(),
+            volume_leases: Mutex::new(volume_leases),
+            stream_handles: AsyncMutex::new(stream_handles),
+            attached_networks: Mutex::new(attached_networks),
+            stop_requested: Notify::new(),
+        });
+        self.running
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(container.id.clone(), Arc::clone(&runtime));
+
+        let mut start_attrs = container.config.labels.clone().unwrap_or_default();
+        start_attrs.insert("image".to_string(), container.image.clone());
+        start_attrs.insert("name".to_string(), container.name.clone());
+        self.emit_event("container", "start", &container.id, start_attrs);
+
+        // 4. Launch main process inside guest (if configured) or supervise long-lived OS VM.
+        let main_cmd = compute_guest_main_command(&container, &image_rec);
+        self.spawn_container_supervisor(container, runtime, io_hub, agent, main_cmd)
+            .await?;
+
+        Ok(())
+    }
+
+    async fn boot_cold_with_networks(
+        &self,
+        mut spec: VmSpec,
+        raw_vol_mounts: &[(oskit_store::DiskAttachment, MountSpec)],
+        vm_attachments: &[oskit_net::VmAttachment],
+        stream_handles: &mut Vec<StreamServerHandle>,
+    ) -> Result<RunningVm, HttpError> {
+        spec.volumes = raw_vol_mounts
+            .iter()
+            .map(|(att, m)| {
+                let mut m_cold = m.clone();
+                m_cold.serial = Some(att.serial.clone());
+                AttachedVolumeSpec {
+                    attachment: att.clone(),
+                    mount: Some(m_cold),
+                }
+            })
+            .collect();
+
+        let inst_dir = self.vm_mgr.instances_dir().join(&spec.vm_id);
+        let _ = fs::create_dir_all(&inst_dir);
+
+        for (idx, att) in vm_attachments.iter().enumerate() {
+            let netdev_id = format!("net{idx}");
+            #[cfg(unix)]
+            {
+                let sock = inst_dir.join(format!("net{idx}.sock"));
+                if sock.as_os_str().len() < 95 {
+                    let (backend, handle) = att
+                        .serve_unix_stream(&sock)
+                        .map_err(|e| HttpError::internal(format!("net stream bind failed: {e}")))?;
+                    append_net_backend_qemu_args(&mut spec.extra_qemu_args, &netdev_id, &backend);
+                    stream_handles.push(handle);
+                    continue;
+                }
+            }
+            let (backend, handle) = att
+                .serve_tcp_stream(0)
+                .await
+                .map_err(|e| HttpError::internal(format!("net TCP stream bind failed: {e}")))?;
+            append_net_backend_qemu_args(&mut spec.extra_qemu_args, &netdev_id, &backend);
+            stream_handles.push(handle);
+        }
+
+        self.vm_mgr
+            .boot_cold(spec)
+            .await
+            .map_err(|e| HttpError::internal(format!("VM cold boot failed: {e}")))
+    }
+
+    async fn spawn_container_supervisor(
+        self: &Arc<Self>,
+        container: PersistedContainer,
+        runtime: Arc<ActiveContainerRuntime>,
+        io_hub: Arc<ContainerIoHub>,
+        agent: Option<Arc<AgentClient>>,
+        main_cmd: Option<Vec<String>>,
+    ) -> Result<(), HttpError> {
+        let engine = Arc::clone(self);
+        let cid = container.id.clone();
+
+        if let (Some(cmd_vec), Some(ag)) = (main_cmd, agent) {
+            let tty = container.config.tty.unwrap_or(false);
+            let open_stdin = container.config.open_stdin.unwrap_or(false);
+            let env_pairs = parse_env_pairs(container.config.env.as_deref().unwrap_or(&[]));
+            let workdir = container.config.working_dir.clone();
+            let user = container.config.user.clone();
+
+            let mut exec_handle = match ag
+                .exec_start(&ProtoExecStartRequest {
+                    cmd: cmd_vec,
+                    env: env_pairs,
+                    workdir,
+                    user,
+                    tty,
+                    cols: 80,
+                    rows: 24,
+                    stdin: open_stdin,
+                })
+                .await
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    let msg = format!("failed starting container main process: {err}");
+                    io_hub.append_output(StreamType::Stderr, Bytes::from(format!("{msg}\n")));
+                    engine
+                        .finalize_container_exit(&cid, 127, Some(msg))
+                        .await;
+                    return Ok(());
+                }
+            };
+
+            let stdin_sender = exec_handle.stdin_tx.clone();
+            let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+            io_hub
+                .bind_process_controls(stdin_sender, Some(resize_tx))
+                .await;
+
+            tokio::spawn(async move {
+                let mut out_open = true;
+                let mut resize_open = true;
+                while out_open {
+                    tokio::select! {
+                        maybe_out = exec_handle.output_rx.recv(), if out_open => {
+                            match maybe_out {
+                                Some(VmmExecOutput::Stdout(b)) => {
+                                    io_hub.append_output(StreamType::Stdout, b);
+                                }
+                                Some(VmmExecOutput::Stderr(b)) => {
+                                    io_hub.append_output(StreamType::Stderr, b);
+                                }
+                                None => {
+                                    out_open = false;
+                                }
+                            }
+                        }
+                        maybe_sz = resize_rx.recv(), if resize_open => {
+                            match maybe_sz {
+                                Some((cols, rows)) => {
+                                    let _ = exec_handle.resize_pty(cols, rows).await;
+                                }
+                                None => {
+                                    resize_open = false;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let exit_code = match exec_handle.wait().await {
+                    Ok(st) => st.exit_code as i64,
+                    Err(_) => 137,
+                };
+                engine.finalize_container_exit(&cid, exit_code, None).await;
+            });
+        } else {
+            // Long-lived OS VM mode: watch for VM process exit or explicit stop/kill.
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = runtime.stop_requested.notified() => {
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            let alive = {
+                                let mut vm = runtime.vm.lock().await;
+                                vm.inspect_metrics().alive
+                            };
+                            if !alive {
+                                engine.finalize_container_exit(&cid, 0, None).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn finalize_container_exit(
+        self: &Arc<Self>,
+        container_id: &str,
+        exit_code: i64,
+        error_msg: Option<String>,
+    ) {
+        let rt_opt = self
+            .running
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(container_id);
+
+        if let Some(rt) = rt_opt {
+            rt.stop_requested.notify_waiters();
+            {
+                let mut vm = rt.vm.lock().await;
+                let _ = vm.stop(Duration::from_secs(3)).await;
+            }
+            let handles: Vec<StreamServerHandle> = {
+                let mut sh = rt.stream_handles.lock().await;
+                std::mem::take(&mut *sh)
+            };
+            for h in handles {
+                h.shutdown().await;
+            }
+            let nets: Vec<Arc<VirtualNetwork>> = {
+                let mut an = rt.attached_networks.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *an)
+            };
+            for net in nets {
+                net.detach_vm(container_id).await;
+            }
+            let leases: Vec<VolumeLease> = {
+                let mut vl = rt.volume_leases.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *vl)
+            };
+            drop(leases);
+        }
+
+        self.recent_exits
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(container_id.to_string(), exit_code);
+
+        let mut auto_remove = false;
+        let mut die_attrs = HashMap::new();
+        if let Ok(Some(mut c)) = self.state_db.find_container(container_id) {
+            c.status = "exited".to_string();
+            c.pid = None;
+            c.process_start_token = None;
+            c.exit_code = exit_code;
+            if let Some(err) = error_msg {
+                c.error = err;
+            }
+            c.finished_at = now_rfc3339();
+            auto_remove = c.auto_remove;
+            die_attrs = c.config.labels.clone().unwrap_or_default();
+            die_attrs.insert("image".to_string(), c.image.clone());
+            die_attrs.insert("name".to_string(), c.name.clone());
+            die_attrs.insert("exitCode".to_string(), exit_code.to_string());
+            let _ = self.state_db.put_container(&c);
+        }
+
+        if let Some(hub) = self
+            .io_hubs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(container_id)
+            .cloned()
+        {
+            hub.notify_exited(exit_code);
+        }
+
+        self.emit_event("container", "die", container_id, die_attrs.clone());
+
+        if auto_remove {
+            // Brief yield so concurrent attach/wait listeners flush final output frames cleanly.
+            let engine = Arc::clone(self);
+            let cid = container_id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = engine.remove_container_by_id(&cid, true, false).await;
+            });
+        }
+    }
+
+    async fn handle_container_stop(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        timeout_secs: Option<u64>,
+    ) -> Result<HttpResp, HttpError> {
+        let c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+
+        if c.status != "running" && c.status != "paused" {
+            return Err(HttpError::not_modified("container already stopped"));
+        }
+
+        let grace = Duration::from_secs(timeout_secs.unwrap_or(5).max(1));
+        let rt_opt = self
+            .running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+            .cloned();
+        if let Some(rt) = rt_opt {
+            rt.stop_requested.notify_waiters();
+            let mut vm = rt.vm.lock().await;
+            if c.status == "paused" {
+                let _ = vm.unpause().await;
+            }
+            let _ = vm.stop(grace).await;
+        }
+        self.finalize_container_exit(&c.id, 0, None).await;
+        let mut attrs = c.config.labels.unwrap_or_default();
+        attrs.insert("image".to_string(), c.image);
+        attrs.insert("name".to_string(), c.name);
+        self.emit_event("container", "stop", &c.id, attrs);
+        Ok(HttpResp::empty(204))
+    }
+
+    async fn handle_container_kill(
+        self: &Arc<Self>,
+        id_or_name: &str,
+    ) -> Result<HttpResp, HttpError> {
+        let c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+
+        if c.status != "running" && c.status != "paused" {
+            return Err(HttpError::conflict(format!(
+                "Container {} is not running",
+                c.id
+            )));
+        }
+
+        let rt_opt = self
+            .running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+            .cloned();
+        if let Some(rt) = rt_opt {
+            rt.stop_requested.notify_waiters();
+            let mut vm = rt.vm.lock().await;
+            let _ = vm.kill().await;
+        }
+        self.finalize_container_exit(&c.id, 137, None).await;
+        let mut attrs = c.config.labels.unwrap_or_default();
+        attrs.insert("image".to_string(), c.image);
+        attrs.insert("name".to_string(), c.name);
+        self.emit_event("container", "kill", &c.id, attrs);
+        Ok(HttpResp::empty(204))
+    }
+
+    async fn handle_container_restart(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        timeout_secs: Option<u64>,
+    ) -> Result<HttpResp, HttpError> {
+        let c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+
+        if c.status == "running" || c.status == "paused" {
+            let _ = self.handle_container_stop(&c.id, timeout_secs).await;
+        }
+        if let Ok(Some(mut rec)) = self.state_db.find_container(&c.id) {
+            rec.restart_count += 1;
+            let _ = self.state_db.put_container(&rec);
+        }
+        self.start_container_by_id(&c.id).await?;
+        let mut attrs = c.config.labels.unwrap_or_default();
+        attrs.insert("image".to_string(), c.image);
+        attrs.insert("name".to_string(), c.name);
+        self.emit_event("container", "restart", &c.id, attrs);
+        Ok(HttpResp::empty(204))
+    }
+
+    async fn handle_container_pause(
+        &self,
+        id_or_name: &str,
+        pause: bool,
+    ) -> Result<HttpResp, HttpError> {
+        let mut c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+
+        if pause && c.status != "running" {
+            return Err(HttpError::conflict(format!(
+                "Container {} is not running",
+                c.id
+            )));
+        }
+        if !pause && c.status != "paused" {
+            return Err(HttpError::conflict(format!(
+                "Container {} is not paused",
+                c.id
+            )));
+        }
+
+        let rt = self
+            .running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+            .cloned()
+            .ok_or_else(|| HttpError::conflict("container runtime handle missing"))?;
+
+        {
+            let mut vm = rt.vm.lock().await;
+            if pause {
+                vm.pause()
+                    .await
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+            } else {
+                vm.unpause()
+                    .await
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+            }
+        }
+
+        c.status = if pause { "paused" } else { "running" }.to_string();
+        self.state_db
+            .put_container(&c)
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        let mut attrs = c.config.labels.unwrap_or_default();
+        attrs.insert("image".to_string(), c.image);
+        attrs.insert("name".to_string(), c.name);
+        self.emit_event(
+            "container",
+            if pause { "pause" } else { "unpause" },
+            &c.id,
+            attrs,
+        );
+        Ok(HttpResp::empty(204))
+    }
+
+    async fn handle_container_wait(&self, id_or_name: &str) -> Result<HttpResp, HttpError> {
+        let maybe_c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        let Some(c) = maybe_c else {
+            // Check if container was just auto-removed (`--rm`) right after exiting.
+            if let Some(&code) = self
+                .recent_exits
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id_or_name)
+            {
+                return HttpResp::json(
+                    200,
+                    &ContainerWaitResponse {
+                        status_code: code,
+                        error: None,
+                    },
+                );
+            }
+            return Err(HttpError::not_found(format!(
+                "No such container: {id_or_name}"
+            )));
+        };
+
+        if c.status == "exited" || c.status == "dead" {
+            return HttpResp::json(
+                200,
+                &ContainerWaitResponse {
+                    status_code: c.exit_code,
+                    error: None,
+                },
+            );
+        }
+
+        let hub = self.get_or_create_io_hub(&c)?;
+        let mut exit_rx = hub.subscribe_exit();
+        let code = loop {
+            if let Some(ec) = *exit_rx.borrow() {
+                break ec;
+            }
+            if exit_rx.changed().await.is_err() {
+                let latest = self
+                    .state_db
+                    .find_container(&c.id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.exit_code)
+                    .or_else(|| {
+                        self.recent_exits
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&c.id)
+                            .copied()
+                    })
+                    .unwrap_or(0);
+                break latest;
+            }
+        };
+
+        HttpResp::json(
+            200,
+            &ContainerWaitResponse {
+                status_code: code,
+                error: None,
+            },
+        )
+    }
+
+    fn handle_container_resize(&self, id_or_name: &str, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+        let cols: u16 = req
+            .query_param("w")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(80);
+        let rows: u16 = req
+            .query_param("h")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(24);
+        if let Ok(hub) = self.get_or_create_io_hub(&c) {
+            hub.resize_tty(cols, rows);
+        }
+        Ok(HttpResp::empty(200))
+    }
+
+    pub(crate) async fn remove_container_by_id(
+        self: &Arc<Self>,
+        id_or_name: &str,
+        force: bool,
+        _remove_volumes: bool,
+    ) -> Result<(), HttpError> {
+        let c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+
+        if c.status == "running" || c.status == "paused" {
+            if !force {
+                return Err(HttpError::conflict(format!(
+                    "You cannot remove a running container {}. Stop the container before attempting removal or force remove",
+                    c.id
+                )));
+            }
+            let rt_opt = self
+                .running
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&c.id);
+            if let Some(rt) = rt_opt {
+                rt.stop_requested.notify_waiters();
+                let mut vm = rt.vm.lock().await;
+                let _ = vm.kill().await;
+                drop(vm);
+                let handles: Vec<StreamServerHandle> = {
+                    let mut sh = rt.stream_handles.lock().await;
+                    std::mem::take(&mut *sh)
+                };
+                for h in handles {
+                    h.shutdown().await;
+                }
+                let nets: Vec<Arc<VirtualNetwork>> = {
+                    let mut an = rt.attached_networks.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *an)
+                };
+                for net in nets {
+                    net.detach_vm(&c.id).await;
+                }
+            }
+        }
+
+        self.io_hubs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&c.id);
+        let _ = self.state_db.remove_container(&c.id);
+        let _ = fs::remove_dir_all(self.paths.container_dir(&c.id));
+        let inst_dir = self.vm_mgr.instances_dir().join(&c.id);
+        if inst_dir.exists() {
+            let _ = fs::remove_dir_all(&inst_dir);
+        }
+
+        let mut attrs = c.config.labels.unwrap_or_default();
+        attrs.insert("image".to_string(), c.image);
+        attrs.insert("name".to_string(), c.name);
+        self.emit_event("container", "destroy", &c.id, attrs);
+        Ok(())
+    }
+
+    async fn handle_containers_prune(self: &Arc<Self>) -> Result<HttpResp, HttpError> {
+        let all = self
+            .state_db
+            .list_containers()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let mut deleted = Vec::new();
+        let mut reclaimed = 0i64;
+        for c in all {
+            if c.status != "running" && c.status != "paused" {
+                let inst_dir = self.vm_mgr.instances_dir().join(&c.id);
+                reclaimed += dir_size_bytes(&inst_dir) as i64;
+                reclaimed += dir_size_bytes(&self.paths.container_dir(&c.id)) as i64;
+                if self.remove_container_by_id(&c.id, true, false).await.is_ok() {
+                    deleted.push(c.id);
+                }
+            }
+        }
+        HttpResp::json(
+            200,
+            &ContainerPruneResponse {
+                containers_deleted: deleted,
+                space_reclaimed: reclaimed,
+            },
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Container List, Inspect, Logs, Attach & Archive (`cp`)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn build_container_summaries(
+        &self,
+        all: bool,
+        filters: &HashMap<String, Vec<String>>,
+    ) -> Result<Vec<ContainerSummary>, HttpError> {
+        let list = self
+            .state_db
+            .list_containers()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let mut out = Vec::new();
+
+        for c in list {
+            let status_filter_present = filters.contains_key("status");
+            if !all && !status_filter_present && c.status != "running" && c.status != "paused" {
+                continue;
+            }
+            if !container_matches_filters(&c, filters) {
+                continue;
+            }
+
+            let mut ports = Vec::new();
+            for (port_proto, bindings_opt) in &c.active_ports {
+                if let Some((priv_port, proto)) = parse_port_proto(port_proto) {
+                    let proto_str = match proto {
+                        Protocol::Tcp => "tcp",
+                        Protocol::Udp => "udp",
+                    };
+                    if let Some(bindings) = bindings_opt
+                        && !bindings.is_empty()
+                    {
+                        for b in bindings {
+                            ports.push(ContainerPort {
+                                ip: b.host_ip.clone(),
+                                private_port: priv_port,
+                                public_port: b.host_port.as_deref().and_then(|p| p.parse().ok()),
+                                r#type: proto_str.to_string(),
+                            });
+                        }
+                    } else {
+                        ports.push(ContainerPort {
+                            ip: None,
+                            private_port: priv_port,
+                            public_port: None,
+                            r#type: proto_str.to_string(),
+                        });
+                    }
+                }
+            }
+
+            let status_human = match c.status.as_str() {
+                "running" => "Up".to_string(),
+                "paused" => "Up (Paused)".to_string(),
+                "created" => "Created".to_string(),
+                _ => format!("Exited ({})", c.exit_code),
+            };
+
+            let mounts: Vec<Mount> = c
+                .mounts
+                .iter()
+                .map(|m| Mount {
+                    target: Some(m.destination.clone()),
+                    source: Some(match &m.kind {
+                        PersistedMountKind::NamedVolume { volume_name, .. } => volume_name.clone(),
+                        PersistedMountKind::BindMount { .. } => m.source.clone(),
+                    }),
+                    r#type: Some(
+                        match m.kind {
+                            PersistedMountKind::NamedVolume { .. } => "volume",
+                            PersistedMountKind::BindMount { .. } => "bind",
+                        }
+                        .to_string(),
+                    ),
+                    read_only: Some(m.read_only),
+                    ..Default::default()
+                })
+                .collect();
+
+            let mut net_map = HashMap::new();
+            for (nname, ep) in &c.networks {
+                net_map.insert(nname.clone(), persisted_ep_to_api(ep));
+            }
+
+            out.push(ContainerSummary {
+                id: c.id,
+                names: vec![format!("/{}", c.name)],
+                image: c.image,
+                image_id: c.image_id,
+                command: c.command_display,
+                created: c.created_unix,
+                ports,
+                labels: c.config.labels.unwrap_or_default(),
+                state: c.status,
+                status: status_human,
+                size_rw: None,
+                size_root_fs: None,
+                host_config: Some(json!({
+                    "NetworkMode": c.host_config.network_mode.unwrap_or_else(|| "bridge".to_string())
+                })),
+                network_settings: Some(json!({ "Networks": net_map })),
+                mounts,
+            });
+        }
+        Ok(out)
+    }
+
+    fn handle_container_inspect(&self, id_or_name: &str) -> Result<HttpResp, HttpError> {
+        let c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+
+        let running = c.status == "running";
+        let paused = c.status == "paused";
+        let state = ContainerState {
+            status: c.status.clone(),
+            running: running || paused,
+            paused,
+            restarting: false,
+            oom_killed: false,
+            dead: c.status == "dead",
+            pid: c.pid.unwrap_or(0) as i64,
+            exit_code: c.exit_code,
+            error: c.error.clone(),
+            started_at: c.started_at.clone(),
+            finished_at: c.finished_at.clone(),
+            health: None,
+        };
+
+        let mounts: Vec<MountPoint> = c
+            .mounts
+            .iter()
+            .map(|m| match &m.kind {
+                PersistedMountKind::NamedVolume { volume_name, mode } => MountPoint {
+                    r#type: Some("volume".to_string()),
+                    name: Some(volume_name.clone()),
+                    source: Some(m.source.clone()),
+                    destination: Some(m.destination.clone()),
+                    driver: Some("oskit".to_string()),
+                    mode: Some(mode.clone()),
+                    rw: Some(!m.read_only),
+                    propagation: Some("".to_string()),
+                },
+                PersistedMountKind::BindMount { .. } => MountPoint {
+                    r#type: Some("bind".to_string()),
+                    name: None,
+                    source: Some(m.source.clone()),
+                    destination: Some(m.destination.clone()),
+                    driver: None,
+                    mode: Some(m.mode.clone()),
+                    rw: Some(!m.read_only),
+                    propagation: Some("rprivate".to_string()),
+                },
+            })
+            .collect();
+
+        let mut net_map = HashMap::new();
+        let mut primary_ip = None;
+        let mut primary_gw = None;
+        let mut primary_mac = None;
+        for (idx, (nname, ep)) in c.networks.iter().enumerate() {
+            if idx == 0 || nname == "bridge" {
+                primary_ip = Some(ep.ip_address.clone());
+                primary_gw = Some(ep.gateway.clone());
+                primary_mac = Some(ep.mac_address.clone());
+            }
+            net_map.insert(nname.clone(), persisted_ep_to_api(ep));
+        }
+
+        let net_settings = NetworkSettings {
+            bridge: Some("oskit0".to_string()),
+            sandbox_id: Some(c.id.clone()),
+            ports: Some(c.active_ports.clone()),
+            ip_address: primary_ip,
+            gateway: primary_gw,
+            mac_address: primary_mac,
+            networks: net_map,
+        };
+
+        let mut extra = HashMap::new();
+        extra.insert("LogPath".to_string(), json!(c.log_path.display().to_string()));
+        if let Some(ref bk) = c.boot_kind {
+            extra.insert("OskitBootKind".to_string(), json!(bk));
+        }
+
+        let inspect = ContainerInspect {
+            id: c.id,
+            created: c.created_rfc3339,
+            path: c.path,
+            args: c.args,
+            state: Some(state),
+            image: c.image_id,
+            name: format!("/{}", c.name),
+            restart_count: c.restart_count,
+            driver: Some("oskit-vmm".to_string()),
+            platform: Some(c.platform),
+            exec_ids: None,
+            host_config: Some(c.host_config),
+            mounts,
+            config: Some(c.config),
+            network_settings: Some(net_settings),
+            size_rw: None,
+            size_root_fs: None,
+            extra,
+        };
+        HttpResp::json(200, &inspect)
+    }
+
+    fn get_or_create_io_hub(&self, c: &PersistedContainer) -> Result<Arc<ContainerIoHub>, HttpError> {
+        if let Some(existing) = self
+            .io_hubs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let initial_exit = (c.status == "exited").then_some(c.exit_code);
+        let tty = c.config.tty.unwrap_or(false);
+        let hub = Arc::new(
+            ContainerIoHub::new(&self.paths.container_dir(&c.id), tty, initial_exit)
+                .map_err(|e| HttpError::internal(e.to_string()))?,
+        );
+        self.io_hubs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(c.id.clone(), Arc::clone(&hub));
+        Ok(hub)
+    }
+
+    fn handle_container_logs(&self, id_or_name: &str, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+
+        let want_stdout = req.query_bool_default("stdout", true);
+        let want_stderr = req.query_bool_default("stderr", true);
+        if !want_stdout && !want_stderr {
+            return Err(HttpError::bad_request(
+                "you must choose at least one stream",
+            ));
+        }
+        let follow = req.query_bool("follow");
+        let tail = req.query_param("tail").map(str::to_string);
+        let tty = c.config.tty.unwrap_or(false);
+
+        let hub = self.get_or_create_io_hub(&c)?;
+        let mut live_rx = if follow {
+            Some(hub.subscribe_output())
+        } else {
+            None
+        };
+        let history = hub.read_history(want_stdout, want_stderr, tail.as_deref());
+        let is_active = c.status == "running" || c.status == "paused" || c.status == "created";
+
+        let ct = if tty {
+            "application/vnd.docker.raw-stream"
+        } else {
+            "application/vnd.docker.multiplexed-stream"
+        };
+        let (tx, resp) = HttpResp::chunked_stream(ct);
+
+        tokio::spawn(async move {
+            for frame in history {
+                let bytes = if tty {
+                    frame.data
+                } else {
+                    encode_mux_frame(frame.stream, &frame.data)
+                };
+                if tx.send(bytes).await.is_err() {
+                    return;
+                }
+            }
+            if follow
+                && is_active
+                && let Some(ref mut rx) = live_rx
+            {
+                loop {
+                    match rx.recv().await {
+                        Ok(LiveLogEvent::Frame(frame)) => {
+                            let ok = match frame.stream {
+                                StreamType::Stdout | StreamType::Stdin => want_stdout,
+                                StreamType::Stderr => want_stderr,
+                            };
+                            if !ok {
+                                continue;
+                            }
+                            let bytes = if tty {
+                                frame.data
+                            } else {
+                                encode_mux_frame(frame.stream, &frame.data)
+                            };
+                            if tx.send(bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(LiveLogEvent::Eof) | Err(broadcast::error::RecvError::Closed) => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    }
+                }
+            }
+        });
+
+        Ok(resp)
+    }
+
+    fn handle_container_attach(
+        &self,
+        id_or_name: &str,
+        req: &HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+
+        let tty = c.config.tty.unwrap_or(false);
+        let want_stdin = req.query_bool("stdin");
+        let want_stdout = req.query_bool_default("stdout", true);
+        let want_stderr = req.query_bool_default("stderr", true);
+        let want_logs = req.query_bool("logs");
+        let want_stream = req.query_bool_default("stream", true);
+        let stdin_once = c.config.stdin_once.unwrap_or(false);
+
+        let hub = self.get_or_create_io_hub(&c)?;
+        let mut live_rx = hub.subscribe_output();
+        let mut exit_rx = hub.subscribe_exit();
+        let history = if want_logs {
+            hub.read_history(want_stdout, want_stderr, None)
+        } else {
+            Vec::new()
+        };
+
+        let upgrade = req.wants_upgrade();
+        Ok(HttpResp::hijack(tty, upgrade, move |io: PrefixedIo| async move {
+            let (mut rd, mut wr) = tokio::io::split(io);
+
+            for frame in history {
+                let payload = if tty {
+                    frame.data
+                } else {
+                    encode_mux_frame(frame.stream, &frame.data)
+                };
+                if wr.write_all(&payload).await.is_err() {
+                    return;
+                }
+            }
+            let _ = wr.flush().await;
+
+            if !want_stream {
+                let _ = wr.shutdown().await;
+                return;
+            }
+
+            let hub_for_in = Arc::clone(&hub);
+            let stdin_task = if want_stdin {
+                Some(tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match rd.read(&mut buf).await {
+                            Ok(0) | Err(_) => {
+                                if stdin_once {
+                                    hub_for_in.close_stdin();
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                hub_for_in.push_stdin(buf[..n].to_vec()).await;
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
+            loop {
+                tokio::select! {
+                    ev = live_rx.recv() => {
+                        match ev {
+                            Ok(LiveLogEvent::Frame(frame)) => {
+                                let include = match frame.stream {
+                                    StreamType::Stdout | StreamType::Stdin => want_stdout,
+                                    StreamType::Stderr => want_stderr,
+                                };
+                                if !include {
+                                    continue;
+                                }
+                                let payload = if tty {
+                                    frame.data
+                                } else {
+                                    encode_mux_frame(frame.stream, &frame.data)
+                                };
+                                if wr.write_all(&payload).await.is_err() || wr.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(LiveLogEvent::Eof) | Err(broadcast::error::RecvError::Closed) => break,
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        }
+                    }
+                    changed = exit_rx.changed() => {
+                        if changed.is_err() || exit_rx.borrow().is_some() {
+                            // Drain any remaining buffered output frames before closing.
+                            while let Ok(LiveLogEvent::Frame(frame)) = live_rx.try_recv() {
+                                let payload = if tty {
+                                    frame.data
+                                } else {
+                                    encode_mux_frame(frame.stream, &frame.data)
+                                };
+                                let _ = wr.write_all(&payload).await;
+                            }
+                            let _ = wr.flush().await;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(t) = stdin_task {
+                t.abort();
+            }
+            let _ = wr.shutdown().await;
+        }))
+    }
+
+    async fn require_running_agent(
+        &self,
+        id_or_name: &str,
+    ) -> Result<(PersistedContainer, Arc<AgentClient>), HttpError> {
+        let c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+
+        let rt = self
+            .running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+            .cloned()
+            .ok_or_else(|| {
+                HttpError::conflict(format!("Container {} is not running", c.id))
+            })?;
+
+        let agent = rt
+            .agent
+            .clone()
+            .ok_or_else(|| HttpError::conflict("guest agent is not connected"))?;
+        Ok((c, agent))
+    }
+
+    async fn stat_guest_path_header(
+        &self,
+        agent: &AgentClient,
+        guest_path: &str,
+    ) -> Result<String, HttpError> {
+        let mut handle = agent
+            .exec_start(&ProtoExecStartRequest {
+                cmd: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "if [ -d \"$1\" ]; then printf 'D:0'; elif [ -e \"$1\" ]; then printf 'F:'; wc -c < \"$1\" | tr -d ' \\n'; else exit 1; fi".to_string(),
+                    "sh".to_string(),
+                    guest_path.to_string(),
+                ],
+                env: Vec::new(),
+                workdir: None,
+                user: None,
+                tty: false,
+                cols: 80,
+                rows: 24,
+                stdin: false,
+            })
+            .await
+            .map_err(|e| HttpError::internal(format!("stat exec failed: {e}")))?;
+
+        let mut out = Vec::new();
+        while let Some(chunk) = handle.output_rx.recv().await {
+            if let VmmExecOutput::Stdout(b) = chunk {
+                out.extend_from_slice(&b);
+            }
+        }
+        let st = handle
+            .wait()
+            .await
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        if st.exit_code != 0 {
+            return Err(HttpError::not_found(format!(
+                "Could not find the file {guest_path} in container"
+            )));
+        }
+        let text = String::from_utf8_lossy(&out);
+        // Go `os.FileMode`: `ModeDir = 1 << 31 = 2147483648`.
+        let (mode, size): (u64, u64) = if text.starts_with("D:") {
+            (2_147_483_648u64 | 0o755, 0)
+        } else {
+            let sz = text
+                .strip_prefix("F:")
+                .unwrap_or("0")
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0);
+            (0o644, sz)
+        };
+        let name = Path::new(guest_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("/");
+        let stat_json = json!({
+            "name": name,
+            "size": size,
+            "mode": mode,
+            "mtime": now_rfc3339(),
+            "linkTarget": ""
+        });
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&stat_json).unwrap_or_default());
+        Ok(encoded)
+    }
+
+    async fn handle_archive_head(
+        &self,
+        id_or_name: &str,
+        req: &HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let path = req
+            .query_param("path")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HttpError::bad_request("missing `path` query parameter"))?;
+        let (_, agent) = self.require_running_agent(id_or_name).await?;
+        let stat_b64 = self.stat_guest_path_header(&agent, path).await?;
+        Ok(HttpResp::empty(200).with_header("X-Docker-Container-Path-Stat", stat_b64))
+    }
+
+    async fn handle_archive_get(
+        &self,
+        id_or_name: &str,
+        req: &HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let path = req
+            .query_param("path")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HttpError::bad_request("missing `path` query parameter"))?
+            .to_string();
+        let (_, agent) = self.require_running_agent(id_or_name).await?;
+        let stat_b64 = self.stat_guest_path_header(&agent, &path).await?;
+
+        let (duplex_client, mut duplex_server) = tokio::io::duplex(64 * 1024);
+        let (tx, resp) = HttpResp::chunked_stream("application/x-tar");
+
+        tokio::spawn(async move {
+            let _ = agent.get_archive(&path, duplex_client).await;
+        });
+
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                match duplex_server.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(resp.with_header("X-Docker-Container-Path-Stat", stat_b64))
+    }
+
+    async fn handle_archive_put(
+        &self,
+        id_or_name: &str,
+        mut req: HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let path = req
+            .query_param("path")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HttpError::bad_request("missing `path` query parameter"))?
+            .to_string();
+        let (_, agent) = self.require_running_agent(id_or_name).await?;
+
+        if let Some(rx) = req.body_stream.take() {
+            let reader = StreamBodyReader::new(rx);
+            // Sniff gzip magic or pass None; standard Docker `PUT /archive` sends uncompressed tar
+            // (or gzipped tar). Inspecting first 2 bytes handles both `docker cp` and `put_archive`!
+            let mut peek_reader = PeekableArchiveReader::new(reader).await.map_err(|e| {
+                HttpError::bad_request(format!("failed reading archive upload: {e}"))
+            })?;
+            let compression = if peek_reader.is_gzip() {
+                ArchiveCompression::Gzip
+            } else {
+                ArchiveCompression::None
+            };
+            agent
+                .put_archive(&path, compression, &mut peek_reader)
+                .await
+                .map_err(|e| HttpError::internal(format!("put_archive failed: {e}")))?;
+        } else {
+            let compression = if req.body.len() >= 2 && req.body[0] == 0x1f && req.body[1] == 0x8b {
+                ArchiveCompression::Gzip
+            } else {
+                ArchiveCompression::None
+            };
+            agent
+                .put_archive(&path, compression, &req.body[..])
+                .await
+                .map_err(|e| HttpError::internal(format!("put_archive failed: {e}")))?;
+        }
+        Ok(HttpResp::empty(200))
+    }
+
+    // -----------------------------------------------------------------------
+    // Exec Handlers
+    // -----------------------------------------------------------------------
+
+    async fn handle_exec_create(
+        &self,
+        container_id_or_name: &str,
+        req: &HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let (c, _) = self.require_running_agent(container_id_or_name).await?;
+        let exec_req: ExecCreateRequest = req.json_body()?;
+        if exec_req.cmd.is_empty() {
+            return Err(HttpError::bad_request("exec command cannot be empty"));
+        }
+
+        let exec_id = self.alloc_hex64_id();
+        let rec = Arc::new(ExecSessionRecord {
+            id: exec_id.clone(),
+            container_id: c.id,
+            req: exec_req,
+            started: Mutex::new(false),
+            running: Mutex::new(false),
+            exit_code: Mutex::new(None),
+            pid: Mutex::new(None),
+            resize_tx: Mutex::new(None),
+        });
+        self.exec_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(exec_id.clone(), rec);
+
+        HttpResp::json(201, &ExecCreateResponse { id: exec_id })
+    }
+
+    async fn handle_exec_start(&self, exec_id: &str, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let session = self
+            .exec_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(exec_id)
+            .cloned()
+            .ok_or_else(|| HttpError::not_found(format!("No such exec instance: {exec_id}")))?;
+
+        {
+            let mut started = session.started.lock().unwrap_or_else(|e| e.into_inner());
+            if *started {
+                return Err(HttpError::conflict("exec session already started"));
+            }
+            *started = true;
+        }
+
+        let start_req: ApiExecStartRequest = req.json_body()?;
+        let (c, agent) = self.require_running_agent(&session.container_id).await?;
+
+        let tty = start_req.tty || session.req.tty.unwrap_or(false);
+        let detach = start_req.detach;
+        let attach_stdin = session.req.attach_stdin.unwrap_or(false) && !detach;
+        let attach_stdout = session.req.attach_stdout.unwrap_or(true);
+        let attach_stderr = session.req.attach_stderr.unwrap_or(true);
+
+        let merged_env = merge_env_lists(
+            c.config.env.as_deref().unwrap_or(&[]),
+            session.req.env.as_deref(),
+        );
+        let env_pairs = parse_env_pairs(&merged_env);
+        let workdir = session
+            .req
+            .working_dir
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| c.config.working_dir.clone());
+        let user = session
+            .req
+            .user
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| c.config.user.clone());
+
+        let (rows, cols) = match start_req.console_size {
+            Some([h, w]) if h > 0 && w > 0 => (h as u16, w as u16),
+            _ => (24, 80),
+        };
+
+        let mut handle = agent
+            .exec_start(&ProtoExecStartRequest {
+                cmd: session.req.cmd.clone(),
+                env: env_pairs,
+                workdir,
+                user,
+                tty,
+                cols,
+                rows,
+                stdin: attach_stdin,
+            })
+            .await
+            .map_err(|e| HttpError::internal(format!("exec_start failed: {e}")))?;
+
+        *session.running.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *session.pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.pid as i64);
+
+        if detach {
+            let sess_bg = Arc::clone(&session);
+            tokio::spawn(async move {
+                while handle.output_rx.recv().await.is_some() {}
+                let code = handle
+                    .wait()
+                    .await
+                    .map(|s| s.exit_code as i64)
+                    .unwrap_or(137);
+                *sess_bg.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+                *sess_bg.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            });
+            return Ok(HttpResp::empty(200));
+        }
+
+        let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+        *session.resize_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(resize_tx);
+
+        let upgrade = req.wants_upgrade();
+        let sess_hijack = Arc::clone(&session);
+
+        Ok(HttpResp::hijack(tty, upgrade, move |io: PrefixedIo| async move {
+            let (mut rd, mut wr) = tokio::io::split(io);
+            let stdin_tx = handle.stdin_tx.take();
+
+            let stdin_pump = if let Some(tx) = stdin_tx {
+                Some(tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match rd.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if tx.send(buf[..n].to_vec()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
+            let mut out_open = true;
+            let mut resize_open = true;
+            while out_open {
+                tokio::select! {
+                    maybe_out = handle.output_rx.recv(), if out_open => {
+                        match maybe_out {
+                            Some(VmmExecOutput::Stdout(b)) => {
+                                if attach_stdout {
+                                    let frame = if tty {
+                                        b
+                                    } else {
+                                        encode_mux_frame(StreamType::Stdout, &b)
+                                    };
+                                    if wr.write_all(&frame).await.is_err() || wr.flush().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(VmmExecOutput::Stderr(b)) => {
+                                if attach_stderr {
+                                    let frame = if tty {
+                                        b
+                                    } else {
+                                        encode_mux_frame(StreamType::Stderr, &b)
+                                    };
+                                    if wr.write_all(&frame).await.is_err() || wr.flush().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            None => {
+                                out_open = false;
+                            }
+                        }
+                    }
+                    maybe_sz = resize_rx.recv(), if resize_open => {
+                        match maybe_sz {
+                            Some((w, h)) => {
+                                let _ = handle.resize_pty(w, h).await;
+                            }
+                            None => {
+                                resize_open = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let code = handle
+                .wait()
+                .await
+                .map(|s| s.exit_code as i64)
+                .unwrap_or(137);
+            // Record final exit code BEFORE closing hijacked stream so an immediate
+            // `GET /exec/{id}/json` sees `Running: false` and `ExitCode` right away!
+            *sess_hijack
+                .exit_code
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(code);
+            *sess_hijack
+                .running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = false;
+            *sess_hijack
+                .resize_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+
+            if let Some(p) = stdin_pump {
+                p.abort();
+            }
+            let _ = wr.shutdown().await;
+        }))
+    }
+
+    fn handle_exec_resize(&self, exec_id: &str, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let session = self
+            .exec_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(exec_id)
+            .cloned()
+            .ok_or_else(|| HttpError::not_found(format!("No such exec instance: {exec_id}")))?;
+        let cols: u16 = req
+            .query_param("w")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(80);
+        let rows: u16 = req
+            .query_param("h")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(24);
+        if let Some(ref tx) = *session.resize_tx.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = tx.send((cols, rows));
+        }
+        Ok(HttpResp::empty(200))
+    }
+
+    fn handle_exec_inspect(&self, exec_id: &str) -> Result<HttpResp, HttpError> {
+        let session = self
+            .exec_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(exec_id)
+            .cloned()
+            .ok_or_else(|| HttpError::not_found(format!("No such exec instance: {exec_id}")))?;
+
+        let running = *session.running.lock().unwrap_or_else(|e| e.into_inner());
+        let exit_code = *session.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        let pid = *session.pid.lock().unwrap_or_else(|e| e.into_inner());
+        let entrypoint = session.req.cmd.first().cloned().unwrap_or_default();
+        let arguments = if session.req.cmd.len() > 1 {
+            session.req.cmd[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let inspect = ExecInspect {
+            id: session.id.clone(),
+            running,
+            exit_code: if running { None } else { Some(exit_code.unwrap_or(0)) },
+            process_config: Some(ExecProcessConfig {
+                privileged: session.req.privileged.unwrap_or(false),
+                user: session.req.user.clone(),
+                tty: session.req.tty.unwrap_or(false),
+                entrypoint,
+                arguments,
+            }),
+            open_stdin: session.req.attach_stdin.unwrap_or(false),
+            open_stderr: session.req.attach_stderr.unwrap_or(true),
+            open_stdout: session.req.attach_stdout.unwrap_or(true),
+            can_remove: Some(!running),
+            container_id: session.container_id.clone(),
+            detach_keys: session.req.detach_keys.clone(),
+            pid,
+        };
+        HttpResp::json(200, &inspect)
+    }
+
+    // -----------------------------------------------------------------------
+    // Main HTTP Request Router
+    // -----------------------------------------------------------------------
+
+    pub async fn route(self: Arc<Self>, req: HttpReq) -> Result<HttpResp, HttpError> {
+        let method = req.method.as_str();
+        let path = req.path.as_str();
+
+        // 1. System & Events
+        match (method, path) {
+            ("GET" | "HEAD", "/_ping") => return Ok(HttpResp::text(200, "OK")),
+            ("GET", "/version") => return self.handle_version(),
+            ("GET", "/info") => return self.handle_info(),
+            ("GET", "/events") => return self.handle_events(&req),
+            ("GET", "/system/df") => return self.handle_df(),
+            _ => {}
+        }
+
+        // 2. OSKit `/oskit/v1/*` VM Extensions
+        if path.starts_with("/oskit/v1/") {
+            return self.route_oskit_v1(req).await;
+        }
+
+        // 3. Containers
+        if method == "GET" && path == "/containers/json" {
+            let all = req.query_bool("all");
+            let filters = req.query_map_vec("filters").map_err(HttpError::bad_request)?;
+            let list = self.build_container_summaries(all, &filters)?;
+            return HttpResp::json(200, &list);
+        }
+        if method == "POST" && path == "/containers/create" {
+            return self.handle_container_create(&req).await;
+        }
+        if method == "POST" && path == "/containers/prune" {
+            return self.handle_containers_prune().await;
+        }
+        if let Some(rest) = path.strip_prefix("/containers/") {
+            if let Some(id) = rest.strip_suffix("/json")
+                && method == "GET"
+            {
+                return self.handle_container_inspect(id);
+            }
+            if let Some(id) = rest.strip_suffix("/start")
+                && method == "POST"
+            {
+                self.start_container_by_id(id).await?;
+                return Ok(HttpResp::empty(204));
+            }
+            if let Some(id) = rest.strip_suffix("/stop")
+                && method == "POST"
+            {
+                let t = req.query_param("t").and_then(|s| s.parse::<u64>().ok());
+                return self.handle_container_stop(id, t).await;
+            }
+            if let Some(id) = rest.strip_suffix("/kill")
+                && method == "POST"
+            {
+                return self.handle_container_kill(id).await;
+            }
+            if let Some(id) = rest.strip_suffix("/restart")
+                && method == "POST"
+            {
+                let t = req.query_param("t").and_then(|s| s.parse::<u64>().ok());
+                return self.handle_container_restart(id, t).await;
+            }
+            if let Some(id) = rest.strip_suffix("/pause")
+                && method == "POST"
+            {
+                return self.handle_container_pause(id, true).await;
+            }
+            if let Some(id) = rest.strip_suffix("/unpause")
+                && method == "POST"
+            {
+                return self.handle_container_pause(id, false).await;
+            }
+            if let Some(id) = rest.strip_suffix("/wait")
+                && method == "POST"
+            {
+                return self.handle_container_wait(id).await;
+            }
+            if let Some(id) = rest.strip_suffix("/resize")
+                && method == "POST"
+            {
+                return self.handle_container_resize(id, &req);
+            }
+            if let Some(id) = rest.strip_suffix("/logs")
+                && method == "GET"
+            {
+                return self.handle_container_logs(id, &req);
+            }
+            if let Some(id) = rest.strip_suffix("/attach")
+                && method == "POST"
+            {
+                return self.handle_container_attach(id, &req);
+            }
+            if let Some(id) = rest.strip_suffix("/exec")
+                && method == "POST"
+            {
+                return self.handle_exec_create(id, &req).await;
+            }
+            if let Some(id) = rest.strip_suffix("/archive") {
+                let id_owned = id.to_string();
+                return match method {
+                    "HEAD" => self.handle_archive_head(&id_owned, &req).await,
+                    "GET" => self.handle_archive_get(&id_owned, &req).await,
+                    "PUT" => self.handle_archive_put(&id_owned, req).await,
+                    _ => Err(HttpError::bad_request("unsupported archive method")),
+                };
+            }
+            if method == "DELETE" && !rest.contains('/') {
+                let force = req.query_bool("force");
+                let v = req.query_bool("v");
+                self.remove_container_by_id(rest, force, v).await?;
+                return Ok(HttpResp::empty(204));
+            }
+        }
+
+        // 4. Exec
+        if let Some(rest) = path.strip_prefix("/exec/") {
+            if let Some(id) = rest.strip_suffix("/start")
+                && method == "POST"
+            {
+                return self.handle_exec_start(id, &req).await;
+            }
+            if let Some(id) = rest.strip_suffix("/resize")
+                && method == "POST"
+            {
+                return self.handle_exec_resize(id, &req);
+            }
+            if let Some(id) = rest.strip_suffix("/json")
+                && method == "GET"
+            {
+                return self.handle_exec_inspect(id);
+            }
+        }
+
+        // 5. Images, Build, Commit, Volumes, Networks
+        self.route_resources(req).await
+    }
+}
+
+impl RequestHandler for OskitEngine {
+    fn handle(
+        &self,
+        req: HttpReq,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResp, HttpError>> + Send>> {
+        // Reconstruct an Arc<OskitEngine> via an internal wrapper? Wait: RequestHandler receives `&self`,
+        // so let's implement RequestHandler for `Arc<OskitEngine>` or pass `Arc<OskitEngine>` directly!
+        let _ = req;
+        Box::pin(async {
+            Err(HttpError::internal(
+                "use Arc<OskitEngine> via EngineHandler",
+            ))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Utility Helpers
+// ---------------------------------------------------------------------------
+
+struct PeekableArchiveReader<R> {
+    prefix: [u8; 2],
+    prefix_len: usize,
+    prefix_pos: usize,
+    inner: R,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> PeekableArchiveReader<R> {
+    async fn new(mut inner: R) -> std::io::Result<Self> {
+        let mut prefix = [0u8; 2];
+        let mut filled = 0;
+        while filled < 2 {
+            let n = inner.read(&mut prefix[filled..]).await?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        Ok(Self {
+            prefix,
+            prefix_len: filled,
+            prefix_pos: 0,
+            inner,
+        })
+    }
+
+    fn is_gzip(&self) -> bool {
+        self.prefix_len == 2 && self.prefix[0] == 0x1f && self.prefix[1] == 0x8b
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PeekableArchiveReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.prefix_pos < self.prefix_len {
+            let rem = self.prefix_len - self.prefix_pos;
+            let take = rem.min(buf.remaining());
+            buf.put_slice(&self.prefix[self.prefix_pos..self.prefix_pos + take]);
+            self.prefix_pos += take;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+pub(crate) fn discover_runtime_paths_robust() -> QemuRuntimePaths {
+    let env_rt = env::var_os("OSKIT_RUNTIME_DIR").map(PathBuf::from);
+    let home = user_home_dir();
+    let cwd = env::current_dir().ok();
+
+    let mut workspace = cwd.clone();
+    if workspace
+        .as_ref()
+        .is_none_or(|d| !d.ancestors().take(4).any(|a| a.join(".tmp/runtime").is_dir()))
+        && let Ok(exe) = env::current_exe()
+    {
+        for anc in exe.ancestors().take(6) {
+            if anc.join(".tmp/runtime").is_dir() {
+                workspace = Some(anc.to_path_buf());
+                break;
+            }
+        }
+    }
+
+    QemuRuntimePaths::discover_with_options(
+        env_rt.as_deref(),
+        home.as_deref(),
+        workspace.as_deref(),
+        env::var_os("PATH").as_deref(),
+        true,
+    )
+}
+
+pub(crate) fn default_linux_kernel_cmdline(guest: GuestPlatform) -> String {
+    let console = match guest.arch() {
+        oskit_vmm::Arch::Amd64 => "ttyS0",
+        oskit_vmm::Arch::Arm64 => "ttyAMA0",
+    };
+    format!(
+        "console={console} root=/dev/vda rootfstype=ext4 rw rootwait init=/sbin/oskit-init quiet loglevel=3 random.trust_cpu=on"
+    )
+}
+
+pub(crate) fn is_guest_init_binary(ep: &[String]) -> bool {
+    ep.len() == 1
+        && matches!(
+            ep[0].as_str(),
+            "/sbin/oskit-init" | "/sbin/init" | "/init" | "oskit-init"
+        )
+}
+
+fn resolve_container_command(
+    req_ep: Option<&[String]>,
+    req_cmd: Option<&[String]>,
+    img_ep: &[String],
+    img_cmd: &[String],
+) -> (Vec<String>, String, Vec<String>, String) {
+    let mut full = Vec::new();
+    if let Some(ep) = req_ep.filter(|s| !s.is_empty()) {
+        full.extend_from_slice(ep);
+        if let Some(c) = req_cmd {
+            full.extend_from_slice(c);
+        } else {
+            full.extend_from_slice(img_cmd);
+        }
+    } else if let Some(c) = req_cmd.filter(|s| !s.is_empty()) {
+        if !img_ep.is_empty() && !is_guest_init_binary(img_ep) {
+            full.extend_from_slice(img_ep);
+        }
+        full.extend_from_slice(c);
+    } else {
+        if !img_ep.is_empty() && !is_guest_init_binary(img_ep) {
+            full.extend_from_slice(img_ep);
+        }
+        full.extend_from_slice(img_cmd);
+    }
+
+    if full.is_empty() {
+        let init_path = img_ep
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "/sbin/oskit-init".to_string());
+        (Vec::new(), init_path.clone(), Vec::new(), init_path)
+    } else {
+        let path = full[0].clone();
+        let args = full[1..].to_vec();
+        let display = full.join(" ");
+        (full, path, args, display)
+    }
+}
+
+fn compute_guest_main_command(
+    container: &PersistedContainer,
+    image_rec: &ImageRecord,
+) -> Option<Vec<String>> {
+    let req_ep = container.config.entrypoint.as_deref();
+    let req_cmd = container.config.cmd.as_deref();
+    let (full, _, _, _) = resolve_container_command(
+        req_ep,
+        req_cmd,
+        &image_rec.config.runtime.entrypoint,
+        &image_rec.config.runtime.cmd,
+    );
+    if full.is_empty() || is_guest_init_binary(&full) {
+        None
+    } else {
+        Some(full)
+    }
+}
+
+pub(crate) fn merge_env_lists(base: &[String], overrides: Option<&[String]>) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut map: HashMap<String, String> = HashMap::new();
+    for item in base {
+        let (k, v) = item.split_once('=').unwrap_or((item.as_str(), ""));
+        if !map.contains_key(k) {
+            keys.push(k.to_string());
+        }
+        map.insert(k.to_string(), v.to_string());
+    }
+    if let Some(ov) = overrides {
+        for item in ov {
+            let (k, v) = item.split_once('=').unwrap_or((item.as_str(), ""));
+            if !map.contains_key(k) {
+                keys.push(k.to_string());
+            }
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    keys.into_iter()
+        .filter_map(|k| map.remove(&k).map(|v| format!("{k}={v}")))
+        .collect()
+}
+
+fn is_host_filesystem_path(s: &str) -> bool {
+    if s.starts_with('/') || s.starts_with("./") || s.starts_with("../") || s == "." || s == ".." {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn split_docker_bind(spec: &str) -> Option<(&str, &str, Option<&str>)> {
+    // Handle Windows drive letter prefix like `C:\host:/guest[:opts]`.
+    let bytes = spec.as_bytes();
+    let first_colon = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        spec[2..].find(':').map(|i| i + 2)?
+    } else {
+        spec.find(':')?
+    };
+    let src = &spec[..first_colon];
+    let rest = &spec[first_colon + 1..];
+    if src.is_empty() || rest.is_empty() {
+        return None;
+    }
+    match rest.split_once(':') {
+        Some((dst, opts)) if !dst.is_empty() => Some((src, dst, Some(opts))),
+        None => Some((src, rest, None)),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_port_proto(s: &str) -> Option<(u16, Protocol)> {
+    let (p_str, proto_str) = s.split_once('/').unwrap_or((s, "tcp"));
+    let port = p_str.trim().parse::<u16>().ok()?;
+    let proto = if proto_str.eq_ignore_ascii_case("udp") {
+        Protocol::Udp
+    } else {
+        Protocol::Tcp
+    };
+    Some((port, proto))
+}
+
+fn append_net_backend_qemu_args(
+    extra_args: &mut Vec<String>,
+    netdev_id: &str,
+    backend: &NetBackendAttachment,
+) {
+    match backend {
+        NetBackendAttachment::StreamUnix {
+            socket_path,
+            mac,
+            mtu,
+        } => {
+            let mac_str = format_mac(*mac);
+            extra_args.extend([
+                "-netdev".to_string(),
+                format!(
+                    "stream,id={netdev_id},server=off,addr.type=unix,addr.path={}",
+                    escape_qemu_path(socket_path)
+                ),
+                "-device".to_string(),
+                format!(
+                    "virtio-net-pci,netdev={netdev_id},mac={mac_str},rx_queue_size=1024,tx_queue_size=256,host_mtu={mtu},mrg_rxbuf=on"
+                ),
+            ]);
+        }
+        NetBackendAttachment::StreamTcp { addr, mac, mtu } => {
+            let mac_str = format_mac(*mac);
+            extra_args.extend([
+                "-netdev".to_string(),
+                format!(
+                    "stream,id={netdev_id},server=off,addr.type=inet,addr.host={},addr.port={}",
+                    addr.ip(),
+                    addr.port()
+                ),
+                "-device".to_string(),
+                format!(
+                    "virtio-net-pci,netdev={netdev_id},mac={mac_str},rx_queue_size=1024,tx_queue_size=256,host_mtu={mtu},mrg_rxbuf=on"
+                ),
+            ]);
+        }
+        NetBackendAttachment::TapVhost { .. } => {
+            extra_args.extend(backend.qemu_args(netdev_id));
+        }
+    }
+}
+
+fn mac_from_container_id(container_id: &str, iface_idx: u8) -> [u8; 6] {
+    let b = hex::decode(&container_id[..container_id.len().min(8)]).unwrap_or_else(|_| vec![1, 2, 3, 4]);
+    [
+        0x02,
+        0x4F,
+        b.first().copied().unwrap_or(1),
+        b.get(1).copied().unwrap_or(2),
+        b.get(2).copied().unwrap_or(3),
+        b.get(3).copied().unwrap_or(4).wrapping_add(iface_idx),
+    ]
+}
+
+pub(crate) fn persisted_ep_to_api(ep: &PersistedNetworkEndpoint) -> EndpointSettings {
+    EndpointSettings {
+        aliases: if ep.aliases.is_empty() {
+            None
+        } else {
+            Some(ep.aliases.clone())
+        },
+        network_id: Some(ep.network_id.clone()),
+        endpoint_id: Some(ep.endpoint_id.clone()),
+        ip_address: Some(ep.ip_address.clone()),
+        ip_prefix_len: Some(ep.ip_prefix_len),
+        gateway: Some(ep.gateway.clone()),
+        mac_address: Some(ep.mac_address.clone()),
+        ipam_config: None,
+        links: None,
+    }
+}
+
+fn container_matches_filters(
+    c: &PersistedContainer,
+    filters: &HashMap<String, Vec<String>>,
+) -> bool {
+    for (key, vals) in filters {
+        if vals.is_empty() {
+            continue;
+        }
+        let matched = match key.as_str() {
+            "id" => vals.iter().any(|v| c.id == *v || c.id.starts_with(v)),
+            "name" => vals.iter().any(|v| {
+                let with_slash = format!("/{}", c.name);
+                if let Ok(re) = Regex::new(v) {
+                    re.is_match(&c.name) || re.is_match(&with_slash)
+                } else {
+                    let clean = v.trim_start_matches('/');
+                    c.name.contains(clean)
+                }
+            }),
+            "status" => vals
+                .iter()
+                .any(|v| c.status.eq_ignore_ascii_case(v.trim())),
+            "label" => {
+                // In Docker API, multiple `label` filter items are ANDed (`com.docker.compose.project=x` AND `service=y`)!
+                let labels = c.config.labels.as_ref();
+                vals.iter().all(|expr| match expr.split_once('=') {
+                    Some((lk, lv)) => labels
+                        .and_then(|m| m.get(lk))
+                        .is_some_and(|actual| actual == lv),
+                    None => labels.is_some_and(|m| m.contains_key(expr)),
+                })
+            }
+            "network" => vals.iter().any(|v| {
+                c.networks
+                    .values()
+                    .any(|ep| ep.network_name == *v || ep.network_id == *v || ep.network_id.starts_with(v))
+            }),
+            "volume" => vals.iter().any(|v| {
+                c.mounts.iter().any(|m| {
+                    m.destination == *v
+                        || m.source == *v
+                        || matches!(&m.kind, PersistedMountKind::NamedVolume { volume_name, .. } if volume_name == v)
+                })
+            }),
+            "ancestor" => vals
+                .iter()
+                .any(|v| c.image == *v || c.image_id == *v || c.image_id.contains(v)),
+            "exited" => vals
+                .iter()
+                .any(|v| c.status == "exited" && v.parse::<i64>().ok() == Some(c.exit_code)),
+            _ => true,
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn event_matches_filters(
+    ev: &EventMessage,
+    filters: &HashMap<String, Vec<String>>,
+) -> bool {
+    for (k, vals) in filters {
+        if vals.is_empty() {
+            continue;
+        }
+        let ok = match k.as_str() {
+            "type" => vals.iter().any(|v| ev.r#type.eq_ignore_ascii_case(v)),
+            "event" => vals.iter().any(|v| ev.action == *v),
+            "container" | "image" | "volume" | "network" => {
+                let actor = ev.actor.as_ref();
+                vals.iter().any(|v| {
+                    actor.is_some_and(|a| {
+                        a.id == *v
+                            || a.id.starts_with(v)
+                            || a.attributes.get("name").is_some_and(|n| n == v)
+                            || a.attributes.get("image").is_some_and(|im| im == v)
+                    })
+                })
+            }
+            "label" => {
+                let attrs = ev.actor.as_ref().map(|a| &a.attributes);
+                vals.iter().all(|expr| match expr.split_once('=') {
+                    Some((lk, lv)) => attrs
+                        .and_then(|m| m.get(lk))
+                        .is_some_and(|actual| actual == lv),
+                    None => attrs.is_some_and(|m| m.contains_key(expr)),
+                })
+            }
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_timestamp_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Ok(sec) = s.parse::<i64>() {
+        return Some(sec);
+    }
+    if let Some((sec_part, _)) = s.split_once('.') {
+        return sec_part.parse::<i64>().ok();
+    }
+    None
+}
+
+pub(crate) fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut sum = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                sum = sum.saturating_add(dir_size_bytes(&p));
+            } else if let Ok(b) = oskit_store::allocated_bytes(&p) {
+                sum = sum.saturating_add(b);
+            } else if let Ok(meta) = fs::metadata(&p) {
+                sum = sum.saturating_add(meta.len());
+            }
+        }
+    }
+    sum
+}
+
+fn go_arch_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+fn read_host_kernel_release() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(rel) = fs::read_to_string("/proc/sys/kernel/osrelease") {
+        return rel.trim().to_string();
+    }
+    std::env::consts::OS.to_string()
+}
+
+fn read_host_hostname() -> String {
+    #[cfg(unix)]
+    if let Ok(h) = fs::read_to_string("/etc/hostname") {
+        let t = h.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    env::var("HOSTNAME")
+        .or_else(|_| env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "oskit-host".to_string())
+}
+
+fn read_host_total_memory_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<u64>()
+            {
+                return kb * 1024;
+            }
+        }
+    }
+    8 * 1024 * 1024 * 1024
+}

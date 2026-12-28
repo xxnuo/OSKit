@@ -1,0 +1,649 @@
+//! `oskit` CLI argument definitions (`clap`) covering Docker-compatible commands,
+//! `oskit compose`, and OSKit VM extension subcommands.
+
+pub mod autostart;
+pub mod ext_handlers;
+pub mod handlers;
+pub mod term;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
+
+use crate::paths::OskitPaths;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "oskit",
+    version,
+    about = "Docker-compatible high-performance multi-OS virtualization CLI and daemon"
+)]
+pub struct Cli {
+    /// Override OSKit state directory (defaults to `OSKIT_HOME` or `~/.oskit`).
+    #[arg(long, global = true)]
+    pub home: Option<PathBuf>,
+
+    /// Daemon endpoint URI (`unix://...`, `npipe://...`, `tcp://...`).
+    #[arg(short = 'H', long = "host", global = true)]
+    pub host: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    // -----------------------------------------------------------------------
+    // Docker-compatible container & exec commands
+    // -----------------------------------------------------------------------
+    /// Create and run a new VM/container from an image.
+    Run(RunArgs),
+    /// Execute a command inside a running VM/container.
+    Exec(ExecArgs),
+    /// List VMs/containers.
+    Ps(PsArgs),
+    /// Fetch the logs of a VM/container.
+    Logs(LogsArgs),
+    /// Attach local standard input, output, and error streams to a running VM/container.
+    Attach(AttachArgs),
+    /// Start one or more stopped VMs/containers.
+    Start {
+        #[arg(required = true)]
+        containers: Vec<String>,
+    },
+    /// Stop one or more running VMs/containers.
+    Stop {
+        #[arg(short = 't', long = "time")]
+        time: Option<u64>,
+        #[arg(required = true)]
+        containers: Vec<String>,
+    },
+    /// Restart one or more VMs/containers.
+    Restart {
+        #[arg(short = 't', long = "time")]
+        time: Option<u64>,
+        #[arg(required = true)]
+        containers: Vec<String>,
+    },
+    /// Force-kill one or more running VMs/containers.
+    Kill {
+        #[arg(short = 's', long = "signal")]
+        signal: Option<String>,
+        #[arg(required = true)]
+        containers: Vec<String>,
+    },
+    /// Pause all vCPUs inside one or more VMs/containers.
+    Pause {
+        #[arg(required = true)]
+        containers: Vec<String>,
+    },
+    /// Unpause vCPUs inside one or more VMs/containers.
+    Unpause {
+        #[arg(required = true)]
+        containers: Vec<String>,
+    },
+    /// Remove one or more VMs/containers.
+    Rm {
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+        #[arg(short = 'v', long = "volumes")]
+        volumes: bool,
+        #[arg(required = true)]
+        containers: Vec<String>,
+    },
+    /// Block until one or more VMs/containers stop, then print their exit codes.
+    Wait {
+        #[arg(required = true)]
+        containers: Vec<String>,
+    },
+    /// Return low-level JSON information on OSKit/Docker objects.
+    Inspect {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Copy files/folders between a VM/container and the local filesystem.
+    Cp {
+        src: String,
+        dest: String,
+    },
+
+    // -----------------------------------------------------------------------
+    // Docker-compatible image & build commands
+    // -----------------------------------------------------------------------
+    /// List local images.
+    Images(ImagesArgs),
+    /// Download an image from a registry.
+    Pull {
+        #[arg(long)]
+        platform: Option<String>,
+        image: String,
+    },
+    /// Upload an image to a registry.
+    Push {
+        image: String,
+    },
+    /// Create a tag TARGET_IMAGE that refers to SOURCE_IMAGE.
+    Tag {
+        source: String,
+        target: String,
+    },
+    /// Remove one or more images.
+    Rmi {
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+        #[arg(required = true)]
+        images: Vec<String>,
+    },
+    /// Build an OSKit VM image from an OSKitfile / Dockerfile.
+    Build(BuildArgs),
+    /// Create a new image from a VM/container's disk changes.
+    Commit(CommitArgs),
+
+    // -----------------------------------------------------------------------
+    // Volumes, Networks, System & Compose
+    // -----------------------------------------------------------------------
+    /// Manage OSKit block volumes.
+    #[command(subcommand)]
+    Volume(VolumeCommand),
+    /// Manage OSKit virtual networks.
+    #[command(subcommand)]
+    Network(NetworkCommand),
+    /// Display system-wide information.
+    Info {
+        #[arg(long)]
+        format: Option<String>,
+    },
+    /// Show the OSKit version information.
+    Version {
+        #[arg(long)]
+        format: Option<String>,
+    },
+    /// Stream real-time events from the daemon.
+    Events {
+        #[arg(short = 'f', long = "filter")]
+        filters: Vec<String>,
+        #[arg(long)]
+        format: Option<String>,
+    },
+    /// Manage OSKit system data usage and pruning.
+    #[command(subcommand)]
+    System(SystemCommand),
+    /// Run `docker compose` seamlessly bound to `oskitd`.
+    Compose {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    // -----------------------------------------------------------------------
+    // OSKit Exclusive Extensions
+    // -----------------------------------------------------------------------
+    /// Register the non-intrusive `oskit` Docker CLI context.
+    Setup {
+        /// Switch `~/.docker/config.json` `currentContext` to `oskit`.
+        #[arg(long = "use")]
+        use_context: bool,
+    },
+    /// Manage the background `oskitd` daemon service.
+    #[command(subcommand)]
+    Engine(EngineCommand),
+    /// Run the `oskitd` daemon in the foreground.
+    Daemon {
+        /// Optional additional TCP listen address (e.g. `127.0.0.1:2375`).
+        #[arg(long)]
+        tcp: Option<SocketAddr>,
+    },
+    /// Capture or refresh a `0444` `SharedRam` CoW fast-boot snapshot for an image.
+    Warmup {
+        image: String,
+        #[arg(long)]
+        cpus: Option<u32>,
+        #[arg(long = "memory-mib")]
+        memory_mib: Option<u64>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Manage cached `SharedRam` CoW fast-boot snapshots.
+    #[command(subcommand)]
+    Snapshot(SnapshotCommand),
+    /// Manage OSKit VM images, base disk imports, and guest OS bootstrap workflows.
+    #[command(subcommand)]
+    Image(ImageCommand),
+    /// Manage registry mirrors and insecure HTTP registries.
+    #[command(subcommand)]
+    Registry(RegistryCommand),
+    /// Inspect storage pool usage and trigger sparse hole-punching reclamation.
+    #[command(subcommand)]
+    Storage(StorageCommand),
+    /// Run host hypervisor, QEMU runtime, and filesystem capability diagnostics.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    #[arg(short = 'd', long = "detach")]
+    pub detach: bool,
+    #[arg(long = "rm")]
+    pub rm: bool,
+    #[arg(short = 'i', long = "interactive")]
+    pub interactive: bool,
+    #[arg(short = 't', long = "tty")]
+    pub tty: bool,
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long)]
+    pub cpus: Option<f64>,
+    #[arg(short = 'm', long = "memory")]
+    pub memory: Option<String>,
+    #[arg(short = 'p', long = "publish")]
+    pub publish: Vec<String>,
+    #[arg(short = 'v', long = "volume")]
+    pub volume: Vec<String>,
+    #[arg(short = 'e', long = "env")]
+    pub env: Vec<String>,
+    #[arg(short = 'w', long = "workdir")]
+    pub workdir: Option<String>,
+    #[arg(long)]
+    pub network: Option<String>,
+    #[arg(long = "network-alias")]
+    pub network_alias: Vec<String>,
+    #[arg(long)]
+    pub entrypoint: Option<String>,
+    #[arg(long)]
+    pub hostname: Option<String>,
+    #[arg(long)]
+    pub platform: Option<String>,
+    #[arg(short = 'l', long = "label")]
+    pub label: Vec<String>,
+    #[arg(long = "storage-opt")]
+    pub storage_opt: Vec<String>,
+    /// Enable unsafe high-speed ephemeral disk cache (`cache.no-flush=on`).
+    #[arg(long)]
+    pub ephemeral: bool,
+
+    pub image: String,
+
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    #[arg(short = 'd', long = "detach")]
+    pub detach: bool,
+    #[arg(short = 'i', long = "interactive")]
+    pub interactive: bool,
+    #[arg(short = 't', long = "tty")]
+    pub tty: bool,
+    #[arg(short = 'e', long = "env")]
+    pub env: Vec<String>,
+    #[arg(short = 'w', long = "workdir")]
+    pub workdir: Option<String>,
+    #[arg(short = 'u', long = "user")]
+    pub user: Option<String>,
+
+    pub container: String,
+
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PsArgs {
+    #[arg(short = 'a', long = "all")]
+    pub all: bool,
+    #[arg(short = 'q', long = "quiet")]
+    pub quiet: bool,
+    #[arg(long)]
+    pub format: Option<String>,
+    #[arg(short = 'f', long = "filter")]
+    pub filters: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct LogsArgs {
+    #[arg(short = 'f', long = "follow")]
+    pub follow: bool,
+    #[arg(long)]
+    pub tail: Option<String>,
+    pub container: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    #[arg(long = "no-stdin")]
+    pub no_stdin: bool,
+    pub container: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ImagesArgs {
+    #[arg(short = 'a', long = "all")]
+    pub all: bool,
+    #[arg(short = 'q', long = "quiet")]
+    pub quiet: bool,
+    #[arg(long)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct BuildArgs {
+    #[arg(short = 't', long = "tag")]
+    pub tags: Vec<String>,
+    #[arg(short = 'f', long = "file")]
+    pub file: Option<String>,
+    #[arg(long)]
+    pub platform: Option<String>,
+    #[arg(long = "build-arg")]
+    pub build_args: Vec<String>,
+    #[arg(long = "no-cache")]
+    pub no_cache: bool,
+    #[arg(default_value = ".")]
+    pub context: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct CommitArgs {
+    #[arg(short = 'm', long = "message")]
+    pub message: Option<String>,
+    #[arg(short = 'c', long = "change")]
+    pub changes: Vec<String>,
+    pub container: String,
+    pub repository: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VolumeCommand {
+    Create {
+        #[arg(short = 'd', long = "driver")]
+        driver: Option<String>,
+        #[arg(short = 'o', long = "opt")]
+        opts: Vec<String>,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        name: Option<String>,
+    },
+    #[command(visible_alias = "list")]
+    Ls {
+        #[arg(short = 'q', long = "quiet")]
+        quiet: bool,
+        #[arg(long)]
+        format: Option<String>,
+    },
+    Inspect {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    #[command(visible_alias = "remove")]
+    Rm {
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    Prune {
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NetworkCommand {
+    Create {
+        #[arg(short = 'd', long = "driver")]
+        driver: Option<String>,
+        #[arg(long)]
+        subnet: Option<String>,
+        #[arg(long)]
+        gateway: Option<String>,
+        #[arg(long)]
+        internal: bool,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        name: String,
+    },
+    #[command(visible_alias = "list")]
+    Ls {
+        #[arg(short = 'q', long = "quiet")]
+        quiet: bool,
+        #[arg(long)]
+        format: Option<String>,
+    },
+    Inspect {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    Connect {
+        #[arg(long = "alias")]
+        aliases: Vec<String>,
+        network: String,
+        container: String,
+    },
+    Disconnect {
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+        network: String,
+        container: String,
+    },
+    #[command(visible_alias = "remove")]
+    Rm {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    Prune {
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SystemCommand {
+    Df {
+        #[arg(long)]
+        format: Option<String>,
+    },
+    Prune {
+        #[arg(short = 'a', long = "all")]
+        all: bool,
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+        #[arg(long)]
+        volumes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EngineCommand {
+    Start {
+        #[arg(long)]
+        tcp: Option<SocketAddr>,
+    },
+    Stop,
+    Restart {
+        #[arg(long)]
+        tcp: Option<SocketAddr>,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCommand {
+    #[command(visible_alias = "list")]
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(visible_alias = "remove")]
+    Rm {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    Prune,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ImageCommand {
+    #[command(visible_alias = "list")]
+    Ls(ImagesArgs),
+    /// Import a local sparse raw disk (`base.raw`) and optional Linux kernel (`vmlinuz`) into `images.db`.
+    ImportBase {
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        disk: PathBuf,
+        #[arg(long)]
+        kernel: Option<PathBuf>,
+        #[arg(long)]
+        initrd: Option<PathBuf>,
+        #[arg(long, default_value = "linux")]
+        os: String,
+        #[arg(long, default_value = "amd64")]
+        arch: String,
+        #[arg(long)]
+        cmdline: Option<String>,
+        #[arg(long)]
+        cpus: Option<u32>,
+        #[arg(long = "memory-mib")]
+        memory_mib: Option<u64>,
+        #[arg(long)]
+        warmup: bool,
+    },
+    /// Bootstrap or prepare a guest OS base image (`linux`, `windows`, `macos`).
+    Bootstrap {
+        /// Target OS (`linux`, `windows`, or `macos`).
+        target: String,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long)]
+        disk: Option<PathBuf>,
+        #[arg(long)]
+        kernel: Option<PathBuf>,
+        #[arg(long)]
+        warmup: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RegistryCommand {
+    #[command(subcommand)]
+    Insecure(RegistryInsecureCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RegistryInsecureCommand {
+    Add { host_port: String },
+    Rm { host_port: String },
+    #[command(visible_alias = "list")]
+    Ls,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StorageCommand {
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Reclaim {
+        #[arg(long)]
+        volume: Option<String>,
+    },
+}
+
+/// Executes the parsed CLI command and returns the desired process exit code (`0` on normal success).
+pub async fn dispatch(cli: Cli) -> Result<i32> {
+    let paths = OskitPaths::resolve_with_override(cli.home.as_deref());
+    let host_override = cli.host.as_deref();
+
+    match cli.command {
+        Commands::Run(args) => handlers::cmd_run(&paths, host_override, args).await,
+        Commands::Exec(args) => handlers::cmd_exec(&paths, host_override, args).await,
+        Commands::Ps(args) => handlers::cmd_ps(&paths, host_override, args).await,
+        Commands::Logs(args) => handlers::cmd_logs(&paths, host_override, args).await,
+        Commands::Attach(args) => handlers::cmd_attach(&paths, host_override, args).await,
+        Commands::Start { containers } => {
+            handlers::cmd_containers_simple(&paths, host_override, &containers, "start", None).await
+        }
+        Commands::Stop { time, containers } => {
+            handlers::cmd_containers_simple(&paths, host_override, &containers, "stop", time).await
+        }
+        Commands::Restart { time, containers } => {
+            handlers::cmd_containers_simple(&paths, host_override, &containers, "restart", time)
+                .await
+        }
+        Commands::Kill { signal, containers } => {
+            handlers::cmd_kill(&paths, host_override, &containers, signal.as_deref()).await
+        }
+        Commands::Pause { containers } => {
+            handlers::cmd_containers_simple(&paths, host_override, &containers, "pause", None).await
+        }
+        Commands::Unpause { containers } => {
+            handlers::cmd_containers_simple(&paths, host_override, &containers, "unpause", None)
+                .await
+        }
+        Commands::Rm {
+            force,
+            volumes,
+            containers,
+        } => handlers::cmd_rm(&paths, host_override, &containers, force, volumes).await,
+        Commands::Wait { containers } => {
+            handlers::cmd_wait(&paths, host_override, &containers).await
+        }
+        Commands::Inspect { names } => {
+            handlers::cmd_inspect(&paths, host_override, &names).await
+        }
+        Commands::Cp { src, dest } => {
+            handlers::cmd_cp(&paths, host_override, &src, &dest).await
+        }
+        Commands::Images(args) => handlers::cmd_images(&paths, host_override, args).await,
+        Commands::Pull { platform, image } => {
+            handlers::cmd_pull(&paths, host_override, &image, platform.as_deref()).await
+        }
+        Commands::Push { image } => handlers::cmd_push(&paths, host_override, &image).await,
+        Commands::Tag { source, target } => {
+            handlers::cmd_tag(&paths, host_override, &source, &target).await
+        }
+        Commands::Rmi { force, images } => {
+            handlers::cmd_rmi(&paths, host_override, &images, force).await
+        }
+        Commands::Build(args) => handlers::cmd_build(&paths, host_override, args).await,
+        Commands::Commit(args) => handlers::cmd_commit(&paths, host_override, args).await,
+        Commands::Volume(sub) => ext_handlers::cmd_volume(&paths, host_override, sub).await,
+        Commands::Network(sub) => ext_handlers::cmd_network(&paths, host_override, sub).await,
+        Commands::Info { format } => {
+            ext_handlers::cmd_info(&paths, host_override, format.as_deref()).await
+        }
+        Commands::Version { format } => {
+            ext_handlers::cmd_version(&paths, host_override, format.as_deref()).await
+        }
+        Commands::Events { filters, format } => {
+            ext_handlers::cmd_events(&paths, host_override, &filters, format.as_deref()).await
+        }
+        Commands::System(sub) => ext_handlers::cmd_system(&paths, host_override, sub).await,
+        Commands::Compose { args } => ext_handlers::cmd_compose(&paths, host_override, &args).await,
+        Commands::Setup { use_context } => ext_handlers::cmd_setup(&paths, use_context),
+        Commands::Engine(sub) => ext_handlers::cmd_engine(&paths, sub).await,
+        Commands::Daemon { tcp } => ext_handlers::cmd_daemon(paths, tcp).await,
+        Commands::Warmup {
+            image,
+            cpus,
+            memory_mib,
+            force,
+        } => {
+            ext_handlers::cmd_warmup(&paths, host_override, &image, cpus, memory_mib, force).await
+        }
+        Commands::Snapshot(sub) => ext_handlers::cmd_snapshot(&paths, host_override, sub).await,
+        Commands::Image(sub) => ext_handlers::cmd_image(&paths, host_override, sub).await,
+        Commands::Registry(sub) => ext_handlers::cmd_registry(&paths, host_override, sub).await,
+        Commands::Storage(sub) => ext_handlers::cmd_storage(&paths, host_override, sub).await,
+        Commands::Doctor { json } => ext_handlers::cmd_doctor(&paths, host_override, json).await,
+    }
+}

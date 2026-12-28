@@ -1,0 +1,1991 @@
+//! Images, Build, Commit, Volumes, Networks, and `/oskit/v1/*` handlers for [`OskitEngine`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use bytes::Bytes;
+use oskit_client::{
+    CommitResponse, ContainerConfig, DoctorCheck, DoctorReport, ErrorDetail, ImageInspect,
+    ImageProgress, ImageRootFS, ImageSummary, Ipam, IpamConfig, NetworkConnectRequest,
+    NetworkContainer, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest,
+    NetworkInspect, ReclaimRequest, ReclaimResponse, RegistryAuth,
+    RegistryConfig as ApiRegistryConfig, RegistryInsecureRequest, SnapshotPruneResponse,
+    SnapshotSummary, StorageStatus, Volume, VolumeCreateRequest, VolumeListResponse,
+    VolumePruneResponse, VolumeUsageData, WarmupRequest, WarmupResponse,
+};
+use oskit_image::{
+    BootMode, ImageRef, LocalImportRequest, PackOptions, Platform, PullOptions, RegistryClient,
+    VmImageConfig, apply_instruction_to_config, normalize_arch, normalize_os, parse_oskitfile,
+};
+use oskit_net::{Ipv4Subnet, NetworkConfig, VmEndpointConfig, format_mac};
+use oskit_store::{
+    VolumeCreateOpts, VolumeFsType, parse_size_bytes, probe_reflink_capability, punch_zero_holes,
+    seal_readonly_base, unseal_writable,
+};
+use oskit_vmm::{Arch, probe_host_capabilities};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::api_types::{
+    ImagePruneResponse, LocalImageImportRequest, LocalImageImportResponse, NetworkPruneResponse,
+};
+use crate::daemon::builder::{
+    BuildRequestParams, export_instance_disk_to_raw, run_build_pipeline,
+};
+use crate::daemon::engine::{OskitEngine, dir_size_bytes};
+use crate::daemon::http::{HttpError, HttpReq, HttpResp, RequestHandler, StreamBodyReader};
+use crate::daemon::statedb::{
+    PersistedMountKind, PersistedNetwork, PersistedNetworkEndpoint, PersistedVolumeRecord,
+};
+use crate::paths::{format_unix_rfc3339, now_rfc3339, now_unix_secs};
+
+/// Adapter allowing `Arc<OskitEngine>` to implement [`RequestHandler`].
+pub struct EngineHttpHandler(pub Arc<OskitEngine>);
+
+impl RequestHandler for EngineHttpHandler {
+    fn handle(
+        &self,
+        req: HttpReq,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResp, HttpError>> + Send>> {
+        let engine = Arc::clone(&self.0);
+        Box::pin(async move { engine.route(req).await })
+    }
+}
+
+impl OskitEngine {
+    pub(crate) async fn route_resources(
+        self: Arc<Self>,
+        req: HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let method = req.method.as_str();
+        let path = req.path.as_str();
+
+        // -------------------------------------------------------------------
+        // Images, Commit & Build
+        // -------------------------------------------------------------------
+        if method == "GET" && path == "/images/json" {
+            let all = req.query_bool("all");
+            let list = self.build_image_summaries(all)?;
+            return HttpResp::json(200, &list);
+        }
+        if method == "POST" && path == "/images/create" {
+            return self.handle_image_pull(&req).await;
+        }
+        if method == "POST" && path == "/images/prune" {
+            return self.handle_images_prune();
+        }
+        if let Some(rest) = path.strip_prefix("/images/") {
+            if let Some(name) = rest.strip_suffix("/json")
+                && method == "GET"
+            {
+                return self.handle_image_inspect(name);
+            }
+            if let Some(name) = rest.strip_suffix("/tag")
+                && method == "POST"
+            {
+                return self.handle_image_tag(name, &req);
+            }
+            if let Some(name) = rest.strip_suffix("/push")
+                && method == "POST"
+            {
+                return self.handle_image_push(name, &req).await;
+            }
+            if method == "DELETE" && !rest.is_empty() {
+                return self.handle_image_remove(rest, req.query_bool("force"));
+            }
+        }
+        if method == "POST" && path == "/commit" {
+            return self.handle_commit(&req).await;
+        }
+        if method == "POST" && path == "/build" {
+            return self.handle_build(req).await;
+        }
+
+        // -------------------------------------------------------------------
+        // Volumes
+        // -------------------------------------------------------------------
+        if method == "GET" && path == "/volumes" {
+            let list = self.build_volume_list()?;
+            return HttpResp::json(200, &list);
+        }
+        if method == "POST" && path == "/volumes/create" {
+            return self.handle_volume_create(&req);
+        }
+        if method == "POST" && path == "/volumes/prune" {
+            return self.handle_volumes_prune();
+        }
+        if let Some(name) = path.strip_prefix("/volumes/")
+            && !name.is_empty()
+            && !name.contains('/')
+        {
+            return match method {
+                "GET" => self.handle_volume_inspect(name),
+                "DELETE" => self.handle_volume_remove(name, req.query_bool("force")),
+                _ => Err(HttpError::not_found("page not found")),
+            };
+        }
+
+        // -------------------------------------------------------------------
+        // Networks
+        // -------------------------------------------------------------------
+        if method == "GET" && path == "/networks" {
+            let filters = req.query_map_vec("filters").map_err(HttpError::bad_request)?;
+            let list = self.build_networks_list(&filters)?;
+            return HttpResp::json(200, &list);
+        }
+        if method == "POST" && path == "/networks/create" {
+            return self.handle_network_create(&req);
+        }
+        if method == "POST" && path == "/networks/prune" {
+            return self.handle_networks_prune().await;
+        }
+        if let Some(rest) = path.strip_prefix("/networks/") {
+            if let Some(id) = rest.strip_suffix("/connect")
+                && method == "POST"
+            {
+                return self.handle_network_connect(id, &req);
+            }
+            if let Some(id) = rest.strip_suffix("/disconnect")
+                && method == "POST"
+            {
+                return self.handle_network_disconnect(id, &req).await;
+            }
+            if !rest.contains('/') && !rest.is_empty() {
+                return match method {
+                    "GET" => self.handle_network_inspect(rest),
+                    "DELETE" => self.handle_network_remove(rest).await,
+                    _ => Err(HttpError::not_found("page not found")),
+                };
+            }
+        }
+
+        Err(HttpError::not_found(format!("page not found: {method} {path}")))
+    }
+
+    // -----------------------------------------------------------------------
+    // Images, Pull, Push, Tag, Commit & Build
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn build_image_summaries(&self, _all: bool) -> Result<Vec<ImageSummary>, HttpError> {
+        let records = self
+            .image_db
+            .list()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let containers = self
+            .state_db
+            .list_containers()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        let mut out = Vec::with_capacity(records.len());
+        for rec in records {
+            let used_count = containers.iter().filter(|c| c.image_id == rec.id).count() as i64;
+            let labels: HashMap<String, String> = rec
+                .config
+                .runtime
+                .labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let repo_tags = if rec.tags.is_empty() {
+                vec!["<none>:<none>".to_string()]
+            } else {
+                rec.tags.clone()
+            };
+            let size = if rec.allocated_size > 0 {
+                rec.allocated_size as i64
+            } else {
+                rec.disk_virtual_size as i64
+            };
+            out.push(ImageSummary {
+                id: rec.id.clone(),
+                parent_id: String::new(),
+                repo_tags: Some(repo_tags),
+                repo_digests: Some(vec![rec.id]),
+                created: now_unix_secs(),
+                size,
+                shared_size: Some(0),
+                virtual_size: Some(rec.disk_virtual_size as i64),
+                labels: Some(labels),
+                containers: Some(used_count),
+            });
+        }
+        Ok(out)
+    }
+
+    fn handle_image_inspect(&self, name: &str) -> Result<HttpResp, HttpError> {
+        let rec = self
+            .image_db
+            .inspect(name)
+            .map_err(|_| HttpError::not_found(format!("No such image: {name}")))?;
+
+        let mut exposed_ports = HashMap::new();
+        for p in &rec.config.runtime.exposed_ports {
+            let key = if p.contains('/') {
+                p.clone()
+            } else {
+                format!("{p}/tcp")
+            };
+            exposed_ports.insert(key, json!({}));
+        }
+        let mut volumes = HashMap::new();
+        for v in &rec.config.runtime.volumes {
+            volumes.insert(v.clone(), json!({}));
+        }
+        let labels: HashMap<String, String> = rec
+            .config
+            .runtime
+            .labels
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let cfg = ContainerConfig {
+            env: Some(rec.config.runtime.env.clone()),
+            cmd: if rec.config.runtime.cmd.is_empty() {
+                None
+            } else {
+                Some(rec.config.runtime.cmd.clone())
+            },
+            entrypoint: if rec.config.runtime.entrypoint.is_empty() {
+                None
+            } else {
+                Some(rec.config.runtime.entrypoint.clone())
+            },
+            working_dir: rec.config.runtime.workdir.clone(),
+            user: rec.config.runtime.user.clone(),
+            exposed_ports: if exposed_ports.is_empty() {
+                None
+            } else {
+                Some(exposed_ports)
+            },
+            volumes: if volumes.is_empty() {
+                None
+            } else {
+                Some(volumes)
+            },
+            labels: Some(labels),
+            ..Default::default()
+        };
+
+        let layers = if !rec.chunk_digests.is_empty() {
+            rec.chunk_digests.clone()
+        } else if !rec.config.rootfs_diff_ids.is_empty() {
+            rec.config.rootfs_diff_ids.clone()
+        } else {
+            vec![rec.config_digest.clone()]
+        };
+
+        let size = if rec.allocated_size > 0 {
+            rec.allocated_size as i64
+        } else {
+            rec.disk_virtual_size as i64
+        };
+
+        let inspect = ImageInspect {
+            id: rec.id.clone(),
+            repo_tags: rec.tags,
+            repo_digests: vec![rec.id],
+            parent: None,
+            comment: Some("OSKit VM Image".to_string()),
+            created: Some(rec.created_at),
+            docker_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            author: None,
+            config: Some(cfg),
+            architecture: Some(rec.config.architecture),
+            variant: None,
+            os: Some(rec.config.os),
+            os_version: None,
+            size,
+            virtual_size: Some(rec.disk_virtual_size as i64),
+            root_fs: Some(ImageRootFS {
+                r#type: "layers".to_string(),
+                layers,
+            }),
+            metadata: Some(json!({
+                "BootMode": rec.config.boot.mode,
+                "DefaultCpus": rec.config.defaults.cpus,
+                "DefaultMemoryMiB": rec.config.defaults.memory_mib,
+            })),
+        };
+        HttpResp::json(200, &inspect)
+    }
+
+    async fn handle_image_pull(self: &Arc<Self>, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let from_image = req
+            .query_param("fromImage")
+            .or_else(|| req.query_param("fromSrc"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HttpError::bad_request("missing `fromImage` query parameter"))?;
+        let tag_opt = req.query_param("tag").map(str::trim).filter(|s| !s.is_empty());
+
+        let full_ref_str = match tag_opt {
+            Some(t) if !from_image.contains('@') && !has_explicit_tag(from_image) => {
+                format!("{from_image}:{t}")
+            }
+            _ => from_image.to_string(),
+        };
+        let target_ref = ImageRef::parse(&full_ref_str)
+            .map_err(|e| HttpError::bad_request(format!("invalid image reference `{full_ref_str}`: {e}")))?;
+
+        let platform = match req.query_param("platform").filter(|s| !s.is_empty()) {
+            Some(p) => Some(
+                Platform::parse(p)
+                    .map_err(|e| HttpError::bad_request(format!("invalid platform `{p}`: {e}")))?,
+            ),
+            None => None,
+        };
+
+        let reg_client = build_registry_client_with_auth(&self.image_db, req, &target_ref.registry)?;
+        let (tx, resp) = HttpResp::ndjson_stream();
+        let engine = Arc::clone(self);
+
+        tokio::spawn(async move {
+            send_img_progress(
+                &tx,
+                ImageProgress {
+                    status: Some(format!("Pulling from {}", target_ref.repository)),
+                    id: Some(target_ref.reference().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            let opts = PullOptions {
+                platform,
+                ..PullOptions::default()
+            };
+
+            match reg_client.pull(&engine.image_db, &target_ref, opts).await {
+                Ok(record) => {
+                    send_img_progress(
+                        &tx,
+                        ImageProgress {
+                            status: Some(format!("Digest: {}", record.id)),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    send_img_progress(
+                        &tx,
+                        ImageProgress {
+                            status: Some(format!(
+                                "Status: Downloaded newer image for {}",
+                                target_ref.canonical()
+                            )),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    engine.emit_event(
+                        "image",
+                        "pull",
+                        &target_ref.canonical(),
+                        HashMap::from([("name".to_string(), target_ref.canonical())]),
+                    );
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    send_img_progress(
+                        &tx,
+                        ImageProgress {
+                            error: Some(msg.clone()),
+                            error_detail: Some(ErrorDetail {
+                                code: Some(1),
+                                message: Some(msg),
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+
+        Ok(resp)
+    }
+
+    async fn handle_image_push(
+        self: &Arc<Self>,
+        name: &str,
+        req: &HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let tag_opt = req.query_param("tag").map(str::trim).filter(|s| !s.is_empty());
+        let full_ref_str = match tag_opt {
+            Some(t) if !has_explicit_tag(name) => format!("{name}:{t}"),
+            _ => name.to_string(),
+        };
+        let target_ref = ImageRef::parse(&full_ref_str)
+            .map_err(|e| HttpError::bad_request(format!("invalid image `{full_ref_str}`: {e}")))?;
+
+        // Verify local image exists before starting chunked response.
+        let _ = self
+            .image_db
+            .inspect(&target_ref.canonical())
+            .map_err(|_| HttpError::not_found(format!("No such image: {full_ref_str}")))?;
+
+        let reg_client = build_registry_client_with_auth(&self.image_db, req, &target_ref.registry)?;
+        let (tx, resp) = HttpResp::ndjson_stream();
+        let engine = Arc::clone(self);
+
+        tokio::spawn(async move {
+            send_img_progress(
+                &tx,
+                ImageProgress {
+                    status: Some(format!(
+                        "The push refers to repository [{}/{}]",
+                        target_ref.registry, target_ref.repository
+                    )),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            match reg_client.push(&engine.image_db, &target_ref, None).await {
+                Ok(res) => {
+                    send_img_progress(
+                        &tx,
+                        ImageProgress {
+                            status: Some(format!(
+                                "{}: digest: {} size: {}",
+                                target_ref.reference(),
+                                res.manifest_digest,
+                                res.uploaded_bytes
+                            )),
+                            aux: Some(json!({
+                                "Tag": target_ref.reference(),
+                                "Digest": res.manifest_digest,
+                                "Size": res.uploaded_bytes,
+                            })),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    engine.emit_event(
+                        "image",
+                        "push",
+                        &target_ref.canonical(),
+                        HashMap::from([("name".to_string(), target_ref.canonical())]),
+                    );
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    send_img_progress(
+                        &tx,
+                        ImageProgress {
+                            error: Some(msg.clone()),
+                            error_detail: Some(ErrorDetail {
+                                code: Some(1),
+                                message: Some(msg),
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+
+        Ok(resp)
+    }
+
+    fn handle_image_tag(&self, src_name: &str, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let repo = req
+            .query_param("repo")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HttpError::bad_request("missing `repo` query parameter"))?;
+        let tag = req.query_param("tag").map(str::trim).filter(|s| !s.is_empty());
+        let target_str = match tag {
+            Some(t) => format!("{repo}:{t}"),
+            None => repo.to_string(),
+        };
+        let target_ref = ImageRef::parse(&target_str)
+            .map_err(|e| HttpError::bad_request(format!("invalid tag `{target_str}`: {e}")))?;
+
+        let rec = self
+            .image_db
+            .tag(src_name, &target_ref)
+            .map_err(|e| match e {
+                oskit_image::ImageError::ImageNotFound(_) => {
+                    HttpError::not_found(format!("No such image: {src_name}"))
+                }
+                other => HttpError::bad_request(other.to_string()),
+            })?;
+
+        self.emit_event(
+            "image",
+            "tag",
+            &rec.id,
+            HashMap::from([("name".to_string(), target_ref.canonical())]),
+        );
+        Ok(HttpResp::empty(201))
+    }
+
+    fn handle_image_remove(&self, name: &str, force: bool) -> Result<HttpResp, HttpError> {
+        let rep = self.image_db.remove(name, force).map_err(|e| match e {
+            oskit_image::ImageError::ImageNotFound(_) => {
+                HttpError::not_found(format!("No such image: {name}"))
+            }
+            oskit_image::ImageError::ImageInUse(msg) => HttpError::conflict(msg),
+            other => HttpError::internal(other.to_string()),
+        })?;
+
+        let mut items: Vec<Value> = Vec::new();
+        for u in &rep.untagged {
+            items.push(json!({ "Untagged": u }));
+        }
+        if let Some(ref deleted_id) = rep.removed_image_id {
+            items.push(json!({ "Deleted": deleted_id }));
+            self.emit_event("image", "delete", deleted_id, HashMap::new());
+        } else {
+            self.emit_event("image", "untag", name, HashMap::new());
+        }
+        HttpResp::json(200, &items)
+    }
+
+    fn handle_images_prune(&self) -> Result<HttpResp, HttpError> {
+        let rep = self
+            .image_db
+            .prune()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let deleted: Vec<HashMap<String, String>> = rep
+            .removed_images
+            .into_iter()
+            .map(|id| HashMap::from([("Deleted".to_string(), id)]))
+            .collect();
+        HttpResp::json(
+            200,
+            &ImagePruneResponse {
+                images_deleted: deleted,
+                space_reclaimed: rep.freed_bytes as i64,
+            },
+        )
+    }
+
+    async fn handle_commit(&self, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let cid_or_name = req
+            .query_param("container")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HttpError::bad_request("missing `container` query parameter"))?;
+
+        let container = self
+            .state_db
+            .find_container(cid_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {cid_or_name}")))?;
+
+        let base_rec = self
+            .image_db
+            .inspect(&container.image_id)
+            .or_else(|_| self.image_db.inspect(&container.image))
+            .map_err(|e| HttpError::not_found(format!("base image missing: {e}")))?;
+
+        let stage_dir = self
+            .paths
+            .builds_dir()
+            .join(format!("commit-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&stage_dir).map_err(|e| HttpError::internal(e.to_string()))?;
+        let staged_raw = stage_dir.join("committed.raw");
+
+        let inst_dir = self.vm_mgr.instances_dir().join(&container.id);
+
+        // If container is running, quiesce guest FS (`trim_fs` + `sync_fs`) and briefly pause vCPUs.
+        let active_rt = self
+            .running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&container.id)
+            .cloned();
+
+        let export_res = if let Some(rt) = active_rt {
+            if let Some(ref agent) = rt.agent {
+                let _ = agent.trim_fs(vec!["/".to_string()]).await;
+                let _ = agent.sync_fs().await;
+            }
+            let mut vm = rt.vm.lock().await;
+            let was_paused = container.status == "paused";
+            if !was_paused {
+                let _ = vm.pause().await;
+            }
+            let res = export_instance_disk_to_raw(&inst_dir, &staged_raw).await;
+            if !was_paused {
+                let _ = vm.unpause().await;
+            }
+            res
+        } else if inst_dir.join("instance.raw").is_file()
+            || inst_dir.join("instance.qcow2").is_file()
+        {
+            export_instance_disk_to_raw(&inst_dir, &staged_raw).await
+        } else {
+            // Container was created or ephemeral disk cleaned; clone from base image raw disk.
+            let base_raw = self.resolve_image_base_raw(&base_rec)?;
+            oskit_image::copy_sparse_raw(&base_raw, &staged_raw, false)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+
+        if let Err(err) = export_res {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(HttpError::internal(err));
+        }
+
+        let mut new_cfg = base_rec.config.clone();
+        if let Some(ref env) = container.config.env {
+            new_cfg.runtime.env = env.clone();
+        }
+        if let Some(ref wd) = container.config.working_dir {
+            new_cfg.runtime.workdir = Some(wd.clone());
+        }
+        if let Some(ref ep) = container.config.entrypoint {
+            new_cfg.runtime.entrypoint = ep.clone();
+        }
+        if let Some(ref cmd) = container.config.cmd {
+            new_cfg.runtime.cmd = cmd.clone();
+        }
+
+        // Apply optional `changes` instructions (`ENV FOO=bar`, `CMD ...`, etc.).
+        let change_lines: Vec<&str> = req.query_params("changes").collect();
+        if !change_lines.is_empty() {
+            let synthetic = format!("FROM base\n{}", change_lines.join("\n"));
+            if let Ok(parsed) = parse_oskitfile(&synthetic)
+                && let Some(st) = parsed.stages.first()
+            {
+                for inst in &st.instructions {
+                    apply_instruction_to_config(&mut new_cfg, inst);
+                }
+            }
+        }
+
+        let repo = req.query_param("repo").map(str::trim).filter(|s| !s.is_empty());
+        let tag = req.query_param("tag").map(str::trim).filter(|s| !s.is_empty());
+        let temp_name = format!("oskit-commit-tmp:{}", Uuid::new_v4().simple());
+        let target_tag_str = match (repo, tag) {
+            (Some(r), Some(t)) => format!("{r}:{t}"),
+            (Some(r), None) => format!("{r}:latest"),
+            _ => temp_name.clone(),
+        };
+        let target_ref = ImageRef::parse(&target_tag_str)
+            .map_err(|e| HttpError::bad_request(format!("invalid commit repo/tag: {e}")))?;
+
+        let imported = self
+            .image_db
+            .import_local_raw_image(LocalImportRequest {
+                tag: target_ref.clone(),
+                config: new_cfg,
+                raw_path: staged_raw,
+                boot_dir: base_rec.boot_dir,
+                pack_options: PackOptions::default(),
+                seal_readonly: true,
+            })
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&stage_dir);
+                HttpError::internal(format!("commit import failed: {e}"))
+            })?;
+        let _ = fs::remove_dir_all(&stage_dir);
+
+        if repo.is_none() {
+            // Leave image untagged if caller did not specify `repo`.
+            let _ = self.image_db.remove(&temp_name, false);
+        }
+
+        self.emit_event("container", "commit", &container.id, HashMap::new());
+        HttpResp::json(201, &CommitResponse { id: imported.id })
+    }
+
+    async fn handle_build(self: &Arc<Self>, mut req: HttpReq) -> Result<HttpResp, HttpError> {
+        let tags: Vec<String> = req
+            .query_params("t")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let dockerfile = req.query_param("dockerfile").map(str::to_string);
+        let platform = req.query_param("platform").map(str::to_string);
+        let no_cache = req.query_bool("nocache");
+        let build_args: HashMap<String, String> = match req.query_param("buildargs") {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
+                .map_err(|e| HttpError::bad_request(format!("invalid `buildargs` JSON: {e}")))?,
+            _ => HashMap::new(),
+        };
+
+        let body_rx = match req.body_stream.take() {
+            Some(rx) => rx,
+            None => {
+                let (btx, brx) = tokio::sync::mpsc::channel(2);
+                if !req.body.is_empty() {
+                    let _ = btx.send(Ok(req.body.clone())).await;
+                }
+                brx
+            }
+        };
+
+        let (tx, resp) = HttpResp::ndjson_stream();
+        let engine = Arc::clone(self);
+        let params = BuildRequestParams {
+            dockerfile,
+            tags,
+            platform,
+            build_args,
+            no_cache,
+        };
+        tokio::spawn(run_build_pipeline(
+            engine,
+            params,
+            StreamBodyReader::new(body_rx),
+            tx,
+        ));
+        Ok(resp)
+    }
+
+    // -----------------------------------------------------------------------
+    // Volumes
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn build_volume_list(&self) -> Result<VolumeListResponse, HttpError> {
+        let infos = self
+            .volume_mgr
+            .list_volumes()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let volumes = infos
+            .iter()
+            .map(|info| self.volume_info_to_api(info))
+            .collect();
+        Ok(VolumeListResponse {
+            volumes,
+            warnings: None,
+        })
+    }
+
+    fn volume_info_to_api(&self, info: &oskit_store::VolumeInfo) -> Volume {
+        let labels: HashMap<String, String> = info
+            .metadata
+            .labels
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let options: HashMap<String, String> = info
+            .metadata
+            .driver_opts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let ref_count = (usize::from(info.active_exclusive_owner.is_some())
+            + info.active_readonly_count
+            + info.active_cow_sessions) as i64;
+        let status = HashMap::from([
+            ("generation".to_string(), json!(info.metadata.generation)),
+            ("virtual_size".to_string(), json!(info.metadata.size_bytes)),
+            ("allocated_bytes".to_string(), json!(info.allocated_bytes)),
+            ("fs_type".to_string(), json!(info.metadata.fs_type)),
+        ]);
+        Volume {
+            name: info.metadata.name.clone(),
+            driver: "oskit".to_string(),
+            mountpoint: info.path.display().to_string(),
+            created_at: Some(format_unix_rfc3339(info.metadata.created_at_unix as i64, 0)),
+            status: Some(status),
+            labels: Some(labels),
+            scope: Some("local".to_string()),
+            options: Some(options),
+            usage_data: Some(VolumeUsageData {
+                size: info.allocated_bytes as i64,
+                ref_count,
+            }),
+        }
+    }
+
+    fn handle_volume_create(&self, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let create_req: VolumeCreateRequest = req.json_body()?;
+        let name = match create_req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => n.to_string(),
+            None => format!("vol-{}", &Uuid::new_v4().simple().to_string()[..16]),
+        };
+
+        // Docker's `POST /volumes/create` is idempotent if a volume with the same name already exists.
+        if let Ok(existing) = self.volume_mgr.inspect_volume(&name) {
+            return HttpResp::json(201, &self.volume_info_to_api(&existing));
+        }
+
+        let driver_opts: BTreeMap<String, String> = create_req
+            .driver_opts
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let labels_btree: BTreeMap<String, String> = create_req
+            .labels
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
+        let size_bytes = match driver_opts.get("size") {
+            Some(sz) => Some(
+                parse_size_bytes(sz)
+                    .map_err(|e| HttpError::bad_request(format!("invalid volume size `{sz}`: {e}")))?,
+            ),
+            None => Some(1024 * 1024 * 1024), // 1 GiB sparse default when size omitted
+        };
+
+        let fs_type = match driver_opts.get("fs").map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("ext4") => VolumeFsType::Ext4,
+            Some("ntfs") => VolumeFsType::Ntfs,
+            Some("apfs") => VolumeFsType::Apfs,
+            Some("raw") => VolumeFsType::Raw,
+            _ => VolumeFsType::Ext4FastCache,
+        };
+
+        let info = self
+            .volume_mgr
+            .create_volume(
+                &name,
+                VolumeCreateOpts {
+                    size_bytes,
+                    fs_type,
+                    driver_opts,
+                    labels: labels_btree,
+                },
+            )
+            .map_err(|e| HttpError::bad_request(e.to_string()))?;
+
+        let _ = self.state_db.put_volume(&PersistedVolumeRecord {
+            name: name.clone(),
+            driver: create_req.driver.unwrap_or_else(|| "oskit".to_string()),
+            labels: create_req.labels.unwrap_or_default(),
+            options: create_req.driver_opts.unwrap_or_default(),
+            created_rfc3339: now_rfc3339(),
+        });
+
+        self.emit_event(
+            "volume",
+            "create",
+            &name,
+            HashMap::from([("driver".to_string(), "oskit".to_string())]),
+        );
+        HttpResp::json(201, &self.volume_info_to_api(&info))
+    }
+
+    fn handle_volume_inspect(&self, name: &str) -> Result<HttpResp, HttpError> {
+        let info = self
+            .volume_mgr
+            .inspect_volume(name)
+            .map_err(|_| HttpError::not_found(format!("get {name}: no such volume")))?;
+        HttpResp::json(200, &self.volume_info_to_api(&info))
+    }
+
+    fn handle_volume_remove(&self, name: &str, force: bool) -> Result<HttpResp, HttpError> {
+        // Also ensure no stopped container references this volume unless `force` is true.
+        if !force
+            && let Ok(containers) = self.state_db.list_containers()
+            && containers.iter().any(|c| {
+                c.mounts.iter().any(|m| {
+                    matches!(&m.kind, PersistedMountKind::NamedVolume { volume_name, .. } if volume_name == name)
+                })
+            })
+        {
+            return Err(HttpError::conflict(format!(
+                "remove {name}: volume is in use"
+            )));
+        }
+
+        self.volume_mgr
+            .remove_volume(name, force)
+            .map_err(|e| match e {
+                oskit_store::StoreError::VolumeNotFound { .. } => {
+                    HttpError::not_found(format!("get {name}: no such volume"))
+                }
+                oskit_store::StoreError::VolumeConflict { reason, .. } => {
+                    HttpError::conflict(reason)
+                }
+                other => HttpError::internal(other.to_string()),
+            })?;
+        let _ = self.state_db.remove_volume(name);
+        self.emit_event("volume", "destroy", name, HashMap::new());
+        Ok(HttpResp::empty(204))
+    }
+
+    fn handle_volumes_prune(&self) -> Result<HttpResp, HttpError> {
+        let infos = self
+            .volume_mgr
+            .list_volumes()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let containers = self
+            .state_db
+            .list_containers()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        let mut deleted = Vec::new();
+        let mut reclaimed = 0i64;
+        for info in infos {
+            let vname = &info.metadata.name;
+            let active = info.active_exclusive_owner.is_some()
+                || info.active_readonly_count > 0
+                || info.active_cow_sessions > 0;
+            let referenced = containers.iter().any(|c| {
+                c.mounts.iter().any(|m| {
+                    matches!(&m.kind, PersistedMountKind::NamedVolume { volume_name, .. } if volume_name == vname)
+                })
+            });
+            if !active && !referenced && self.volume_mgr.remove_volume(vname, false).is_ok() {
+                reclaimed += info.allocated_bytes as i64;
+                let _ = self.state_db.remove_volume(vname);
+                self.emit_event("volume", "destroy", vname, HashMap::new());
+                deleted.push(vname.clone());
+            }
+        }
+
+        HttpResp::json(
+            200,
+            &VolumePruneResponse {
+                volumes_deleted: deleted,
+                space_reclaimed: reclaimed,
+            },
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Networks
+    // -----------------------------------------------------------------------
+
+    fn build_network_inspect_obj(
+        &self,
+        info: &oskit_net::NetworkInfo,
+        persisted: Option<&PersistedNetwork>,
+        all_containers: &[crate::daemon::statedb::PersistedContainer],
+    ) -> NetworkInspect {
+        let mut containers_map = HashMap::new();
+        for c in all_containers {
+            for ep in c.networks.values() {
+                if ep.network_name == info.name || ep.network_id == info.id {
+                    let ipv4 = if ep.ip_address.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{}/{}", ep.ip_address, ep.ip_prefix_len))
+                    };
+                    containers_map.insert(
+                        c.id.clone(),
+                        NetworkContainer {
+                            name: c.name.clone(),
+                            endpoint_id: Some(ep.endpoint_id.clone()),
+                            mac_address: Some(ep.mac_address.clone()),
+                            ipv4_address: ipv4,
+                            ipv6_address: Some(String::new()),
+                        },
+                    );
+                }
+            }
+        }
+
+        NetworkInspect {
+            name: info.name.clone(),
+            id: info.id.clone(),
+            created: Some(
+                persisted
+                    .map(|p| p.created_rfc3339.clone())
+                    .unwrap_or_else(now_rfc3339),
+            ),
+            scope: Some("local".to_string()),
+            driver: Some(
+                persisted
+                    .map(|p| p.driver.clone())
+                    .unwrap_or_else(|| "bridge".to_string()),
+            ),
+            enable_ipv6: Some(false),
+            ipam: Some(Ipam {
+                driver: Some("default".to_string()),
+                config: Some(vec![IpamConfig {
+                    subnet: Some(info.subnet.to_string()),
+                    ip_range: None,
+                    gateway: Some(info.gateway.to_string()),
+                    auxiliary_addresses: None,
+                }]),
+                options: None,
+            }),
+            internal: Some(info.internal),
+            attachable: Some(persisted.map(|p| p.attachable).unwrap_or(true)),
+            ingress: Some(false),
+            containers: Some(containers_map),
+            options: Some(
+                persisted
+                    .map(|p| p.options.clone())
+                    .unwrap_or_else(|| HashMap::from([("mtu".to_string(), info.mtu.to_string())])),
+            ),
+            labels: Some(persisted.map(|p| p.labels.clone()).unwrap_or_default()),
+        }
+    }
+
+    fn build_networks_list(
+        &self,
+        filters: &HashMap<String, Vec<String>>,
+    ) -> Result<Vec<NetworkInspect>, HttpError> {
+        let net_infos = self.net_mgr.list_networks();
+        let persisted_list = self
+            .state_db
+            .list_networks()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let containers = self
+            .state_db
+            .list_containers()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for info in &net_infos {
+            let p = persisted_list.iter().find(|pn| pn.name == info.name);
+            let inspect = self.build_network_inspect_obj(info, p, &containers);
+
+            if let Some(names) = filters.get("name")
+                && !names.is_empty()
+                && !names.iter().any(|n| inspect.name.contains(n))
+            {
+                continue;
+            }
+            if let Some(ids) = filters.get("id")
+                && !ids.is_empty()
+                && !ids
+                    .iter()
+                    .any(|i| inspect.id == *i || inspect.id.starts_with(i))
+            {
+                continue;
+            }
+            if let Some(label_exprs) = filters.get("label")
+                && !label_exprs.is_empty()
+            {
+                let labels = inspect.labels.as_ref();
+                let ok = label_exprs.iter().all(|expr| match expr.split_once('=') {
+                    Some((k, v)) => labels.and_then(|m| m.get(k)).is_some_and(|av| av == v),
+                    None => labels.is_some_and(|m| m.contains_key(expr)),
+                });
+                if !ok {
+                    continue;
+                }
+            }
+            out.push(inspect);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    fn handle_network_create(&self, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let create_req: NetworkCreateRequest = req.json_body()?;
+        let name = create_req.name.trim();
+        if name.is_empty() {
+            return Err(HttpError::bad_request("network name cannot be empty"));
+        }
+
+        if self.net_mgr.get_network(name).is_some() {
+            return Err(HttpError::conflict(format!(
+                "network with name {name} already exists"
+            )));
+        }
+
+        let mut cfg = NetworkConfig::new(name);
+        cfg.internal = create_req.internal.unwrap_or(false);
+        if let Some(ref ipam) = create_req.ipam
+            && let Some(ref cfgs) = ipam.config
+            && let Some(first) = cfgs.first()
+        {
+            if let Some(ref sub_str) = first.subnet {
+                let parsed: Ipv4Subnet = sub_str.parse().map_err(|e| {
+                    HttpError::bad_request(format!("invalid IPAM subnet `{sub_str}`: {e}"))
+                })?;
+                cfg.subnet = Some(parsed);
+            }
+            if let Some(ref gw_str) = first.gateway {
+                let parsed = gw_str.parse().map_err(|e| {
+                    HttpError::bad_request(format!("invalid IPAM gateway `{gw_str}`: {e}"))
+                })?;
+                cfg.gateway = Some(parsed);
+            }
+        }
+
+        let net = self
+            .net_mgr
+            .create_network(cfg)
+            .map_err(|e| HttpError::conflict(e.to_string()))?;
+        let info = net.info();
+
+        let persisted = PersistedNetwork {
+            id: info.id.clone(),
+            name: info.name.clone(),
+            driver: create_req.driver.unwrap_or_else(|| "bridge".to_string()),
+            subnet_cidr: Some(info.subnet.to_string()),
+            gateway: Some(info.gateway.to_string()),
+            internal: info.internal,
+            attachable: create_req.attachable.unwrap_or(true),
+            labels: create_req.labels.unwrap_or_default(),
+            options: create_req.options.unwrap_or_default(),
+            created_rfc3339: now_rfc3339(),
+        };
+        let _ = self.state_db.put_network(&persisted);
+
+        self.emit_event(
+            "network",
+            "create",
+            &info.id,
+            HashMap::from([("name".to_string(), info.name)]),
+        );
+        HttpResp::json(
+            201,
+            &NetworkCreateResponse {
+                id: info.id,
+                warning: None,
+            },
+        )
+    }
+
+    fn handle_network_inspect(&self, id_or_name: &str) -> Result<HttpResp, HttpError> {
+        let net = self
+            .net_mgr
+            .get_network(id_or_name)
+            .ok_or_else(|| HttpError::not_found(format!("network {id_or_name} not found")))?;
+        let info = net.info();
+        let persisted = self.state_db.find_network(&info.name).ok().flatten();
+        let containers = self
+            .state_db
+            .list_containers()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let inspect = self.build_network_inspect_obj(&info, persisted.as_ref(), &containers);
+        HttpResp::json(200, &inspect)
+    }
+
+    fn handle_network_connect(&self, id_or_name: &str, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let net = self
+            .net_mgr
+            .get_network(id_or_name)
+            .ok_or_else(|| HttpError::not_found(format!("network {id_or_name} not found")))?;
+        let conn_req: NetworkConnectRequest = req.json_body()?;
+        let mut container = self
+            .state_db
+            .find_container(&conn_req.container)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| {
+                HttpError::not_found(format!("No such container: {}", conn_req.container))
+            })?;
+
+        let aliases = conn_req
+            .endpoint_config
+            .and_then(|e| e.aliases)
+            .unwrap_or_default();
+
+        let mut ep = PersistedNetworkEndpoint {
+            network_id: net.id().to_string(),
+            network_name: net.name().to_string(),
+            endpoint_id: format!("ep-{}", &Uuid::new_v4().simple().to_string()[..16]),
+            aliases: aliases.clone(),
+            ..Default::default()
+        };
+
+        if container.status == "running" || container.status == "paused" {
+            let mac = [0x02, 0x4F, 0x99, 0x11, 0x22, (container.networks.len() as u8).wrapping_add(1)];
+            let att = net
+                .attach_vm(VmEndpointConfig {
+                    vm_id: container.id.clone(),
+                    name: container.name.clone(),
+                    mac,
+                    ip: None,
+                    aliases,
+                })
+                .map_err(|e| HttpError::conflict(e.to_string()))?;
+            ep.ip_address = att.ip().to_string();
+            ep.ip_prefix_len = att.subnet().prefix_len() as i64;
+            ep.gateway = att.gateway_ip().to_string();
+            ep.mac_address = format_mac(mac);
+
+            if let Some(rt) = self
+                .running
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&container.id)
+            {
+                rt.attached_networks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Arc::clone(&net));
+            }
+        }
+
+        container.networks.insert(net.name().to_string(), ep);
+        self.state_db
+            .put_container(&container)
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        self.emit_event(
+            "network",
+            "connect",
+            net.id(),
+            HashMap::from([("container".to_string(), container.id)]),
+        );
+        Ok(HttpResp::empty(200))
+    }
+
+    async fn handle_network_disconnect(
+        &self,
+        id_or_name: &str,
+        req: &HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let net = self
+            .net_mgr
+            .get_network(id_or_name)
+            .ok_or_else(|| HttpError::not_found(format!("network {id_or_name} not found")))?;
+        let disc_req: NetworkDisconnectRequest = req.json_body()?;
+        let mut container = self
+            .state_db
+            .find_container(&disc_req.container)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| {
+                HttpError::not_found(format!("No such container: {}", disc_req.container))
+            })?;
+
+        net.detach_vm(&container.id).await;
+        container.networks.remove(net.name());
+        self.state_db
+            .put_container(&container)
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        self.emit_event(
+            "network",
+            "disconnect",
+            net.id(),
+            HashMap::from([("container".to_string(), container.id)]),
+        );
+        Ok(HttpResp::empty(200))
+    }
+
+    async fn handle_network_remove(&self, id_or_name: &str) -> Result<HttpResp, HttpError> {
+        let net = self
+            .net_mgr
+            .get_network(id_or_name)
+            .ok_or_else(|| HttpError::not_found(format!("network {id_or_name} not found")))?;
+        let id = net.id().to_string();
+        let name = net.name().to_string();
+        self.net_mgr.remove_network(id_or_name).await.map_err(|e| match e {
+            oskit_net::NetError::CannotRemoveDefaultNetwork => {
+                HttpError::new(403, e.to_string())
+            }
+            oskit_net::NetError::NetworkBusy(_) => HttpError::conflict(e.to_string()),
+            oskit_net::NetError::NetworkNotFound(_) => HttpError::not_found(e.to_string()),
+            other => HttpError::internal(other.to_string()),
+        })?;
+        let _ = self.state_db.remove_network(&id);
+        self.emit_event(
+            "network",
+            "destroy",
+            &id,
+            HashMap::from([("name".to_string(), name)]),
+        );
+        Ok(HttpResp::empty(204))
+    }
+
+    async fn handle_networks_prune(&self) -> Result<HttpResp, HttpError> {
+        let infos = self.net_mgr.list_networks();
+        let mut deleted = Vec::new();
+        for info in infos {
+            if info.name == "bridge" || info.attached_vms > 0 {
+                continue;
+            }
+            if self.net_mgr.remove_network(&info.id).await.is_ok() {
+                let _ = self.state_db.remove_network(&info.id);
+                deleted.push(info.name);
+            }
+        }
+        HttpResp::json(
+            200,
+            &NetworkPruneResponse {
+                networks_deleted: deleted,
+            },
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // OSKit VM Extension Endpoints (`/oskit/v1/*`)
+    // -----------------------------------------------------------------------
+
+    pub(crate) async fn route_oskit_v1(
+        self: Arc<Self>,
+        req: HttpReq,
+    ) -> Result<HttpResp, HttpError> {
+        let method = req.method.as_str();
+        let path = req.path.as_str();
+
+        match (method, path) {
+            ("POST", "/oskit/v1/snapshots/warmup") => {
+                let wreq: WarmupRequest = req.json_body()?;
+                let resp = self.warmup_image(wreq).await?;
+                HttpResp::json(200, &resp)
+            }
+            ("GET", "/oskit/v1/snapshots") => self.handle_snapshots_list(),
+            ("POST", "/oskit/v1/snapshots/prune") => self.handle_snapshots_prune(),
+            ("POST", "/oskit/v1/images/import-local") => {
+                let ireq: LocalImageImportRequest = req.json_body()?;
+                self.handle_import_local(ireq).await
+            }
+            ("GET", "/oskit/v1/storage/status") => self.handle_storage_status(),
+            ("POST", "/oskit/v1/storage/reclaim") => {
+                let rreq: ReclaimRequest = req.json_body()?;
+                self.handle_storage_reclaim(rreq)
+            }
+            ("GET", "/oskit/v1/registry/config") => self.handle_registry_config_get(),
+            ("POST", "/oskit/v1/registry/insecure") => {
+                let ireq: RegistryInsecureRequest = req.json_body()?;
+                self.handle_registry_insecure_add(&ireq.host_port)
+            }
+            ("DELETE", "/oskit/v1/registry/insecure") => {
+                let hp = if let Some(q) = req.query_param("host_port") {
+                    q.to_string()
+                } else {
+                    let body: RegistryInsecureRequest = req.json_body()?;
+                    body.host_port
+                };
+                self.handle_registry_insecure_remove(&hp)
+            }
+            ("GET", "/oskit/v1/doctor") => self.handle_doctor(),
+            _ => {
+                if let Some(id) = path.strip_prefix("/oskit/v1/snapshots/")
+                    && method == "DELETE"
+                    && !id.is_empty()
+                {
+                    return self.handle_snapshot_remove(id);
+                }
+                Err(HttpError::not_found(format!("unknown OSKit endpoint: {method} {path}")))
+            }
+        }
+    }
+
+    pub async fn warmup_image(&self, wreq: WarmupRequest) -> Result<WarmupResponse, HttpError> {
+        let img_name = wreq.image.trim();
+        if img_name.is_empty() {
+            return Err(HttpError::bad_request("warmup `image` cannot be empty"));
+        }
+        let record = self
+            .image_db
+            .inspect(img_name)
+            .map_err(|_| HttpError::not_found(format!("No such image: {img_name}")))?;
+
+        let cpus = wreq.cpus.unwrap_or(record.config.defaults.cpus).max(1);
+        let memory_mib = wreq
+            .memory_mib
+            .unwrap_or(record.config.defaults.memory_mib)
+            .max(64);
+
+        let spec = self.build_vm_spec_for_image(
+            &format!("warmup-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            &record,
+            cpus,
+            memory_mib,
+            None,
+            true,
+        )?;
+        let key = self
+            .vm_mgr
+            .snapshot_key_for(&spec)
+            .map_err(|e| HttpError::bad_request(e.to_string()))?;
+
+        if !wreq.force
+            && let Ok(Some((_, existing))) = self.vm_mgr.snapshots().inspect_snapshot(&key)
+        {
+            return Ok(WarmupResponse {
+                snapshot_id: existing.fingerprint,
+                image: record.tags.first().cloned().unwrap_or(record.id),
+                cpus,
+                memory_mib,
+                size_bytes: existing.ram_allocated_bytes + existing.vmstate_bytes,
+                created_at: format_unix_rfc3339(existing.created_at_unix as i64, 0),
+                reused: true,
+            });
+        }
+
+        let meta = self
+            .vm_mgr
+            .warmup(spec)
+            .await
+            .map_err(|e| HttpError::internal(format!("SharedRam warmup failed: {e}")))?;
+
+        Ok(WarmupResponse {
+            snapshot_id: meta.fingerprint,
+            image: record.tags.first().cloned().unwrap_or(record.id),
+            cpus,
+            memory_mib,
+            size_bytes: meta.ram_allocated_bytes + meta.vmstate_bytes,
+            created_at: format_unix_rfc3339(meta.created_at_unix as i64, 0),
+            reused: false,
+        })
+    }
+
+    fn handle_snapshots_list(&self) -> Result<HttpResp, HttpError> {
+        let snaps = self
+            .vm_mgr
+            .snapshots()
+            .list_snapshots()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let mut out = Vec::with_capacity(snaps.len());
+        for (_, meta) in snaps {
+            let img_label = self
+                .image_db
+                .inspect(&meta.key.image_id)
+                .ok()
+                .and_then(|r| r.tags.into_iter().next())
+                .unwrap_or_else(|| meta.key.image_id.clone());
+            out.push(SnapshotSummary {
+                id: meta.fingerprint,
+                image: img_label,
+                cpus: meta.key.cpus,
+                memory_mib: meta.key.memory_mib,
+                size_bytes: meta.ram_allocated_bytes + meta.vmstate_bytes,
+                created_at: format_unix_rfc3339(meta.created_at_unix as i64, 0),
+                os: Some(meta.key.guest_platform.os().as_str().to_string()),
+                arch: Some(meta.key.guest_platform.arch().oci_str().to_string()),
+            });
+        }
+        HttpResp::json(200, &out)
+    }
+
+    fn handle_snapshot_remove(&self, id: &str) -> Result<HttpResp, HttpError> {
+        let snaps = self
+            .vm_mgr
+            .snapshots()
+            .list_snapshots()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        for (art, meta) in snaps {
+            let dir_name = art
+                .dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if meta.fingerprint == id
+                || dir_name == id
+                || (id.len() >= 6 && meta.fingerprint.starts_with(id))
+            {
+                self.vm_mgr
+                    .snapshots()
+                    .remove_snapshot(&meta.key)
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+                return Ok(HttpResp::empty(204));
+            }
+        }
+        Err(HttpError::not_found(format!("snapshot `{id}` not found")))
+    }
+
+    fn handle_snapshots_prune(&self) -> Result<HttpResp, HttpError> {
+        let snaps = self
+            .vm_mgr
+            .snapshots()
+            .list_snapshots()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let mut deleted = Vec::new();
+        let mut reclaimed = 0u64;
+        for (_, meta) in snaps {
+            let image_still_exists = self.image_db.inspect(&meta.key.image_id).is_ok();
+            if !image_still_exists
+                && self
+                    .vm_mgr
+                    .snapshots()
+                    .remove_snapshot(&meta.key)
+                    .unwrap_or(false)
+            {
+                reclaimed = reclaimed
+                    .saturating_add(meta.ram_allocated_bytes)
+                    .saturating_add(meta.vmstate_bytes);
+                deleted.push(meta.fingerprint);
+            }
+        }
+        HttpResp::json(
+            200,
+            &SnapshotPruneResponse {
+                deleted,
+                space_reclaimed_bytes: reclaimed,
+            },
+        )
+    }
+
+    async fn handle_import_local(
+        &self,
+        ireq: LocalImageImportRequest,
+    ) -> Result<HttpResp, HttpError> {
+        let tag_ref = ImageRef::parse(&ireq.tag)
+            .map_err(|e| HttpError::bad_request(format!("invalid tag `{}`: {e}", ireq.tag)))?;
+        let raw_path = PathBuf::from(&ireq.base_raw_path);
+        if !raw_path.is_file() {
+            return Err(HttpError::bad_request(format!(
+                "base_raw_path `{}` does not exist",
+                raw_path.display()
+            )));
+        }
+
+        // Load sibling `vm.config.json` if present, otherwise initialize default for OS/arch.
+        let sibling_cfg = raw_path
+            .parent()
+            .map(|p| p.join("vm.config.json"))
+            .filter(|p| p.is_file())
+            .and_then(|p| fs::read(&p).ok())
+            .and_then(|b| serde_json::from_slice::<VmImageConfig>(&b).ok());
+
+        let os = ireq
+            .os
+            .as_deref()
+            .map(normalize_os)
+            .or_else(|| sibling_cfg.as_ref().map(|c| c.os.clone()))
+            .unwrap_or_else(|| "linux".to_string());
+        let arch = ireq
+            .arch
+            .as_deref()
+            .map(normalize_arch)
+            .or_else(|| sibling_cfg.as_ref().map(|c| c.architecture.clone()))
+            .unwrap_or_else(|| {
+                if std::env::consts::ARCH == "aarch64" {
+                    "arm64".to_string()
+                } else {
+                    "amd64".to_string()
+                }
+            });
+
+        let mut cfg = sibling_cfg.unwrap_or_else(|| VmImageConfig::default_for(&os, &arch));
+        cfg.os = os;
+        cfg.architecture = arch;
+
+        if let Some(cpus) = ireq.cpus {
+            cfg.defaults.cpus = cpus.max(1);
+        }
+        if let Some(mem) = ireq.memory_mib {
+            cfg.defaults.memory_mib = mem.max(64);
+        }
+        if let Some(cmdline) = ireq.cmdline {
+            cfg.boot.cmdline = Some(cmdline);
+        }
+        if let Some(ep) = ireq.entrypoint {
+            cfg.runtime.entrypoint = ep;
+        }
+        if let Some(cmd) = ireq.cmd {
+            cfg.runtime.cmd = cmd;
+        }
+        if let Some(env) = ireq.env {
+            cfg.runtime.env = env;
+        }
+        if let Some(wd) = ireq.workdir {
+            cfg.runtime.workdir = Some(wd);
+        }
+
+        // Stage boot directory (`vmlinuz` + optional `initramfs`) without packing `base.raw`.
+        let resolved_kernel: Option<PathBuf> = match ireq.kernel_path.as_deref() {
+            Some(kp) if !kp.is_empty() => {
+                let p = PathBuf::from(kp);
+                if !p.is_file() {
+                    return Err(HttpError::bad_request(format!(
+                        "kernel_path `{}` does not exist",
+                        p.display()
+                    )));
+                }
+                Some(p)
+            }
+            _ => raw_path
+                .parent()
+                .map(|p| p.join("vmlinuz"))
+                .filter(|p| cfg.os == "linux" && p.is_file()),
+        };
+
+        let resolved_initrd: Option<PathBuf> = match ireq.initrd_path.as_deref() {
+            Some(ip) if !ip.is_empty() => {
+                let p = PathBuf::from(ip);
+                if !p.is_file() {
+                    return Err(HttpError::bad_request(format!(
+                        "initrd_path `{}` does not exist",
+                        p.display()
+                    )));
+                }
+                Some(p)
+            }
+            _ => None,
+        };
+
+        let staged_boot_dir = if resolved_kernel.is_some() || resolved_initrd.is_some() {
+            let tmp_boot = self
+                .image_db
+                .staging_dir()
+                .join(format!("import-boot-{}", Uuid::new_v4().simple()));
+            fs::create_dir_all(&tmp_boot).map_err(|e| HttpError::internal(e.to_string()))?;
+            if let Some(ref kp) = resolved_kernel {
+                fs::copy(kp, tmp_boot.join("vmlinuz"))
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+                cfg.boot.mode = BootMode::DirectKernel;
+                cfg.boot.kernel_filename = Some("vmlinuz".to_string());
+                if cfg.boot.cmdline.is_none() {
+                    let console = if cfg.architecture == "arm64" {
+                        "ttyAMA0"
+                    } else {
+                        "ttyS0"
+                    };
+                    cfg.boot.cmdline = Some(format!(
+                        "console={console} root=/dev/vda rootfstype=ext4 rw rootwait init=/sbin/oskit-init quiet loglevel=3 random.trust_cpu=on"
+                    ));
+                }
+            }
+            if let Some(ref ip) = resolved_initrd {
+                fs::copy(ip, tmp_boot.join("initramfs"))
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+                cfg.boot.initrd_filename = Some("initramfs".to_string());
+            } else {
+                cfg.boot.initrd_filename = None;
+            }
+            Some(tmp_boot)
+        } else {
+            None
+        };
+
+        let image_db = self.image_db.clone();
+        let boot_for_import = staged_boot_dir.clone();
+        let tag_for_import = tag_ref.clone();
+        let record = tokio::task::spawn_blocking(move || {
+            image_db.import_local_raw_image(LocalImportRequest {
+                tag: tag_for_import,
+                config: cfg,
+                raw_path,
+                boot_dir: boot_for_import,
+                pack_options: PackOptions::default(),
+                seal_readonly: true,
+            })
+        })
+        .await
+        .map_err(|e| HttpError::internal(format!("import worker failed: {e}")))?
+        .map_err(|e| HttpError::internal(format!("import_local_raw_image failed: {e}")))?;
+
+        if let Some(tmp_boot) = staged_boot_dir {
+            let _ = fs::remove_dir_all(tmp_boot);
+        }
+
+        self.emit_event(
+            "image",
+            "import",
+            &record.id,
+            HashMap::from([("name".to_string(), tag_ref.canonical())]),
+        );
+
+        let warmup_snapshot_id = if ireq.auto_warmup {
+            let wu = self
+                .warmup_image(WarmupRequest {
+                    image: record.id.clone(),
+                    cpus: Some(record.config.defaults.cpus),
+                    memory_mib: Some(record.config.defaults.memory_mib),
+                    force: true,
+                })
+                .await?;
+            Some(wu.snapshot_id)
+        } else {
+            None
+        };
+
+        HttpResp::json(
+            200,
+            &LocalImageImportResponse {
+                id: record.id,
+                tags: record.tags,
+                os: record.config.os,
+                architecture: record.config.architecture,
+                disk_virtual_size: record.disk_virtual_size,
+                allocated_size: record.allocated_size,
+                warmup_snapshot_id,
+            },
+        )
+    }
+
+    fn handle_storage_status(&self) -> Result<HttpResp, HttpError> {
+        let images_bytes = dir_size_bytes(&self.paths.images_dir());
+        let snapshots_bytes = dir_size_bytes(self.vm_mgr.snapshots().snapshots_dir());
+        let volumes_bytes = dir_size_bytes(&self.paths.volumes_dir());
+        let containers_bytes = dir_size_bytes(self.vm_mgr.instances_dir())
+            + dir_size_bytes(&self.paths.containers_dir());
+        let used_oskit = images_bytes + snapshots_bytes + volumes_bytes + containers_bytes;
+        let (total_bytes, free_bytes) = probe_fs_space(&self.paths.root);
+        let used_bytes = total_bytes.saturating_sub(free_bytes).max(used_oskit);
+        let reflink_supported =
+            probe_reflink_capability(&self.paths.images_dir()).is_ok_and(|r| r.supported);
+
+        let status = StorageStatus {
+            root_dir: self.paths.root.display().to_string(),
+            total_bytes,
+            used_bytes,
+            free_bytes,
+            images_bytes,
+            snapshots_bytes,
+            volumes_bytes,
+            containers_bytes,
+            reclaimable_bytes: 0,
+            reflink_supported,
+        };
+        HttpResp::json(200, &status)
+    }
+
+    fn handle_storage_reclaim(&self, rreq: ReclaimRequest) -> Result<HttpResp, HttpError> {
+        let mut reclaimed_bytes = 0u64;
+        let mut details = Vec::new();
+
+        if let Some(ref vol_name) = rreq.volume {
+            let stats = self
+                .volume_mgr
+                .reclaim_volume(vol_name)
+                .map_err(|e| HttpError::conflict(e.to_string()))?;
+            reclaimed_bytes += stats.punched_bytes;
+            details.push(format!(
+                "volume `{vol_name}`: punched {} bytes",
+                stats.punched_bytes
+            ));
+        } else {
+            if let Ok(vols) = self.volume_mgr.list_volumes() {
+                for v in vols {
+                    if v.active_exclusive_owner.is_none()
+                        && let Ok(stats) = self.volume_mgr.reclaim_volume(&v.metadata.name)
+                    {
+                        reclaimed_bytes += stats.punched_bytes;
+                        details.push(format!(
+                            "volume `{}`: punched {} bytes",
+                            v.metadata.name, stats.punched_bytes
+                        ));
+                    }
+                }
+            }
+            if let Ok(snaps) = self.vm_mgr.snapshots().list_snapshots() {
+                for (art, meta) in snaps {
+                    if art.ram_bin.is_file() {
+                        let _ = unseal_writable(&art.ram_bin);
+                        if let Ok(stats) = punch_zero_holes(&art.ram_bin) {
+                            reclaimed_bytes += stats.punched_bytes;
+                            details.push(format!(
+                                "snapshot `{}`: punched {} bytes",
+                                &meta.fingerprint[..12],
+                                stats.punched_bytes
+                            ));
+                        }
+                        let _ = seal_readonly_base(&art.ram_bin);
+                    }
+                }
+            }
+        }
+
+        HttpResp::json(
+            200,
+            &ReclaimResponse {
+                volume: rreq.volume,
+                reclaimed_bytes,
+                details,
+            },
+        )
+    }
+
+    fn handle_registry_config_get(&self) -> Result<HttpResp, HttpError> {
+        let cfg = self
+            .image_db
+            .registry_config()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        HttpResp::json(200, &to_api_registry_config(&cfg))
+    }
+
+    fn handle_registry_insecure_add(&self, host_port: &str) -> Result<HttpResp, HttpError> {
+        let trimmed = host_port.trim();
+        if trimmed.is_empty() {
+            return Err(HttpError::bad_request("`host_port` cannot be empty"));
+        }
+        let cfg = self
+            .image_db
+            .add_insecure_registry(trimmed)
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        HttpResp::json(200, &to_api_registry_config(&cfg))
+    }
+
+    fn handle_registry_insecure_remove(&self, host_port: &str) -> Result<HttpResp, HttpError> {
+        let trimmed = host_port.trim();
+        if trimmed.is_empty() {
+            return Err(HttpError::bad_request("`host_port` cannot be empty"));
+        }
+        let cfg = self
+            .image_db
+            .remove_insecure_registry(trimmed)
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        HttpResp::json(200, &to_api_registry_config(&cfg))
+    }
+
+    fn handle_doctor(&self) -> Result<HttpResp, HttpError> {
+        let caps = probe_host_capabilities();
+        let reflink = probe_reflink_capability(&self.paths.images_dir()).ok();
+
+        let accel = if caps.kvm_available {
+            Some("kvm".to_string())
+        } else if caps.whpx_available {
+            Some("whpx".to_string())
+        } else if caps.apple_vz_available {
+            Some("apple-vz".to_string())
+        } else if caps.hvf_available {
+            Some("hvf".to_string())
+        } else {
+            Some("mttcg".to_string())
+        };
+
+        let mut checks = Vec::new();
+        checks.push(DoctorCheck {
+            name: "hypervisor".to_string(),
+            status: if caps.has_native_hypervisor() {
+                "ok"
+            } else {
+                "warn"
+            }
+            .to_string(),
+            message: if caps.has_native_hypervisor() {
+                format!(
+                    "Hardware virtualization accelerator available ({})",
+                    accel.as_deref().unwrap_or("native")
+                )
+            } else {
+                "Hardware hypervisor unavailable; falling back to software MTTCG".to_string()
+            },
+            hint: if caps.has_native_hypervisor() {
+                None
+            } else {
+                Some("Ensure /dev/kvm (Linux), WHPX (Windows), or HVF/AppleVZ (macOS) is enabled".to_string())
+            },
+        });
+
+        let host_arch = if std::env::consts::ARCH == "aarch64" {
+            Arch::Arm64
+        } else {
+            Arch::Amd64
+        };
+        let qemu_check = match self.vm_mgr.runtime_paths().binary_for(host_arch) {
+            Ok(bin) => DoctorCheck {
+                name: "qemu-runtime".to_string(),
+                status: "ok".to_string(),
+                message: format!(
+                    "{} (customized={}, version={})",
+                    bin.path.display(),
+                    bin.is_customized,
+                    bin.version.as_deref().unwrap_or("unknown")
+                ),
+                hint: None,
+            },
+            Err(e) => DoctorCheck {
+                name: "qemu-runtime".to_string(),
+                status: "fail".to_string(),
+                message: e.to_string(),
+                hint: Some("Install oskit-qemu-* into ~/.oskit/runtime/bin or set OSKIT_RUNTIME_DIR".to_string()),
+            },
+        };
+        let qemu_ok = qemu_check.status == "ok";
+        checks.push(qemu_check);
+
+        let reflink_ok = reflink.as_ref().is_some_and(|r| r.supported);
+        let fs_label = reflink
+            .as_ref()
+            .map(|r| format!("{:?}", r.filesystem))
+            .unwrap_or_else(|| "unknown".to_string());
+        checks.push(DoctorCheck {
+            name: "storage-reflink".to_string(),
+            status: if reflink_ok { "ok" } else { "info" }.to_string(),
+            message: if reflink_ok {
+                format!("0ms CoW reflink supported ({fs_label})")
+            } else {
+                format!("Reflink not supported on {fs_label}; using 256 KiB qcow2 v3 overlay")
+            },
+            hint: None,
+        });
+
+        #[cfg(target_os = "linux")]
+        checks.push(DoctorCheck {
+            name: "io-uring".to_string(),
+            status: if caps.io_uring_available { "ok" } else { "info" }.to_string(),
+            message: if caps.io_uring_available {
+                "Linux io_uring block AIO available".to_string()
+            } else {
+                "io_uring unavailable; using native/threads AIO fallback".to_string()
+            },
+            hint: None,
+        });
+
+        let report = DoctorReport {
+            healthy: qemu_ok,
+            platform: caps
+                .host_platform
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| std::env::consts::OS.to_string()),
+            arch: std::env::consts::ARCH.to_string(),
+            accelerator: accel,
+            checks,
+        };
+        HttpResp::json(200, &report)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local Helpers
+// ---------------------------------------------------------------------------
+
+fn to_api_registry_config(cfg: &oskit_image::RegistryConfig) -> ApiRegistryConfig {
+    let mut mirrors = Vec::new();
+    for (reg, list) in &cfg.registry_mirrors {
+        for m in list {
+            mirrors.push(format!("{reg}={m}"));
+        }
+    }
+    ApiRegistryConfig {
+        insecure_registries: cfg.insecure_registries.clone(),
+        mirrors,
+    }
+}
+
+fn has_explicit_tag(image: &str) -> bool {
+    let last_slash = image.rfind('/').map(|i| i + 1).unwrap_or(0);
+    image[last_slash..].contains(':')
+}
+
+fn build_registry_client_with_auth(
+    image_db: &oskit_image::ImageDb,
+    req: &HttpReq,
+    registry_host: &str,
+) -> Result<RegistryClient, HttpError> {
+    let client =
+        RegistryClient::from_db(image_db).map_err(|e| HttpError::internal(e.to_string()))?;
+    if let Some(raw_auth) = req.header("X-Registry-Auth") {
+        let decoded = base64::engine::general_purpose::URL_SAFE
+            .decode(raw_auth.trim())
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw_auth.trim()))
+            .or_else(|_| base64::engine::general_purpose::STANDARD.decode(raw_auth.trim()));
+        if let Ok(bytes) = decoded
+            && let Ok(auth) = serde_json::from_slice::<RegistryAuth>(&bytes)
+            && let (Some(u), Some(p)) = (auth.username.as_deref(), auth.password.as_deref())
+        {
+            let host = auth.serveraddress.as_deref().unwrap_or(registry_host);
+            client.set_credentials(host, u, p);
+        }
+    }
+    Ok(client)
+}
+
+async fn send_img_progress(tx: &tokio::sync::mpsc::Sender<Bytes>, prog: ImageProgress) {
+    if let Ok(mut vec) = serde_json::to_vec(&prog) {
+        vec.push(b'\n');
+        let _ = tx.send(Bytes::from(vec)).await;
+    }
+}
+
+fn probe_fs_space(path: &Path) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } == 0 {
+                let frsize = if st.f_frsize > 0 {
+                    st.f_frsize as u64
+                } else {
+                    st.f_bsize as u64
+                };
+                let total = (st.f_blocks as u64).saturating_mul(frsize);
+                let free = (st.f_bavail as u64).saturating_mul(frsize);
+                return (total, free);
+            }
+        }
+    }
+    let _ = path;
+    (0, 0)
+}
