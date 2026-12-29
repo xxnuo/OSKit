@@ -207,7 +207,7 @@ impl QmpClient {
                                 sock_path.display()
                             )));
                         }
-                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
                     }
                     Err(e) => return Err(QmpError::Io(e)),
                 }
@@ -249,7 +249,7 @@ impl QmpClient {
                             "connecting to QMP TCP {addr} timed out: {e}"
                         )));
                     }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 Err(e) => return Err(QmpError::Io(e)),
             }
@@ -535,7 +535,7 @@ impl QmpClient {
                         _ => {}
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
             }
         }
     }

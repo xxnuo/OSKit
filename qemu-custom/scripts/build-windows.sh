@@ -96,6 +96,10 @@ collect_firmware() {
             cp "$QEMU_SRC/pc-bios/$blob" "$share_dir/$blob"
         fi
     done
+    if [[ -d "$QEMU_SRC/pc-bios/keymaps" ]]; then
+        rm -rf "$share_dir/keymaps"
+        cp -r "$QEMU_SRC/pc-bios/keymaps" "$share_dir/keymaps"
+    fi
 }
 
 run_mingw_build() {
@@ -106,7 +110,10 @@ run_mingw_build() {
     cp "$CUSTOM_DIR/configs/x86_64-oskit.mak" "$x86_mak"
     cp "$CUSTOM_DIR/configs/aarch64-oskit.mak" "$arm_mak"
 
-    local arch_cflags="-O3 -march=x86-64-v2 -ffunction-sections -fdata-sections"
+    # MinGW-w64's x86_64 __try1() in <excpt.h> hardcodes `.text` after
+    # `.seh_handlerdata`, which breaks assembler section tracking in
+    # util/oslib-win32.c when -ffunction-sections is enabled.
+    local arch_cflags="-O3 -march=x86-64-v2 -fdata-sections"
     if [[ "$CROSS_PREFIX" == aarch64-* ]]; then
         arch_cflags="-O3 -mcpu=generic+crypto+lse -ffunction-sections -fdata-sections"
     fi
@@ -204,8 +211,10 @@ out_bin = Path(sys.argv[1])
 sysroot = Path(sys.argv[2])
 objdump = sys.argv[3]
 
+sysroot_dlls = {p.name.lower(): p for p in sysroot.iterdir() if p.is_file() and p.suffix.lower() == ".dll"}
 queue = list(out_bin.glob("*.exe"))
 seen = set()
+collected = []
 while queue:
     binary = queue.pop(0)
     out = subprocess.check_output([objdump, "-p", str(binary)], text=True)
@@ -214,11 +223,13 @@ while queue:
         if key in seen:
             continue
         seen.add(key)
-        candidate = sysroot / dll_name
-        if candidate.is_file():
-            dst = out_bin / dll_name
+        candidate = sysroot_dlls.get(key)
+        if candidate is not None:
+            dst = out_bin / candidate.name
             shutil.copy2(candidate, dst)
+            collected.append(candidate.name)
             queue.append(dst)
+print(f"[build-windows] Collected {len(collected)} MinGW runtime DLL(s): {', '.join(sorted(collected))}")
 PY
     fi
 
@@ -406,8 +417,9 @@ elif [[ "$MODE" == "docker" ]]; then
         -e "OSKIT_TMPDIR=/workspace/.tmp/tmp" \
         -e "JOBS=$JOBS" \
         -e "LIBSLIRP_VERSION=$LIBSLIRP_VERSION" \
-        registry.fedoraproject.org/fedora:41 \
+        registry.fedoraproject.org/fedora:43 \
         bash -euxc '
+            trap "chown -R '"$HOST_UID:$HOST_GID"' /workspace/.tmp/qemu-build/windows /workspace/.tmp/runtime-windows /workspace/.tmp/tmp 2>/dev/null || true" EXIT
             export TMPDIR=/workspace/.tmp/tmp
             mkdir -p "$TMPDIR"
             dnf install -y \
@@ -415,7 +427,8 @@ elif [[ "$MODE" == "docker" ]]; then
                 gcc git make meson ninja-build patch python3 python3-packaging \
                 python3-setuptools sed tar xz zstd \
                 mingw64-binutils mingw64-bzip2 mingw64-gcc mingw64-gettext \
-                mingw64-glib2 mingw64-pixman mingw64-pkg-config mingw64-zlib \
+                mingw64-glib2 mingw64-libfdt mingw64-libfdt-static \
+                mingw64-pixman mingw64-pkg-config mingw64-zlib mingw64-zstd \
                 mingw64-headers mingw64-crt
             if ! x86_64-w64-mingw32-pkg-config --exists libfdt; then
                 FDT_BUILD=/workspace/.tmp/qemu-build/mingw-fdt
@@ -445,6 +458,7 @@ EOF
                 --out-dir=/workspace/.tmp/runtime-windows
             chown -R '"$HOST_UID:$HOST_GID"' /workspace/.tmp/qemu-build /workspace/.tmp/runtime-windows /workspace/.tmp/tmp
         '
+    collect_firmware "$OUT_DIR/share"
     echo "[build-windows] Docker MinGW64 build complete:"
     ls -lh "$OUT_DIR/bin" "$OUT_DIR/share"
 elif [[ "$MODE" == "syntax-check" ]]; then

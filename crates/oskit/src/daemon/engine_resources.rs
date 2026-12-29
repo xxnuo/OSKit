@@ -10,17 +10,20 @@ use std::sync::Arc;
 use base64::Engine as _;
 use bytes::Bytes;
 use oskit_client::{
-    CommitResponse, ContainerConfig, DoctorCheck, DoctorReport, ErrorDetail, ImageInspect,
+    CommitResponse, ContainerConfig, ContainerVncResponse, DoctorCheck, DoctorReport, ErrorDetail,
+    ImageInspect,
     ImageProgress, ImageRootFS, ImageSummary, Ipam, IpamConfig, NetworkConnectRequest,
     NetworkContainer, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest,
-    NetworkInspect, ReclaimRequest, ReclaimResponse, RegistryAuth,
-    RegistryConfig as ApiRegistryConfig, RegistryInsecureRequest, SnapshotPruneResponse,
+    NetworkInspect, ManifestMemberInfo, ManifestPushRequest, ManifestPushResponse, ReclaimRequest,
+    ReclaimResponse, RegistryAuth, RegistryConfig as ApiRegistryConfig, RegistryInsecureRequest,
+    SnapshotPruneResponse,
     SnapshotSummary, StorageStatus, Volume, VolumeCreateRequest, VolumeListResponse,
     VolumePruneResponse, VolumeUsageData, WarmupRequest, WarmupResponse,
 };
 use oskit_image::{
-    BootMode, ImageRef, LocalImportRequest, PackOptions, Platform, PullOptions, RegistryClient,
-    VmImageConfig, apply_instruction_to_config, normalize_arch, normalize_os, parse_oskitfile,
+    BootMode, ImageRef, LocalImportRequest, MEDIA_TYPE_OCI_MANIFEST, OciDescriptor, OciImageIndex,
+    OciPlatform, PackOptions, Platform, PullOptions, RegistryClient, VmImageConfig,
+    apply_instruction_to_config, normalize_arch, normalize_os, parse_oskitfile, sha256_digest,
 };
 use oskit_net::{Ipv4Subnet, NetworkConfig, VmEndpointConfig, format_mac};
 use oskit_store::{
@@ -1324,6 +1327,10 @@ impl OskitEngine {
                 let ireq: LocalImageImportRequest = req.json_body()?;
                 self.handle_import_local(ireq).await
             }
+            ("POST", "/oskit/v1/images/manifest-push") => {
+                let mreq: ManifestPushRequest = req.json_body()?;
+                self.handle_manifest_push(&req, mreq).await
+            }
             ("GET", "/oskit/v1/storage/status") => self.handle_storage_status(),
             ("POST", "/oskit/v1/storage/reclaim") => {
                 let rreq: ReclaimRequest = req.json_body()?;
@@ -1351,9 +1358,41 @@ impl OskitEngine {
                 {
                     return self.handle_snapshot_remove(id);
                 }
+                if let Some(rest) = path.strip_prefix("/oskit/v1/containers/")
+                    && let Some(id) = rest.strip_suffix("/vnc")
+                    && method == "GET"
+                    && !id.is_empty()
+                {
+                    return self.handle_container_vnc(id);
+                }
                 Err(HttpError::not_found(format!("unknown OSKit endpoint: {method} {path}")))
             }
         }
+    }
+
+    fn handle_container_vnc(&self, id_or_name: &str) -> Result<HttpResp, HttpError> {
+        let c = self
+            .state_db
+            .find_container(id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| HttpError::not_found(format!("No such container: {id_or_name}")))?;
+        let spec = c
+            .config
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("io.oskit.vnc"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let active = c.status == "running" || c.status == "paused";
+        let endpoint = if active { c.vnc_endpoint.clone() } else { None };
+        let resp = ContainerVncResponse {
+            container_id: c.id,
+            enabled: endpoint.is_some(),
+            endpoint,
+            spec,
+        };
+        HttpResp::json(200, &resp)
     }
 
     pub async fn warmup_image(&self, wreq: WarmupRequest) -> Result<WarmupResponse, HttpError> {
@@ -1687,6 +1726,128 @@ impl OskitEngine {
                 disk_virtual_size: record.disk_virtual_size,
                 allocated_size: record.allocated_size,
                 warmup_snapshot_id,
+            },
+        )
+    }
+
+    async fn handle_manifest_push(
+        &self,
+        http_req: &HttpReq,
+        mreq: ManifestPushRequest,
+    ) -> Result<HttpResp, HttpError> {
+        if mreq.sources.is_empty() {
+            return Err(HttpError::bad_request(
+                "`sources` must include at least one member image reference",
+            ));
+        }
+        let target_ref = ImageRef::parse(&mreq.target).map_err(|e| {
+            HttpError::bad_request(format!("invalid target index `{}`: {e}", mreq.target))
+        })?;
+        let reg_client =
+            build_registry_client_with_auth(&self.image_db, http_req, &target_ref.registry)?;
+
+        let mut descriptors = Vec::with_capacity(mreq.sources.len());
+        let mut members = Vec::with_capacity(mreq.sources.len());
+
+        for src in &mreq.sources {
+            let src_ref = ImageRef::parse(src).map_err(|e| {
+                HttpError::bad_request(format!("invalid member image `{src}`: {e}"))
+            })?;
+            let rec = self
+                .image_db
+                .inspect(&src_ref.canonical())
+                .or_else(|_| self.image_db.inspect(src))
+                .map_err(|_| HttpError::not_found(format!("No such image: {src}")))?;
+
+            let norm_os = normalize_os(&rec.config.os);
+            let norm_arch = normalize_arch(&rec.config.architecture);
+
+            let remote_member_ref = if src_ref.registry == target_ref.registry
+                && src_ref.repository == target_ref.repository
+            {
+                src_ref.clone()
+            } else {
+                let fallback_tag = format!("{norm_os}-{norm_arch}");
+                let tag = src_ref
+                    .tag
+                    .as_deref()
+                    .filter(|t| Some(*t) != target_ref.tag.as_deref())
+                    .unwrap_or(&fallback_tag)
+                    .to_string();
+                ImageRef {
+                    registry: target_ref.registry.clone(),
+                    repository: target_ref.repository.clone(),
+                    tag: Some(tag),
+                    digest: None,
+                }
+            };
+
+            let manifest_bytes =
+                serde_json::to_vec(&rec.manifest).map_err(|e| HttpError::internal(e.to_string()))?;
+            let size = manifest_bytes.len() as u64;
+            let digest = if mreq.push_members {
+                let push_res = reg_client
+                    .push(&self.image_db, &src_ref, Some(&remote_member_ref))
+                    .await
+                    .map_err(|e| {
+                        HttpError::internal(format!(
+                            "failed pushing member image `{src}` to `{remote_member_ref}`: {e}"
+                        ))
+                    })?;
+                push_res.manifest_digest
+            } else {
+                sha256_digest(&manifest_bytes)
+            };
+
+            let media_type = rec
+                .manifest
+                .media_type
+                .clone()
+                .unwrap_or_else(|| MEDIA_TYPE_OCI_MANIFEST.to_string());
+
+            descriptors.push(OciDescriptor {
+                media_type,
+                digest: digest.clone(),
+                size,
+                annotations: None,
+                platform: Some(OciPlatform {
+                    os: norm_os.clone(),
+                    architecture: norm_arch.clone(),
+                    variant: None,
+                    os_version: None,
+                }),
+            });
+            members.push(ManifestMemberInfo {
+                reference: remote_member_ref.canonical(),
+                digest,
+                size,
+                os: norm_os,
+                architecture: norm_arch,
+            });
+        }
+
+        let index = OciImageIndex::new(descriptors);
+        let index_digest = reg_client
+            .push_index(&target_ref, &index)
+            .await
+            .map_err(|e| HttpError::internal(format!("failed pushing OCI image index: {e}")))?;
+
+        self.emit_event(
+            "image",
+            "push",
+            &target_ref.canonical(),
+            HashMap::from([
+                ("name".to_string(), target_ref.canonical()),
+                ("manifest_digest".to_string(), index_digest.clone()),
+            ]),
+        );
+
+        HttpResp::json(
+            200,
+            &ManifestPushResponse {
+                target: target_ref.canonical(),
+                digest: index_digest,
+                manifests: members,
             },
         )
     }

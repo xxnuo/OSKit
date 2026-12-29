@@ -1,0 +1,800 @@
+//! Automated base-image bootstrap workspace planners for Windows (`amd64` / `arm64`),
+//! macOS `amd64` (QEMU `q35` + OpenCore), and macOS `arm64` (`AppleVzMacDriver`).
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::chunker::SparseWriter;
+use crate::error::{ImageError, Result};
+use crate::fat_seed::{
+    DEFAULT_MIN_DISK_BYTES, FatSeedOptions, FatSeedReport, PartitionScheme, SeedEntry,
+    build_fat32_seed_image, write_bytes_atomic,
+};
+use crate::macrecovery::{
+    ChunklistReport, OpenCoreOpts, generate_macos_agent_launchdaemon_plist,
+    generate_opencore_config_plist, verify_apple_chunklist, xml_escape,
+};
+use crate::reference::normalize_arch;
+
+/// Official Fedora stable `virtio-win.iso` download URL.
+pub const DEFAULT_VIRTIO_WIN_ISO_URL: &str =
+    "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso";
+/// Default sparse base disk size for Windows guests (`64 GiB`).
+pub const DEFAULT_WINDOWS_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Default sparse base disk size for macOS guests (`80 GiB`).
+pub const DEFAULT_MACOS_DISK_BYTES: u64 = 80 * 1024 * 1024 * 1024;
+
+/// Inputs for [`prepare_windows_bootstrap`].
+#[derive(Debug, Clone)]
+pub struct WindowsBootstrapOpts {
+    /// Target architecture (`"amd64"` or `"arm64"`, aliases normalized).
+    pub arch: String,
+    /// Output directory where `base.raw`, templates, and `autounattend-seed.raw` are created.
+    pub work_dir: PathBuf,
+    /// Optional path to the Windows installation ISO.
+    pub install_iso: Option<PathBuf>,
+    /// Optional path to `virtio-win.iso`.
+    pub virtio_win_iso: Option<PathBuf>,
+    /// Optional prebuilt `oskit-agent-windows-{amd64,arm64}.exe` embedded into the seed disk.
+    pub agent_binary: Option<PathBuf>,
+    /// Optional directory containing custom `autounattend.{arch}.xml` / `autounattend.xml` and/or `setup-oskit-agent.ps1`.
+    pub template_dir: Option<PathBuf>,
+    /// Virtual disk size for sparse `base.raw` (`0` uses [`DEFAULT_WINDOWS_DISK_BYTES`]).
+    pub disk_size_bytes: u64,
+    /// FAT32 volume label for `autounattend-seed.raw` (default `"OEMDRV"`).
+    pub volume_label: String,
+    /// Power off the guest gracefully (`shutdown /s /t 5`) once first-logon setup completes.
+    pub shutdown_when_done: bool,
+    /// Administrator password injected into `Autounattend.xml` (default `"oskit"`).
+    pub admin_password: String,
+}
+
+impl WindowsBootstrapOpts {
+    /// Creates default Windows bootstrap options for `arch` and `work_dir`.
+    pub fn new(arch: impl Into<String>, work_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            arch: arch.into(),
+            work_dir: work_dir.into(),
+            install_iso: None,
+            virtio_win_iso: None,
+            agent_binary: None,
+            template_dir: None,
+            disk_size_bytes: DEFAULT_WINDOWS_DISK_BYTES,
+            volume_label: "OEMDRV".to_string(),
+            shutdown_when_done: true,
+            admin_password: "oskit".to_string(),
+        }
+    }
+}
+
+/// Generated Windows unattended bootstrap workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowsBootstrapWorkspace {
+    pub arch: String,
+    pub work_dir: PathBuf,
+    pub base_raw_path: PathBuf,
+    pub disk_size_bytes: u64,
+    pub install_iso: Option<PathBuf>,
+    pub virtio_win_iso: Option<PathBuf>,
+    pub virtio_win_download_url: String,
+    pub agent_binary_included: bool,
+    pub autounattend_path: PathBuf,
+    pub setup_script_path: PathBuf,
+    pub seed_image_path: PathBuf,
+    pub seed_report: FatSeedReport,
+}
+
+/// Inputs for [`prepare_macos_amd64_bootstrap`].
+#[derive(Debug, Clone)]
+pub struct MacosAmd64BootstrapOpts {
+    /// Output directory for `base.raw`, `opencore-esp.raw`, and `oskit-agent-seed.raw`.
+    pub work_dir: PathBuf,
+    /// Virtual disk size for sparse `base.raw` (`0` uses [`DEFAULT_MACOS_DISK_BYTES`]).
+    pub disk_size_bytes: u64,
+    /// Optional path to `BaseSystem.dmg`.
+    pub base_system_dmg: Option<PathBuf>,
+    /// Optional path to `BaseSystem.chunklist`.
+    pub base_system_chunklist: Option<PathBuf>,
+    /// Verify `BaseSystem.dmg` against `BaseSystem.chunklist` when both are provided.
+    pub verify_chunklist: bool,
+    /// OpenCore `config.plist` generation parameters.
+    pub opencore_opts: OpenCoreOpts,
+    /// Optional user-supplied OpenCore tree merged into the generated GPT+ESP image.
+    pub opencore_overlay_dir: Option<PathBuf>,
+    /// Optional prebuilt `oskit-agent` Mach-O (`x86_64`) embedded into `oskit-agent-seed.raw`.
+    pub agent_binary: Option<PathBuf>,
+    /// Target macOS recovery preset label (default `"sequoia"`).
+    pub recovery_preset: Option<String>,
+}
+
+impl MacosAmd64BootstrapOpts {
+    /// Creates default macOS `amd64` bootstrap options for `work_dir`.
+    pub fn new(work_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            work_dir: work_dir.into(),
+            disk_size_bytes: DEFAULT_MACOS_DISK_BYTES,
+            base_system_dmg: None,
+            base_system_chunklist: None,
+            verify_chunklist: true,
+            opencore_opts: OpenCoreOpts::default(),
+            opencore_overlay_dir: None,
+            agent_binary: None,
+            recovery_preset: Some("sequoia".to_string()),
+        }
+    }
+}
+
+/// Generated macOS `amd64` bootstrap workspace (QEMU `q35` + OpenCore GPT+ESP).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacosAmd64BootstrapWorkspace {
+    pub work_dir: PathBuf,
+    pub recovery_preset: String,
+    pub base_raw_path: PathBuf,
+    pub disk_size_bytes: u64,
+    pub opencore_config_path: PathBuf,
+    pub opencore_esp_path: PathBuf,
+    pub opencore_esp_report: FatSeedReport,
+    pub agent_seed_path: PathBuf,
+    pub agent_seed_report: FatSeedReport,
+    pub agent_binary_included: bool,
+    pub base_system_dmg: Option<PathBuf>,
+    pub base_system_chunklist: Option<PathBuf>,
+    pub chunklist_report: Option<ChunklistReport>,
+}
+
+/// Inputs for [`prepare_macos_arm64_bootstrap`].
+#[derive(Debug, Clone)]
+pub struct MacosArm64BootstrapOpts {
+    /// Output directory for `AppleVzMacDriver` bootstrap artifacts.
+    pub work_dir: PathBuf,
+    /// Virtual disk size for sparse `base.raw` (`0` uses [`DEFAULT_MACOS_DISK_BYTES`]).
+    pub disk_size_bytes: u64,
+    /// Optional local Apple Silicon restore `.ipsw` path.
+    pub ipsw_path: Option<PathBuf>,
+    /// Optional prebuilt `oskit-agent` Mach-O (`arm64`) embedded into `oskit-agent-seed.raw`.
+    pub agent_binary: Option<PathBuf>,
+    /// Target macOS release label (default `"sequoia"`).
+    pub recovery_preset: Option<String>,
+}
+
+impl MacosArm64BootstrapOpts {
+    /// Creates default macOS `arm64` bootstrap options for `work_dir`.
+    pub fn new(work_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            work_dir: work_dir.into(),
+            disk_size_bytes: DEFAULT_MACOS_DISK_BYTES,
+            ipsw_path: None,
+            agent_binary: None,
+            recovery_preset: Some("sequoia".to_string()),
+        }
+    }
+}
+
+/// Generated macOS `arm64` bootstrap workspace (`AppleVzMacDriver`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacosArm64BootstrapWorkspace {
+    pub work_dir: PathBuf,
+    pub recovery_preset: String,
+    pub base_raw_path: PathBuf,
+    pub disk_size_bytes: u64,
+    pub auxiliary_img_path: PathBuf,
+    pub hardware_model_path: PathBuf,
+    pub machine_id_path: PathBuf,
+    pub ipsw_path: Option<PathBuf>,
+    pub agent_seed_path: PathBuf,
+    pub agent_seed_report: FatSeedReport,
+    pub agent_binary_included: bool,
+}
+
+/// Streams Fedora's official stable `virtio-win.iso` (or an override URL) to `dest_path`.
+pub async fn download_virtio_win_iso(dest_path: &Path, url: Option<&str>) -> Result<PathBuf> {
+    let target_url = url.unwrap_or(DEFAULT_VIRTIO_WIN_ISO_URL);
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let client = reqwest::Client::new();
+    let resp = client.get(target_url).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ImageError::RegistryHttp {
+            status: status.as_u16(),
+            url: target_url.to_string(),
+            body,
+        });
+    }
+
+    let tmp = dest_path.with_extension(format!("part-{}", Uuid::new_v4()));
+    let mut out = File::create(&tmp)?;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = out.write_all(&chunk) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    }
+    if let Err(e) = out.sync_all() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    drop(out);
+    fs::rename(&tmp, dest_path)?;
+    Ok(dest_path.to_path_buf())
+}
+
+/// Prepares a Windows unattended installation workspace (`base.raw` + `autounattend-seed.raw`).
+pub fn prepare_windows_bootstrap(
+    opts: &WindowsBootstrapOpts,
+) -> Result<WindowsBootstrapWorkspace> {
+    let arch = normalize_arch(&opts.arch);
+    if arch != "amd64" && arch != "arm64" {
+        return Err(ImageError::InvalidPlatform(format!(
+            "windows bootstrap supports amd64/arm64, got '{arch}'"
+        )));
+    }
+    let disk_size_bytes = if opts.disk_size_bytes == 0 {
+        DEFAULT_WINDOWS_DISK_BYTES
+    } else {
+        opts.disk_size_bytes
+    };
+
+    fs::create_dir_all(&opts.work_dir)?;
+    let base_raw_path = opts.work_dir.join("base.raw");
+    SparseWriter::create(&base_raw_path, disk_size_bytes)?.sync_all()?;
+
+    let autounattend_xml = load_or_render_autounattend(&arch, opts)?;
+    let setup_ps1 = load_or_render_windows_setup_script(opts)?;
+
+    let autounattend_path = opts.work_dir.join("Autounattend.xml");
+    let setup_script_path = opts.work_dir.join("setup-oskit-agent.ps1");
+    write_bytes_atomic(&autounattend_path, autounattend_xml.as_bytes())?;
+    write_bytes_atomic(&setup_script_path, setup_ps1.as_bytes())?;
+
+    let mut seed_entries = vec![
+        SeedEntry::bytes("Autounattend.xml", autounattend_xml.into_bytes()),
+        SeedEntry::bytes("setup-oskit-agent.ps1", setup_ps1.into_bytes()),
+    ];
+    let mut agent_binary_included = false;
+    if let Some(agent_path) = &opts.agent_binary {
+        if !agent_path.exists() {
+            return Err(ImageError::ContextPathNotFound(agent_path.clone()));
+        }
+        seed_entries.push(SeedEntry::file("oskit-agent.exe", agent_path.clone()));
+        agent_binary_included = true;
+    }
+
+    let seed_image_path = opts.work_dir.join("autounattend-seed.raw");
+    let seed_opts = FatSeedOptions {
+        scheme: PartitionScheme::SuperfloppyOrMbr,
+        volume_label: opts.volume_label.clone(),
+        min_size_bytes: DEFAULT_MIN_DISK_BYTES,
+        ..Default::default()
+    };
+    let seed_report = build_fat32_seed_image(&seed_image_path, &seed_entries, &seed_opts)?;
+
+    Ok(WindowsBootstrapWorkspace {
+        arch,
+        work_dir: opts.work_dir.clone(),
+        base_raw_path,
+        disk_size_bytes,
+        install_iso: opts.install_iso.clone(),
+        virtio_win_iso: opts.virtio_win_iso.clone(),
+        virtio_win_download_url: DEFAULT_VIRTIO_WIN_ISO_URL.to_string(),
+        agent_binary_included,
+        autounattend_path,
+        setup_script_path,
+        seed_image_path,
+        seed_report,
+    })
+}
+
+/// Prepares a macOS `amd64` bootstrap workspace (`base.raw`, GPT+ESP `opencore-esp.raw`,
+/// and `oskit-agent-seed.raw`).
+pub fn prepare_macos_amd64_bootstrap(
+    opts: &MacosAmd64BootstrapOpts,
+) -> Result<MacosAmd64BootstrapWorkspace> {
+    let disk_size_bytes = if opts.disk_size_bytes == 0 {
+        DEFAULT_MACOS_DISK_BYTES
+    } else {
+        opts.disk_size_bytes
+    };
+    let preset = opts
+        .recovery_preset
+        .clone()
+        .unwrap_or_else(|| "sequoia".to_string());
+
+    let chunklist_report = match (
+        opts.verify_chunklist,
+        &opts.base_system_dmg,
+        &opts.base_system_chunklist,
+    ) {
+        (true, Some(dmg), Some(cl)) => Some(verify_apple_chunklist(dmg, cl)?),
+        _ => None,
+    };
+
+    fs::create_dir_all(&opts.work_dir)?;
+    let base_raw_path = opts.work_dir.join("base.raw");
+    SparseWriter::create(&base_raw_path, disk_size_bytes)?.sync_all()?;
+
+    let mut oc_opts = opts.opencore_opts.clone();
+    let mut overlay_entries = Vec::new();
+    let mut seen_paths = HashSet::new();
+    if let Some(overlay_dir) = &opts.opencore_overlay_dir {
+        if !overlay_dir.is_dir() {
+            return Err(ImageError::ContextPathNotFound(overlay_dir.clone()));
+        }
+        collect_overlay_entries(
+            overlay_dir,
+            overlay_dir,
+            &mut overlay_entries,
+            &mut seen_paths,
+            &mut oc_opts,
+        )?;
+    }
+
+    let config_plist = generate_opencore_config_plist(&oc_opts);
+    let opencore_config_path = opts.work_dir.join("config.plist");
+    write_bytes_atomic(&opencore_config_path, config_plist.as_bytes())?;
+
+    let mut esp_entries = vec![SeedEntry::bytes(
+        "EFI/OC/config.plist",
+        config_plist.into_bytes(),
+    )];
+    let config_key = "efi/oc/config.plist".to_string();
+    for entry in overlay_entries {
+        if entry.path.to_ascii_lowercase() == config_key {
+            continue;
+        }
+        esp_entries.push(entry);
+    }
+
+    let opencore_esp_path = opts.work_dir.join("opencore-esp.raw");
+    let esp_opts = FatSeedOptions {
+        scheme: PartitionScheme::GptEsp,
+        volume_label: "EFI".to_string(),
+        min_size_bytes: DEFAULT_MIN_DISK_BYTES,
+        ..Default::default()
+    };
+    let opencore_esp_report = build_fat32_seed_image(&opencore_esp_path, &esp_entries, &esp_opts)?;
+
+    let agent_seed_path = opts.work_dir.join("oskit-agent-seed.raw");
+    let (agent_seed_report, agent_binary_included) =
+        build_macos_agent_seed(&agent_seed_path, opts.agent_binary.as_deref())?;
+
+    Ok(MacosAmd64BootstrapWorkspace {
+        work_dir: opts.work_dir.clone(),
+        recovery_preset: preset,
+        base_raw_path,
+        disk_size_bytes,
+        opencore_config_path,
+        opencore_esp_path,
+        opencore_esp_report,
+        agent_seed_path,
+        agent_seed_report,
+        agent_binary_included,
+        base_system_dmg: opts.base_system_dmg.clone(),
+        base_system_chunklist: opts.base_system_chunklist.clone(),
+        chunklist_report,
+    })
+}
+
+/// Prepares a macOS `arm64` bootstrap workspace for `AppleVzMacDriver`.
+pub fn prepare_macos_arm64_bootstrap(
+    opts: &MacosArm64BootstrapOpts,
+) -> Result<MacosArm64BootstrapWorkspace> {
+    let disk_size_bytes = if opts.disk_size_bytes == 0 {
+        DEFAULT_MACOS_DISK_BYTES
+    } else {
+        opts.disk_size_bytes
+    };
+    let preset = opts
+        .recovery_preset
+        .clone()
+        .unwrap_or_else(|| "sequoia".to_string());
+
+    fs::create_dir_all(&opts.work_dir)?;
+    let base_raw_path = opts.work_dir.join("base.raw");
+    SparseWriter::create(&base_raw_path, disk_size_bytes)?.sync_all()?;
+
+    let auxiliary_img_path = opts.work_dir.join("auxiliary.img");
+    let hardware_model_path = opts.work_dir.join("hardware_model.bin");
+    let machine_id_path = opts.work_dir.join("machine_id.bin");
+
+    let agent_seed_path = opts.work_dir.join("oskit-agent-seed.raw");
+    let (agent_seed_report, agent_binary_included) =
+        build_macos_agent_seed(&agent_seed_path, opts.agent_binary.as_deref())?;
+
+    Ok(MacosArm64BootstrapWorkspace {
+        work_dir: opts.work_dir.clone(),
+        recovery_preset: preset,
+        base_raw_path,
+        disk_size_bytes,
+        auxiliary_img_path,
+        hardware_model_path,
+        machine_id_path,
+        ipsw_path: opts.ipsw_path.clone(),
+        agent_seed_path,
+        agent_seed_report,
+        agent_binary_included,
+    })
+}
+
+/// Generates the guest-side POSIX installer script embedded in `oskit-agent-seed.raw`.
+pub fn generate_macos_agent_install_script() -> String {
+    r#"#!/bin/sh
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PLIST_SRC="${SCRIPT_DIR}/Library/LaunchDaemons/io.oskit.agent.plist"
+AGENT_SRC="${SCRIPT_DIR}/oskit-agent"
+AGENT_DST="/usr/local/bin/oskit-agent"
+PLIST_DST="/Library/LaunchDaemons/io.oskit.agent.plist"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "install-oskit-agent.sh must run as root" >&2
+    exit 1
+fi
+
+mkdir -p /usr/local/bin /Library/LaunchDaemons
+
+if [ -f "${AGENT_SRC}" ]; then
+    cp "${AGENT_SRC}" "${AGENT_DST}"
+    chmod 0755 "${AGENT_DST}"
+    chown root:wheel "${AGENT_DST}"
+else
+    echo "warning: ${AGENT_SRC} not found; skipping binary copy" >&2
+fi
+
+if [ -f "${PLIST_SRC}" ]; then
+    cp "${PLIST_SRC}" "${PLIST_DST}"
+    chmod 0644 "${PLIST_DST}"
+    chown root:wheel "${PLIST_DST}"
+    if launchctl print system/io.oskit.agent >/dev/null 2>&1; then
+        launchctl bootout system/io.oskit.agent >/dev/null 2>&1 || true
+    fi
+    launchctl bootstrap system "${PLIST_DST}" 2>/dev/null || launchctl load -w "${PLIST_DST}"
+fi
+"#
+    .to_string()
+}
+
+fn build_macos_agent_seed(
+    output_path: &Path,
+    agent_binary: Option<&Path>,
+) -> Result<(FatSeedReport, bool)> {
+    let plist = generate_macos_agent_launchdaemon_plist();
+    let script = generate_macos_agent_install_script();
+    let mut entries = vec![
+        SeedEntry::bytes(
+            "Library/LaunchDaemons/io.oskit.agent.plist",
+            plist.into_bytes(),
+        ),
+        SeedEntry::bytes("install-oskit-agent.sh", script.into_bytes()),
+    ];
+    let mut included = false;
+    if let Some(agent_path) = agent_binary {
+        if !agent_path.exists() {
+            return Err(ImageError::ContextPathNotFound(agent_path.to_path_buf()));
+        }
+        entries.push(SeedEntry::file("oskit-agent", agent_path.to_path_buf()));
+        included = true;
+    }
+
+    let seed_opts = FatSeedOptions {
+        scheme: PartitionScheme::SuperfloppyOrMbr,
+        volume_label: "OSKITSEED".to_string(),
+        min_size_bytes: DEFAULT_MIN_DISK_BYTES,
+        ..Default::default()
+    };
+    let report = build_fat32_seed_image(output_path, &entries, &seed_opts)?;
+    Ok((report, included))
+}
+
+fn collect_overlay_entries(
+    base: &Path,
+    dir: &Path,
+    entries: &mut Vec<SeedEntry>,
+    seen_paths: &mut HashSet<String>,
+    oc_opts: &mut OpenCoreOpts,
+) -> Result<()> {
+    let base_is_efi_dir = base
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("EFI"));
+
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let path = item.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(ImageError::UnsafeArchivePath(path.display().to_string()));
+        }
+        if meta.is_dir() {
+            // Auto-register any injected `.kext` bundle discovered under `EFI/OC/Kexts/`.
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|_| ImageError::UnsafeArchivePath(path.display().to_string()))?;
+            let rel_posix = rel_to_posix(rel, base_is_efi_dir);
+            if rel_posix
+                .to_ascii_lowercase()
+                .starts_with("efi/oc/kexts/")
+                && rel_posix.to_ascii_lowercase().ends_with(".kext")
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && !oc_opts.kexts.iter().any(|k| k.eq_ignore_ascii_case(name))
+            {
+                // Skip nested sub-kexts inside another `.kext/Contents/PlugIns/`.
+                let depth = rel_posix.matches('/').count();
+                if depth == 3 {
+                    oc_opts.kexts.push(name.to_string());
+                }
+            }
+            collect_overlay_entries(base, &path, entries, seen_paths, oc_opts)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|_| ImageError::UnsafeArchivePath(path.display().to_string()))?;
+            let rel_posix = rel_to_posix(rel, base_is_efi_dir);
+            if rel_posix
+                .to_ascii_lowercase()
+                .starts_with("efi/oc/drivers/")
+                && rel_posix.to_ascii_lowercase().ends_with(".efi")
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && !oc_opts
+                    .uefi_drivers
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(name))
+            {
+                oc_opts.uefi_drivers.push(name.to_string());
+            }
+            let key = rel_posix.to_ascii_lowercase();
+            if seen_paths.insert(key) {
+                entries.push(SeedEntry::file(rel_posix, path));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rel_to_posix(rel: &Path, prepend_efi: bool) -> String {
+    let joined = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    if prepend_efi {
+        format!("EFI/{joined}")
+    } else {
+        joined
+    }
+}
+
+fn load_or_render_autounattend(arch: &str, opts: &WindowsBootstrapOpts) -> Result<String> {
+    if let Some(tpl_dir) = &opts.template_dir {
+        let arch_file = tpl_dir.join(format!("autounattend.{arch}.xml"));
+        let generic_file = tpl_dir.join("autounattend.xml");
+        if arch_file.is_file() {
+            return Ok(fs::read_to_string(arch_file)?);
+        }
+        if generic_file.is_file() {
+            return Ok(fs::read_to_string(generic_file)?);
+        }
+    }
+    Ok(render_windows_autounattend_xml(
+        arch,
+        &opts.admin_password,
+        opts.shutdown_when_done,
+    ))
+}
+
+fn load_or_render_windows_setup_script(opts: &WindowsBootstrapOpts) -> Result<String> {
+    if let Some(tpl_dir) = &opts.template_dir {
+        let script_file = tpl_dir.join("setup-oskit-agent.ps1");
+        if script_file.is_file() {
+            return Ok(fs::read_to_string(script_file)?);
+        }
+    }
+    Ok(render_windows_setup_script())
+}
+
+fn render_windows_autounattend_xml(
+    arch: &str,
+    admin_password: &str,
+    shutdown_when_done: bool,
+) -> String {
+    let virtio_arch = if arch == "arm64" { "ARM64" } else { "amd64" };
+    let computer_name = if arch == "arm64" {
+        "oskit-win-arm64"
+    } else {
+        "oskit-win"
+    };
+    let shutdown_switch = if shutdown_when_done {
+        " -ShutdownWhenDone"
+    } else {
+        ""
+    };
+    let pw = xml_escape(admin_password);
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="windowsPE">
+    <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <SetupUILanguage>
+        <UILanguage>en-US</UILanguage>
+      </SetupUILanguage>
+      <InputLocale>en-US</InputLocale>
+      <SystemLocale>en-US</SystemLocale>
+      <UILanguage>en-US</UILanguage>
+      <UserLocale>en-US</UserLocale>
+    </component>
+    <component name="Microsoft-Windows-PnpCustomizationsWinPE" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <DriverPaths>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="1"><Path>E:\viostor\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="2"><Path>E:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="3"><Path>E:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="4"><Path>E:\Balloon\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="5"><Path>F:\virtio\{virtio_arch}</Path></PathAndCredentials>
+      </DriverPaths>
+    </component>
+    <component name="Microsoft-Windows-Setup" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Description>Bypass TPM check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>2</Order><Description>Bypass SecureBoot check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>3</Order><Description>Bypass RAM check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>4</Order><Description>Bypass CPU check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassCPUCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>5</Order><Description>Bypass Storage check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+      </RunSynchronous>
+      <DiskConfiguration>
+        <Disk wcm:action="add">
+          <DiskID>0</DiskID>
+          <WillWipeDisk>true</WillWipeDisk>
+          <CreatePartitions>
+            <CreatePartition wcm:action="add"><Order>1</Order><Type>EFI</Type><Size>260</Size></CreatePartition>
+            <CreatePartition wcm:action="add"><Order>2</Order><Type>MSR</Type><Size>128</Size></CreatePartition>
+            <CreatePartition wcm:action="add"><Order>3</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>
+          </CreatePartitions>
+          <ModifyPartitions>
+            <ModifyPartition wcm:action="add"><Order>1</Order><PartitionID>1</PartitionID><Format>FAT32</Format><Label>System</Label></ModifyPartition>
+            <ModifyPartition wcm:action="add"><Order>2</Order><PartitionID>3</PartitionID><Format>NTFS</Format><Label>Windows</Label><Letter>C</Letter></ModifyPartition>
+          </ModifyPartitions>
+        </Disk>
+      </DiskConfiguration>
+      <ImageInstall>
+        <OSImage>
+          <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>
+          <InstallFrom><MetaData wcm:action="add"><Key>/IMAGE/INDEX</Key><Value>1</Value></MetaData></InstallFrom>
+        </OSImage>
+      </ImageInstall>
+      <UserData>
+        <AcceptEula>true</AcceptEula>
+        <Organization>OSKit</Organization>
+      </UserData>
+    </component>
+  </settings>
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <ComputerName>{computer_name}</ComputerName>
+      <TimeZone>UTC</TimeZone>
+    </component>
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Description>Allow offline local account creation</Description><Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+  </settings>
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+      </OOBE>
+      <UserAccounts>
+        <AdministratorPassword><Value>{pw}</Value><PlainText>true</PlainText></AdministratorPassword>
+      </UserAccounts>
+      <AutoLogon>
+        <Enabled>true</Enabled>
+        <LogonCount>1</LogonCount>
+        <Username>Administrator</Username>
+        <Password><Value>{pw}</Value><PlainText>true</PlainText></Password>
+      </AutoLogon>
+      <FirstLogonCommands>
+        <SynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Description>Configure OSKitAgent and gracefully shut down after first boot</Description>
+          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;foreach ($d in @(&apos;D&apos;,&apos;E&apos;,&apos;F&apos;,&apos;G&apos;)) {{ $p = $d + &apos;:\setup-oskit-agent.ps1&apos;; if (Test-Path $p) {{ &amp; $p{shutdown_switch}; break }} }}&quot;</CommandLine>
+          <RequiresUserInput>false</RequiresUserInput>
+        </SynchronousCommand>
+      </FirstLogonCommands>
+    </component>
+  </settings>
+</unattend>
+"#
+    )
+}
+
+fn render_windows_setup_script() -> String {
+    r#"#Requires -RunAsAdministrator
+param(
+    [string]$AgentSource = "",
+    [string]$InstallDir = "C:\Program Files\OSKit",
+    [switch]$ShutdownWhenDone
+)
+
+$ErrorActionPreference = "Stop"
+New-Item -ItemType Directory -Force -Path $InstallDir, "C:\workspace", "C:\cache\cargo", "C:\cache\rustup" | Out-Null
+
+if ([string]::IsNullOrWhiteSpace($AgentSource)) {
+    foreach ($drive in @("D", "E", "F", "G")) {
+        $candidate = "${drive}:\oskit-agent.exe"
+        if (Test-Path $candidate) {
+            $AgentSource = $candidate
+            break
+        }
+    }
+}
+
+foreach ($drive in @("D", "E", "F", "G")) {
+    $virtioRoot = "${drive}:\"
+    if (Test-Path (Join-Path $virtioRoot "vioserial")) {
+        Get-ChildItem -Path $virtioRoot -Recurse -Filter "*.inf" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "w11" } |
+            ForEach-Object { pnputil.exe /add-driver $_.FullName /install | Out-Null }
+        break
+    }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($AgentSource) -and (Test-Path $AgentSource)) {
+    $agentDest = Join-Path $InstallDir "oskit-agent.exe"
+    Copy-Item -Force $AgentSource $agentDest
+    if (Get-Service -Name "OSKitAgent" -ErrorAction SilentlyContinue) {
+        sc.exe stop OSKitAgent | Out-Null
+        sc.exe delete OSKitAgent | Out-Null
+    }
+    sc.exe create OSKitAgent binPath= "`"$agentDest`"" start= auto DisplayName= "OSKit Guest Control Agent" | Out-Null
+    sc.exe failure OSKitAgent reset= 86400 actions= restart/1000/restart/1000/restart/5000 | Out-Null
+    sc.exe start OSKitAgent | Out-Null
+}
+
+$defenderPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender"
+New-Item -Path $defenderPolicy -Force | Out-Null
+Set-ItemProperty -Path $defenderPolicy -Name "DisableAntiSpyware" -Type DWord -Value 1
+$rtPolicy = Join-Path $defenderPolicy "Real-Time Protection"
+New-Item -Path $rtPolicy -Force | Out-Null
+Set-ItemProperty -Path $rtPolicy -Name "DisableRealtimeMonitoring" -Type DWord -Value 1
+Set-ItemProperty -Path $rtPolicy -Name "DisableBehaviorMonitoring" -Type DWord -Value 1
+Set-ItemProperty -Path $rtPolicy -Name "DisableOnAccessProtection" -Type DWord -Value 1
+Set-ItemProperty -Path $rtPolicy -Name "DisableScanOnRealtimeEnable" -Type DWord -Value 1
+
+foreach ($svc in @("SysMain", "WSearch", "DiagTrack", "dmwappushservice", "wuauserv")) {
+    if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {
+        Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+        Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+    }
+}
+powercfg.exe /hibernate off | Out-Null
+powercfg.exe /setactive SCHEME_MIN | Out-Null
+fsutil.exe behavior set disablelastaccess 1 | Out-Null
+bcdedit.exe /set "{current}" bootstatuspolicy ignoreallfailures | Out-Null
+bcdedit.exe /timeout 0 | Out-Null
+
+if ($ShutdownWhenDone) {
+    shutdown /s /t 5
+}
+"#
+    .to_string()
+}

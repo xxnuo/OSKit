@@ -1,13 +1,23 @@
 //! OSKit OCI chunked VM image distribution, local `images.db` store, and `OSKitfile` builder.
 
+pub mod bootstrap;
 pub mod chunker;
 pub mod error;
+pub mod fat_seed;
 pub mod imagedb;
+pub mod macrecovery;
 pub mod oskitfile;
 pub mod reference;
 pub mod registry;
 pub mod spec;
 
+pub use bootstrap::{
+    DEFAULT_MACOS_DISK_BYTES, DEFAULT_VIRTIO_WIN_ISO_URL, DEFAULT_WINDOWS_DISK_BYTES,
+    MacosAmd64BootstrapOpts, MacosAmd64BootstrapWorkspace, MacosArm64BootstrapOpts,
+    MacosArm64BootstrapWorkspace, WindowsBootstrapOpts, WindowsBootstrapWorkspace,
+    download_virtio_win_iso, generate_macos_agent_install_script, prepare_macos_amd64_bootstrap,
+    prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
+};
 pub use chunker::{
     DEFAULT_CHUNK_SIZE, DEFAULT_PULL_CONCURRENCY, LocalChunkSource, PackOptions, PackedBootLayer,
     PackedChunk, PackedDisk, SparseWriteStats, SparseWriter, StreamChunkWriter,
@@ -16,8 +26,24 @@ pub use chunker::{
     sparse_allocated_bytes, unpack_boot_tar_zstd, unpack_chunks_to_sparse_raw,
 };
 pub use error::{ImageError, Result};
+pub use fat_seed::{
+    DEFAULT_MIN_DISK_BYTES, DEFAULT_PARTITION_LBA_START, EFI_SYSTEM_PARTITION_GUID_LE,
+    FAT32_MAX_CLUSTERS, FAT32_MIN_CLUSTERS, FAT32_RESERVED_SECTORS, Fat32BpbInfo,
+    Fat32DirEntryInfo, FatSeedOptions, FatSeedReport, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE,
+    GPT_META_SECTORS, GPT_SIGNATURE, GptHeaderInfo, PartitionScheme, SECTOR_SIZE, SeedContent,
+    SeedEntry, build_fat32_seed_image, crc32_ieee, inspect_fat32_bpb, list_fat32_dir,
+    read_fat32_file, read_gpt_header,
+};
 pub use imagedb::{
     ImageDb, ImageRecord, LocalImportRequest, PruneReport, RegistryConfig, RemoveReport,
+};
+pub use macrecovery::{
+    CHUNKLIST_ENTRY_SIZE, CHUNKLIST_FILE_VER_V1, CHUNKLIST_HEADER_SIZE, CHUNKLIST_MAGIC,
+    CHUNKLIST_METHOD_SHA256, ChunklistReport, DEFAULT_OSRECOVERY_BASE_URL,
+    INTERNET_RECOVERY_USER_AGENT, MACOS_RECOVERY_PRESETS, MacOsRecoveryPreset, MacRecoveryClient,
+    OpenCoreOpts, RecoveryDownloadReport, RecoveryImageInfo, find_recovery_preset,
+    generate_macos_agent_launchdaemon_plist, generate_opencore_config_plist,
+    parse_recovery_image_response, verify_apple_chunklist,
 };
 pub use oskitfile::{
     BuildPlan, BuildStage, BuildStep, CopySpec, Instruction, OskitFile, ResourceSpec, ShellOrExec,

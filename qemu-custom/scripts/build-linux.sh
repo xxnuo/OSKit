@@ -105,6 +105,10 @@ collect_firmware() {
             cp "$QEMU_SRC/pc-bios/$blob" "$share_dir/$blob"
         fi
     done
+    if [[ -d "$QEMU_SRC/pc-bios/keymaps" ]]; then
+        rm -rf "$share_dir/keymaps"
+        cp -r "$QEMU_SRC/pc-bios/keymaps" "$share_dir/keymaps"
+    fi
     if [[ -f "$share_dir/qboot.rom" ]]; then
         ln -sf qboot.rom "$share_dir/qboot"
     fi

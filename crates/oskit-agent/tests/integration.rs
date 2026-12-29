@@ -372,7 +372,7 @@ fn loopback_unix_socket_full_protocol() {
 
 #[test]
 fn loopback_tcp_hello_ping_exec() {
-    let tmp = TempDirGuard::new("tcp");
+    let _tmp = TempDirGuard::new("tcp");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let mut child = spawn_agent_tcp(&addr);

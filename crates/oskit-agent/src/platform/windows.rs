@@ -1,23 +1,35 @@
+use std::fs;
 use std::io::{self, Read, Write};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use oskit_proto::{
-    ExecStartRequest, HelloResponse, InitInstanceRequest, InitInstanceResponse,
-    PrepareSnapshotResponse, SyncFsResponse, TrimFsRequest, TrimFsResponse, CAP_ARCHIVE, CAP_PTY,
-    CAP_SNAPSHOT_INIT, PROTOCOL_VERSION,
+    ExecStartRequest, HelloResponse, InitInstanceRequest, InitInstanceResponse, MountSpec,
+    NetConfig, PrepareSnapshotResponse, SyncFsResponse, TrimFsRequest, TrimFsResponse,
+    CAP_ARCHIVE, CAP_OSKIT_FS, CAP_PTY, CAP_SNAPSHOT_INIT, CAP_TRIM, PROTOCOL_VERSION,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_BROKEN_PIPE,
-    ERROR_PIPE_NOT_CONNECTED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, NO_ERROR,
-    WAIT_OBJECT_0,
+    CloseHandle, GetLastError, SetHandleInformation, ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, NO_ERROR,
+    SYSTEMTIME, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FlushFileBuffers, GetDriveTypeW, GetLogicalDrives, ReadFile,
+    SetVolumeMountPointW, WriteFile, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject, TerminateJobObject,
@@ -34,7 +46,7 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::SystemInformation::{
     ComputerNameDnsHostname, GetComputerNameExW, GlobalMemoryStatusEx, SetComputerNameExW,
-    MEMORYSTATUSEX,
+    SetSystemTime, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
@@ -48,6 +60,7 @@ use super::{ProcessWaiter, PtyControl, SignalControl, SpawnedProcess};
 use crate::{run_agent_loop, Config};
 
 const SERVICE_NAME: &str = "OSKitAgent";
+const DRIVE_FIXED: u32 = 3;
 
 struct HandleGuard(HANDLE);
 
@@ -148,10 +161,542 @@ pub(super) fn impl_guest_info() -> HelloResponse {
         cpu_cores,
         ram_bytes: query_ram_bytes(),
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
-        capabilities: CAP_PTY | CAP_ARCHIVE | CAP_SNAPSHOT_INIT,
+        capabilities: CAP_PTY | CAP_ARCHIVE | CAP_SNAPSHOT_INIT | CAP_TRIM | CAP_OSKIT_FS,
         pid: std::process::id(),
         hostname: read_hostname(),
     }
+}
+
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn run_powershell(script: &str) -> Result<String, String> {
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("powershell spawn failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!(
+            "powershell failed ({:?}): {}",
+            out.status.code(),
+            if stderr.is_empty() { stdout } else { stderr }
+        ))
+    }
+}
+
+fn run_tool(prog: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(prog)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("{prog} spawn failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!(
+            "{prog} {:?} failed ({:?}): {}",
+            args,
+            out.status.code(),
+            if stderr.is_empty() { stdout } else { stderr }
+        ))
+    }
+}
+
+fn unix_ns_to_systemtime(unix_time_ns: u64) -> SYSTEMTIME {
+    let total_secs = unix_time_ns / 1_000_000_000;
+    let millis = ((unix_time_ns % 1_000_000_000) / 1_000_000) as u16;
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = (secs_of_day / 3600) as u16;
+    let minute = ((secs_of_day % 3600) / 60) as u16;
+    let second = (secs_of_day % 60) as u16;
+    // Howard Hinnant civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    // 1970-01-01 was Thursday (4, with Sunday = 0).
+    let dow = ((days + 4).rem_euclid(7)) as u16;
+    SYSTEMTIME {
+        wYear: year as u16,
+        wMonth: m as u16,
+        wDayOfWeek: dow,
+        wDay: d as u16,
+        wHour: hour,
+        wMinute: minute,
+        wSecond: second,
+        wMilliseconds: millis,
+    }
+}
+
+fn set_system_clock_utc(unix_time_ns: u64, warnings: &mut Vec<String>) -> bool {
+    let st = unix_ns_to_systemtime(unix_time_ns);
+    if unsafe { SetSystemTime(&st) } != 0 {
+        true
+    } else {
+        warnings.push(format!(
+            "SetSystemTime failed: {}",
+            io::Error::last_os_error()
+        ));
+        false
+    }
+}
+
+fn parse_ipv4_cidr(cidr: &str) -> Result<(String, String), String> {
+    let trimmed = cidr.trim();
+    let (ip_str, prefix_len) = match trimmed.split_once('/') {
+        Some((ip, p)) => {
+            let len: u32 = p
+                .parse()
+                .map_err(|e| format!("invalid CIDR prefix '{p}' in '{cidr}': {e}"))?;
+            if len > 32 {
+                return Err(format!("IPv4 CIDR prefix out of range: {len}"));
+            }
+            (ip.trim(), len)
+        }
+        None => (trimmed, 24),
+    };
+    let octets: Vec<u8> = ip_str
+        .split('.')
+        .map(|s| s.parse::<u8>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid IPv4 address '{ip_str}': {e}"))?;
+    if octets.len() != 4 {
+        return Err(format!("invalid IPv4 address '{ip_str}'"));
+    }
+    let mask_u32: u32 = if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    };
+    let m = mask_u32.to_be_bytes();
+    Ok((
+        format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]),
+        format!("{}.{}.{}.{}", m[0], m[1], m[2], m[3]),
+    ))
+}
+
+fn detect_primary_adapter(requested: Option<&str>) -> Result<String, String> {
+    let script = if let Some(req) = requested.filter(|s| !s.is_empty()) {
+        let q = ps_quote(req);
+        format!(
+            "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.Name -eq {q} -or $_.InterfaceDescription -like ('*' + {q} + '*') }} | Select-Object -First 1; \
+             if ($a) {{ $a.Name }}"
+        )
+    } else {
+        "$all = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -notmatch 'Loopback' -and $_.Status -ne 'Disabled' }; \
+         $a = $all | Where-Object { $_.InterfaceDescription -match 'VirtIO|Red Hat|NetKVM' } | Select-Object -First 1; \
+         if (-not $a) { $a = $all | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -match '802.3|Unspecified' } | Select-Object -First 1 }; \
+         if (-not $a) { $a = $all | Select-Object -First 1 }; \
+         if ($a) { $a.Name }"
+            .to_string()
+    };
+    let name = run_powershell(&script)?;
+    if name.is_empty() {
+        Err("no matching network adapter found".into())
+    } else {
+        Ok(name)
+    }
+}
+
+fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
+    let alias = match detect_primary_adapter(net.iface.as_deref()) {
+        Ok(a) => a,
+        Err(e) => {
+            warnings.push(e);
+            return false;
+        }
+    };
+    let mut ok = true;
+
+    if let Some(ref mac) = net.mac {
+        let mac_hex: String = mac
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if mac_hex.len() == 12 {
+            let script = format!(
+                "$name = {name}; $mac = {mac}; \
+                 $set = $false; \
+                 try {{ Set-NetAdapterAdvancedProperty -Name $name -RegistryKeyword 'NetworkAddress' -RegistryValue $mac -NoRestart -ErrorAction Stop; $set = $true }} catch {{}}; \
+                 if (-not $set) {{ Set-NetAdapter -Name $name -MacAddress $mac -Confirm:$false -ErrorAction Stop }}; \
+                 Restart-NetAdapter -Name $name -Confirm:$false -ErrorAction Stop",
+                name = ps_quote(&alias),
+                mac = ps_quote(&mac_hex)
+            );
+            if let Err(e) = run_powershell(&script) {
+                warnings.push(format!("set MAC on {alias} failed: {e}"));
+                ok = false;
+            } else {
+                thread::sleep(Duration::from_millis(800));
+            }
+        } else {
+            warnings.push(format!("invalid MAC address '{mac}'"));
+            ok = false;
+        }
+    }
+
+    if let Some(mtu) = net.mtu {
+        let name_arg = format!("name={alias}");
+        let mtu_arg = format!("mtu={mtu}");
+        if let Err(e) = run_tool(
+            "netsh.exe",
+            &[
+                "interface",
+                "ipv4",
+                "set",
+                "subinterface",
+                &alias,
+                &mtu_arg,
+                "store=persistent",
+            ],
+        ) {
+            // Fallback with explicit name= syntax across locales.
+            if let Err(e2) = run_tool(
+                "netsh.exe",
+                &[
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "subinterface",
+                    &name_arg,
+                    &mtu_arg,
+                    "store=persistent",
+                ],
+            ) {
+                warnings.push(format!("set MTU failed: {e}; {e2}"));
+                ok = false;
+            }
+        }
+    }
+
+    if let Some(ref ip_cidr) = net.ip_cidr {
+        match parse_ipv4_cidr(ip_cidr) {
+            Ok((ip, mask)) => {
+                let name_arg = format!("name={alias}");
+                let addr_arg = format!("address={ip}");
+                let mask_arg = format!("mask={mask}");
+                let mut args = vec![
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "address",
+                    &name_arg,
+                    "source=static",
+                    &addr_arg,
+                    &mask_arg,
+                ];
+                let gw_arg;
+                if let Some(ref gw) = net.gateway {
+                    gw_arg = format!("gateway={gw}");
+                    args.push(&gw_arg);
+                    args.push("gwmetric=1");
+                }
+                if let Err(e) = run_tool("netsh.exe", &args) {
+                    warnings.push(format!("set static IPv4 on {alias} failed: {e}"));
+                    ok = false;
+                }
+            }
+            Err(e) => {
+                warnings.push(e);
+                ok = false;
+            }
+        }
+    } else if let Some(ref gw) = net.gateway {
+        let script = format!(
+            "Remove-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceAlias {a} -Confirm:$false -ErrorAction SilentlyContinue; \
+             New-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceAlias {a} -NextHop {gw} -ErrorAction Stop",
+            a = ps_quote(&alias),
+            gw = ps_quote(gw),
+        );
+        if let Err(e) = run_powershell(&script) {
+            warnings.push(format!("set default gateway on {alias} failed: {e}"));
+            ok = false;
+        }
+    }
+
+    if !net.dns.is_empty() {
+        let name_arg = format!("name={alias}");
+        let dns0 = format!("address={}", net.dns[0]);
+        if let Err(e) = run_tool(
+            "netsh.exe",
+            &[
+                "interface",
+                "ipv4",
+                "set",
+                "dnsservers",
+                &name_arg,
+                "source=static",
+                &dns0,
+                "register=primary",
+                "validate=no",
+            ],
+        ) {
+            warnings.push(format!("set DNS on {alias} failed: {e}"));
+            ok = false;
+        }
+        for (idx, dns) in net.dns.iter().enumerate().skip(1) {
+            let addr_arg = format!("address={dns}");
+            let idx_arg = format!("index={}", idx + 1);
+            if let Err(e) = run_tool(
+                "netsh.exe",
+                &[
+                    "interface",
+                    "ipv4",
+                    "add",
+                    "dnsservers",
+                    &name_arg,
+                    &addr_arg,
+                    &idx_arg,
+                    "validate=no",
+                ],
+            ) {
+                warnings.push(format!("add DNS {dns} on {alias} failed: {e}"));
+                ok = false;
+            }
+        }
+        let _ = run_tool("ipconfig.exe", &["/flushdns"]);
+    }
+
+    ok
+}
+
+fn read_physical_drive_serial(disk_num: u32) -> Option<String> {
+    let path = format!("\\\\.\\PhysicalDrive{disk_num}");
+    let wide = to_wide(&path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let _guard = HandleGuard(handle);
+
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut out_buf = [0u8; 4096];
+    let mut bytes_returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            out_buf.as_mut_ptr().cast(),
+            out_buf.len() as u32,
+            &mut bytes_returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (bytes_returned as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return None;
+    }
+    let desc = unsafe { ptr::read_unaligned(out_buf.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()) };
+    let off = desc.SerialNumberOffset as usize;
+    if off == 0 || off >= bytes_returned as usize {
+        return None;
+    }
+    let tail = &out_buf[off..bytes_returned as usize];
+    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    let serial = String::from_utf8_lossy(&tail[..end]).trim().to_string();
+    (!serial.is_empty()).then_some(serial)
+}
+
+fn parse_disk_number_hint(s: &str) -> Option<u32> {
+    let lower = s.trim().to_ascii_lowercase();
+    if let Ok(n) = lower.parse::<u32>() {
+        return Some(n);
+    }
+    for prefix in ["\\\\.\\physicaldrive", "physicaldrive", "disk"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if let Ok(n) = rest.trim().parse::<u32>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_windows_disk_number(spec: &MountSpec) -> Result<u32, String> {
+    if let Some(ref serial) = spec.serial {
+        let want = serial.trim();
+        for disk_num in 0..32u32 {
+            if let Some(found) = read_physical_drive_serial(disk_num) {
+                if found.eq_ignore_ascii_case(want) {
+                    return Ok(disk_num);
+                }
+            }
+        }
+        let script = format!(
+            "$s = {want}; \
+             $d = Get-Disk | Where-Object {{ $_.SerialNumber -and ($_.SerialNumber.Trim() -ieq $s -or $_.SerialNumber.Trim() -ilike ('*' + $s + '*')) }} | Select-Object -First 1; \
+             if ($d) {{ $d.Number }}",
+            want = ps_quote(want)
+        );
+        if let Ok(out) = run_powershell(&script) {
+            if let Ok(n) = out.trim().parse::<u32>() {
+                return Ok(n);
+            }
+        }
+    }
+    if let Some(ref dev) = spec.device {
+        if let Some(n) = parse_disk_number_hint(dev) {
+            return Ok(n);
+        }
+    }
+    if let Some(ref label) = spec.label {
+        let script = format!(
+            "$v = Get-Volume -FileSystemLabel {lbl} -ErrorAction SilentlyContinue | Select-Object -First 1; \
+             if ($v) {{ $p = Get-Partition -Volume $v -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) {{ $p.DiskNumber }} }}",
+            lbl = ps_quote(label)
+        );
+        if let Ok(out) = run_powershell(&script) {
+            if let Ok(n) = out.trim().parse::<u32>() {
+                return Ok(n);
+            }
+        }
+    }
+    Err("could not resolve target Windows disk number".into())
+}
+
+fn parse_drive_letter(target: &str) -> Option<char> {
+    let t = target.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() == 1 && bytes[0].is_ascii_alphabetic() {
+        return Some((bytes[0] as char).to_ascii_uppercase());
+    }
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some((bytes[0] as char).to_ascii_uppercase());
+    }
+    if bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return Some((bytes[0] as char).to_ascii_uppercase());
+    }
+    None
+}
+
+fn mount_volume(spec: &MountSpec) -> Result<String, String> {
+    let disk_num = resolve_windows_disk_number(spec)?;
+    let fs_name = match spec.fs_type.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("refs") => "ReFS",
+        Some("exfat") => "exFAT",
+        Some("fat32") | Some("vfat") => "FAT32",
+        _ => "NTFS",
+    };
+    let label = spec.label.as_deref().unwrap_or("");
+    let ro_bool = if spec.read_only { "$true" } else { "$false" };
+    let drive_letter = parse_drive_letter(&spec.target);
+
+    let norm_dir = spec.target.replace('/', "\\");
+    if drive_letter.is_none() {
+        fs::create_dir_all(&norm_dir)
+            .map_err(|e| format!("mkdir {} failed: {e}", norm_dir))?;
+    }
+
+    // Bring disk online, reconcile readonly flag, initialize RAW blank disks when writable.
+    let init_script = format!(
+        "$disk = Get-Disk -Number {disk_num} -ErrorAction Stop; \
+         if ($disk.IsOffline) {{ Set-Disk -Number {disk_num} -IsOffline $false -ErrorAction Stop }}; \
+         if (-not {ro_bool} -and $disk.IsReadOnly) {{ Set-Disk -Number {disk_num} -IsReadOnly $false -ErrorAction Stop }}; \
+         $disk = Get-Disk -Number {disk_num} -ErrorAction Stop; \
+         if ($disk.PartitionStyle -eq 'RAW') {{ \
+           if ({ro_bool}) {{ throw 'cannot mount uninitialized RAW disk read-only' }}; \
+           Initialize-Disk -Number {disk_num} -PartitionStyle GPT -ErrorAction Stop | Out-Null; \
+           $part = New-Partition -DiskNumber {disk_num} -UseMaximumSize -ErrorAction Stop; \
+           $fmtParams = @{{ Partition = $part; FileSystem = {fs}; Confirm = $false; ErrorAction = 'Stop' }}; \
+           if ({lbl} -ne '') {{ $fmtParams['NewFileSystemLabel'] = {lbl} }}; \
+           Format-Volume @fmtParams | Out-Null; \
+         }}; \
+         $part = Get-Partition -DiskNumber {disk_num} -ErrorAction Stop | Where-Object {{ $_.Type -notin @('Reserved','System','Unknown') }} | Sort-Object Size -Descending | Select-Object -First 1; \
+         if (-not $part) {{ $part = Get-Partition -DiskNumber {disk_num} -ErrorAction Stop | Sort-Object Size -Descending | Select-Object -First 1 }}; \
+         if (-not $part) {{ throw 'no usable partition on disk' }}; \
+         if ({ro_bool}) {{ Set-Disk -Number {disk_num} -IsReadOnly $true -ErrorAction Stop }}; \
+         $vol = Get-Volume -Partition $part -ErrorAction SilentlyContinue; \
+         Write-Output ($part.PartitionNumber.ToString() + '|' + $(if ($vol) {{ $vol.Path }} else {{ '' }}))",
+        disk_num = disk_num,
+        ro_bool = ro_bool,
+        fs = ps_quote(fs_name),
+        lbl = ps_quote(label),
+    );
+    let info = run_powershell(&init_script)?;
+    let (part_num_str, vol_guid_path) = info.split_once('|').unwrap_or((info.as_str(), ""));
+    let part_num: u32 = part_num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid partition number output: '{info}'"))?;
+    let vol_guid = vol_guid_path.trim();
+
+    if let Some(letter) = drive_letter {
+        let assign_script = format!(
+            "$p = Get-Partition -DiskNumber {disk_num} -PartitionNumber {part_num} -ErrorAction Stop; \
+             if ($p.DriveLetter -ne '{letter}') {{ \
+               Set-Partition -DiskNumber {disk_num} -PartitionNumber {part_num} -NewDriveLetter '{letter}' -ErrorAction Stop \
+             }}"
+        );
+        run_powershell(&assign_script)?;
+    } else {
+        let mount_path = if norm_dir.ends_with('\\') {
+            norm_dir.clone()
+        } else {
+            format!("{norm_dir}\\")
+        };
+        let access_script = format!(
+            "Add-PartitionAccessPath -DiskNumber {disk_num} -PartitionNumber {part_num} -AccessPath {mp} -ErrorAction Stop",
+            mp = ps_quote(&norm_dir)
+        );
+        if let Err(ps_err) = run_powershell(&access_script) {
+            if !vol_guid.is_empty() {
+                let mp_w = to_wide(&mount_path);
+                let vol_w = to_wide(vol_guid);
+                if unsafe { SetVolumeMountPointW(mp_w.as_ptr(), vol_w.as_ptr()) } == 0 {
+                    return Err(format!(
+                        "Add-PartitionAccessPath failed ({ps_err}); SetVolumeMountPointW failed ({})",
+                        io::Error::last_os_error()
+                    ));
+                }
+            } else {
+                return Err(ps_err);
+            }
+        }
+    }
+
+    Ok(format!("PhysicalDrive{disk_num}"))
 }
 
 pub(super) fn impl_init_instance(req: &InitInstanceRequest) -> InitInstanceResponse {
@@ -159,6 +704,9 @@ pub(super) fn impl_init_instance(req: &InitInstanceRequest) -> InitInstanceRespo
         entropy_injected: true, // Windows CNG draws from kernel pool continuously
         ..Default::default()
     };
+    if let Some(ns) = req.unix_time_ns {
+        resp.clock_set = set_system_clock_utc(ns, &mut resp.warnings);
+    }
     if let Some(ref host) = req.hostname {
         let wide = to_wide(host);
         if unsafe { SetComputerNameExW(ComputerNameDnsHostname, wide.as_ptr()) } != 0 {
@@ -170,13 +718,14 @@ pub(super) fn impl_init_instance(req: &InitInstanceRequest) -> InitInstanceRespo
             ));
         }
     }
-    if req.network.is_some() {
-        resp.warnings
-            .push("network reconfiguration not implemented on Windows yet".into());
+    if let Some(ref net) = req.network {
+        resp.network_configured = configure_network(net, &mut resp.warnings);
     }
-    if !req.mounts.is_empty() {
-        resp.warnings
-            .push("volume mount specification not implemented on Windows yet".into());
+    for m in &req.mounts {
+        match mount_volume(m) {
+            Ok(dev) => resp.mounted.push(format!("{dev} -> {}", m.target)),
+            Err(e) => resp.warnings.push(format!("mount {} failed: {e}", m.target)),
+        }
     }
     resp
 }
@@ -530,24 +1079,125 @@ pub(super) fn impl_spawn_exec(
     }
 }
 
+fn fixed_drive_letters() -> Vec<char> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut letters = Vec::new();
+    for idx in 0..26u32 {
+        if (mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + idx as u8) as char;
+        let root_w = to_wide(&format!("{letter}:\\"));
+        if unsafe { GetDriveTypeW(root_w.as_ptr()) } == DRIVE_FIXED {
+            letters.push(letter);
+        }
+    }
+    letters
+}
+
+fn flush_fixed_volumes() -> (usize, Vec<String>) {
+    let mut flushed = 0usize;
+    let mut notes = Vec::new();
+    for letter in fixed_drive_letters() {
+        let vol_path = format!("\\\\.\\{letter}:");
+        let wide = to_wide(&vol_path);
+        let mut handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+        }
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            notes.push(format!("{letter}: open failed ({})", io::Error::last_os_error()));
+            continue;
+        }
+        let ok = unsafe { FlushFileBuffers(handle) };
+        unsafe { CloseHandle(handle) };
+        if ok != 0 {
+            flushed += 1;
+            notes.push(format!("{letter}: flushed"));
+        } else {
+            notes.push(format!(
+                "{letter}: FlushFileBuffers failed ({})",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    (flushed, notes)
+}
+
 pub(super) fn impl_sync_fs() -> SyncFsResponse {
+    let (flushed, notes) = flush_fixed_volumes();
     SyncFsResponse {
-        synced: true,
-        note: Some("windows write-through requested".into()),
+        synced: flushed > 0 || notes.is_empty(),
+        note: Some(notes.join("; ")),
     }
 }
 
-pub(super) fn impl_trim_fs(_req: &TrimFsRequest) -> TrimFsResponse {
+pub(super) fn impl_trim_fs(req: &TrimFsRequest) -> TrimFsResponse {
+    let letters: Vec<char> = if req.paths.is_empty() {
+        fixed_drive_letters()
+    } else {
+        let mut out = Vec::new();
+        for p in &req.paths {
+            let trimmed = p.trim();
+            if let Some(ch) = trimmed.chars().next() {
+                if ch.is_ascii_alphabetic() {
+                    let up = ch.to_ascii_uppercase();
+                    if !out.contains(&up) {
+                        out.push(up);
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let mut details = Vec::new();
+    for letter in letters {
+        let script = format!("Optimize-Volume -DriveLetter {letter} -ReTrim -Verbose 4>&1 | Out-String");
+        match run_powershell(&script) {
+            Ok(out) => {
+                let summary = out
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                details.push(format!("{letter}: {}", if summary.is_empty() { "retrimmed" } else { &summary }));
+            }
+            Err(e) => details.push(format!("{letter}: {e}")),
+        }
+    }
     TrimFsResponse {
         trimmed_bytes: 0,
-        details: vec!["trim not supported on Windows agent".into()],
+        details,
     }
 }
 
 pub(super) fn impl_prepare_snapshot() -> PrepareSnapshotResponse {
+    let (flushed, notes) = flush_fixed_volumes();
     PrepareSnapshotResponse {
-        synced: true,
-        note: Some("windows snapshot quiesce complete".into()),
+        synced: flushed > 0 || notes.is_empty(),
+        note: Some(format!("windows snapshot flush complete ({})", notes.join("; "))),
     }
 }
 

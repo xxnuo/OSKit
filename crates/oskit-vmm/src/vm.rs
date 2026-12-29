@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oskit_net::NetBackendAttachment;
-use oskit_proto::{DEFAULT_VSOCK_PORT, InitInstanceRequest, NetConfig};
+use oskit_proto::{DEFAULT_VSOCK_PORT, GuestBindMountSpec, InitInstanceRequest, MountSpec, NetConfig};
 use oskit_store::{
     BindMountSpec, BindMountTransport, DiskAttachment, HostFsServer, OverlayStrategy,
-    RootDiskManager, RootDiskPrepareOpts, VhostUserFsDescriptor, allocated_bytes, unseal_writable,
+    RootDiskManager, RootDiskPrepareOpts, VhostUserFsDaemon, VhostUserFsDescriptor,
+    allocated_bytes, create_sparse_raw, unseal_writable,
 };
 use serde::{Deserialize, Serialize};
 use tokio::process::Child;
@@ -18,7 +19,7 @@ use tracing::{debug, info};
 use crate::agent_client::AgentClient;
 use crate::args::{
     AgentSerialEndpoint, BootConfig, MemoryBackendMode, QemuCommandBuilder, QmpEndpoint,
-    SerialConsole, StorageLayout,
+    SerialConsole, StorageLayout, VncConfig,
 };
 use crate::binary::{HostCapabilitiesReport, QemuRuntimePaths, probe_host_capabilities};
 use crate::error::{VmmError, VmmResult};
@@ -27,8 +28,9 @@ use crate::qmp::QmpClient;
 use crate::snapshot::{
     AttachedVolumeSpec, RestoreSnapshotRequest, RestoreTimings, SnapshotKey, SnapshotManager,
     SnapshotMetadata, WarmupSnapshotRequest, allocate_agent_serial_endpoint,
-    allocate_qmp_endpoint, connect_agent_with_child_check, connect_qmp_with_child_check,
-    format_failure_logs, generate_entropy_seed, now_unix_nanos, spawn_qemu_process,
+    allocate_qmp_endpoint, cleanup_short_instance_sockets, connect_agent_with_child_check,
+    connect_qmp_with_child_check, format_failure_logs, generate_entropy_seed, now_unix_nanos,
+    spawn_qemu_process,
 };
 use crate::vz_macos::{AppleVzConfig, AppleVzMacDriver, VmmBackendKind};
 
@@ -92,6 +94,7 @@ pub struct VmSpec {
     pub env: Vec<(String, String)>,
     pub vsock_cid: Option<u32>,
     pub start_paused: bool,
+    pub vnc: Option<VncConfig>,
     pub wait_for_agent: bool,
     pub auto_warmup_on_miss: bool,
     pub agent_timeout: Duration,
@@ -124,6 +127,7 @@ impl VmSpec {
             env: Vec::new(),
             vsock_cid: None,
             start_paused: false,
+            vnc: None,
             wait_for_agent: true,
             auto_warmup_on_miss: false,
             agent_timeout: Duration::from_secs(60),
@@ -167,6 +171,7 @@ pub struct VmMetrics {
     pub boot_duration_ms: u64,
     pub restore_timings: Option<RestoreTimings>,
     pub uptime_ms: u64,
+    pub vnc_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +313,7 @@ impl VmManager {
 
             // Dead or crashed VM: clean stale sockets, PID/lock files, and ephemeral instance dirs.
             let ephemeral = record.as_ref().is_some_and(|r| r.ephemeral);
+            cleanup_short_instance_sockets(&dir);
             if ephemeral {
                 report.reclaimed_bytes = report
                     .reclaimed_bytes
@@ -325,7 +331,11 @@ impl VmManager {
                 if let Ok(rd) = fs::read_dir(&dir) {
                     for item in rd.flatten() {
                         let name = item.file_name().to_string_lossy().into_owned();
-                        if name.ends_with(".lock") && fs::remove_file(item.path()).is_ok() {
+                        if (name.ends_with(".lock")
+                            || (name.starts_with("vfs-") && name.ends_with(".sock"))
+                            || name == "cold-ram.bin")
+                            && fs::remove_file(item.path()).is_ok()
+                        {
                             report.removed_locks_and_sockets += 1;
                         }
                     }
@@ -389,6 +399,21 @@ impl VmManager {
         if plan.uses_apple_vz() {
             return self.boot_apple_vz(spec, plan, BootKind::Cold).await;
         }
+        // VNC attaches display + USB HID devices absent from headless SharedRam templates,
+        // and `vhost-user-fs` requires PCI attachment with `share=on` guest RAM (`memfd`/file).
+        let has_vhost_fs = spec
+            .bind_mounts
+            .iter()
+            .any(|m| m.spec.transport == BindMountTransport::VhostUserFs);
+        if spec.vnc.is_some() || has_vhost_fs {
+            info!(
+                vm_id = %spec.vm_id,
+                vnc = spec.vnc.is_some(),
+                vhost_user_fs = has_vhost_fs,
+                "cold-only device topology requested; booting cold to preserve headless SharedRam snapshot"
+            );
+            return self.boot_cold_with_kind(spec, BootKind::Cold).await;
+        }
 
         let key = self.snapshot_key_for(&spec)?;
         if self.snapshots.inspect_snapshot(&key)?.is_none() {
@@ -416,6 +441,7 @@ impl VmManager {
             .clone();
         let instance_dir = self.instances_dir.join(&spec.vm_id);
         let (fs_servers, vhost_user_fs) = split_bind_mounts(&spec.bind_mounts);
+        let guest_binds = guest_bind_mounts(&spec.bind_mounts);
 
         let t0 = Instant::now();
         let bundle = self
@@ -432,6 +458,7 @@ impl VmManager {
                 root_disk_size_bytes: spec.root_disk_size_bytes,
                 overlay_strategy: spec.overlay_strategy,
                 volumes: spec.volumes.clone(),
+                bind_mounts: guest_binds,
                 fs_servers,
                 vhost_user_fs,
                 networks: spec.networks.clone(),
@@ -469,6 +496,7 @@ impl VmManager {
             restore_timings: Some(bundle.timings),
             started_at: Instant::now(),
             state: VmState::Running,
+            vnc_endpoint: None,
             inner: RunningBackend::Qemu(Box::new(QemuRunningState {
                 child: Some(bundle.child),
                 qmp: Some(bundle.qmp),
@@ -477,6 +505,7 @@ impl VmManager {
                 agent_endpoint: bundle.agent_endpoint,
                 serial_log: bundle.serial_log,
                 stderr_log: bundle.stderr_log,
+                vhost_daemons: Vec::new(),
             })),
             cleaned: false,
         })
@@ -516,12 +545,68 @@ impl VmManager {
         let agent_ep = allocate_agent_serial_endpoint(&instance_dir)?;
         let serial_log = instance_dir.join("serial.log");
         let stderr_log = instance_dir.join("stderr.log");
-        let (fs_servers, vhost_user_fs) = split_bind_mounts(&spec.bind_mounts);
+        let (fs_servers, vhost_specs, vhost_guest_mounts) =
+            prepare_cold_bind_mounts(&spec.bind_mounts, &instance_dir, &self.instances_dir)?;
+
+        let vhost_user_fs: Vec<VhostUserFsDescriptor> =
+            vhost_specs.iter().map(|(desc, _)| desc.clone()).collect();
+        let mut vhost_daemons: Vec<VhostUserFsDaemon> = Vec::with_capacity(vhost_specs.len());
+        for (desc, server) in &vhost_specs {
+            let daemon = match VhostUserFsDaemon::spawn(&desc.socket_path, Arc::clone(server)) {
+                Ok(d) => d,
+                Err(e) => {
+                    for prev in vhost_daemons.drain(..) {
+                        prev.shutdown();
+                        drop(prev);
+                    }
+                    cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                    return Err(VmmError::Store(e));
+                }
+            };
+            vhost_daemons.push(daemon);
+        }
+
+        let shared_ram_path = if !vhost_user_fs.is_empty()
+            && matches!(plan.host, HostPlatform::DarwinAmd64 | HostPlatform::DarwinArm64)
+        {
+            let p = instance_dir.join("cold-ram.bin");
+            if let Err(e) = create_sparse_raw(&p, spec.memory_mib.max(64) * 1024 * 1024) {
+                for d in vhost_daemons.drain(..) {
+                    d.shutdown();
+                    drop(d);
+                }
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(VmmError::Store(e));
+            }
+            Some(p)
+        } else {
+            None
+        };
 
         let direct_vols: Vec<DiskAttachment> =
             spec.volumes.iter().map(|v| v.attachment.clone()).collect();
 
-        let args = QemuCommandBuilder::new(plan.clone(), spec.cpus, spec.memory_mib)
+        let resolved_vnc = match spec.vnc {
+            Some(ref v) => {
+                let r = v.resolve()?;
+                if let VncConfig::Unix(ref sock_path) = r {
+                    if let Some(parent) = sock_path.parent() {
+                        fs::create_dir_all(parent).map_err(|e| VmmError::io_path(parent, e))?;
+                    }
+                    if sock_path.exists() {
+                        let _ = fs::remove_file(sock_path);
+                    }
+                }
+                Some(r)
+            }
+            None => None,
+        };
+        let vnc_endpoint = match resolved_vnc {
+            Some(ref r) => Some(r.to_uri()?),
+            None => None,
+        };
+
+        let args = match QemuCommandBuilder::new(plan.clone(), spec.cpus, spec.memory_mib)
             .memory_mode(MemoryBackendMode::ColdRam)
             .storage(StorageLayout::Direct {
                 root: root_disk.clone(),
@@ -535,11 +620,34 @@ impl VmManager {
             .vhost_user_fs(vhost_user_fs)
             .serial_console(SerialConsole::File(serial_log.clone()))
             .share_dir(self.runtime.share_dir.clone())
+            .shared_ram_path(shared_ram_path)
             .start_paused(spec.start_paused)
+            .vnc(resolved_vnc)
             .extra_args(spec.extra_qemu_args.clone())
-            .build()?;
+            .build()
+        {
+            Ok(a) => a,
+            Err(e) => {
+                for d in vhost_daemons.drain(..) {
+                    d.shutdown();
+                    drop(d);
+                }
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(e);
+            }
+        };
 
-        let mut child = spawn_qemu_process(&qemu_bin, &args, &stderr_log)?;
+        let mut child = match spawn_qemu_process(&qemu_bin, &args, &stderr_log) {
+            Ok(c) => c,
+            Err(e) => {
+                for d in vhost_daemons.drain(..) {
+                    d.shutdown();
+                    drop(d);
+                }
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(e);
+            }
+        };
         if let Some(pid) = child.id() {
             write_persisted_state(
                 &instance_dir,
@@ -573,16 +681,18 @@ impl VmManager {
                     )
                     .await?,
                 );
-                let mounts = spec
+                let mut mounts: Vec<MountSpec> = spec
                     .volumes
                     .iter()
                     .filter_map(|v| v.mount.clone())
                     .collect();
+                mounts.extend(vhost_guest_mounts);
                 let init_req = InitInstanceRequest {
                     entropy_seed: generate_entropy_seed(),
                     hostname: spec.hostname.clone().or_else(|| Some(spec.vm_id.clone())),
                     network: spec.guest_net_config.clone(),
                     mounts,
+                    bind_mounts: guest_bind_mounts(&spec.bind_mounts),
                     env: spec.env.clone(),
                     unix_time_ns: Some(now_unix_nanos()),
                 };
@@ -600,6 +710,10 @@ impl VmManager {
             Err(err) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                for d in vhost_daemons.drain(..) {
+                    d.shutdown();
+                    drop(d);
+                }
                 cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
                 return Err(err);
             }
@@ -624,6 +738,7 @@ impl VmManager {
             restore_timings: None,
             started_at: Instant::now(),
             state: initial_state,
+            vnc_endpoint,
             inner: RunningBackend::Qemu(Box::new(QemuRunningState {
                 child: Some(child),
                 qmp: Some(qmp),
@@ -632,6 +747,7 @@ impl VmManager {
                 agent_endpoint: agent_ep,
                 serial_log,
                 stderr_log,
+                vhost_daemons,
             })),
             cleaned: false,
         })
@@ -680,6 +796,7 @@ impl VmManager {
             linux_cmdline,
             serial_log: Some(instance_dir.join("serial.log")),
             vsock_port: DEFAULT_VSOCK_PORT,
+            networks: spec.networks.clone(),
             ..AppleVzConfig::default()
         };
 
@@ -711,6 +828,7 @@ impl VmManager {
             restore_timings: None,
             started_at: Instant::now(),
             state: VmState::Running,
+            vnc_endpoint: None,
             inner: RunningBackend::AppleVz { driver, agent },
             cleaned: false,
         })
@@ -756,6 +874,7 @@ struct QemuRunningState {
     agent_endpoint: AgentSerialEndpoint,
     serial_log: PathBuf,
     stderr_log: PathBuf,
+    vhost_daemons: Vec<VhostUserFsDaemon>,
 }
 
 enum RunningBackend {
@@ -780,6 +899,7 @@ pub struct RunningVm {
     restore_timings: Option<RestoreTimings>,
     started_at: Instant,
     state: VmState,
+    vnc_endpoint: Option<String>,
     inner: RunningBackend,
     cleaned: bool,
 }
@@ -822,6 +942,10 @@ impl RunningVm {
 
     pub fn state(&self) -> VmState {
         self.state
+    }
+
+    pub fn vnc_endpoint(&self) -> Option<&str> {
+        self.vnc_endpoint.as_deref()
     }
 
     pub fn instance_dir(&self) -> &Path {
@@ -1045,6 +1169,7 @@ impl RunningVm {
             boot_duration_ms: self.boot_duration_ms,
             restore_timings: self.restore_timings,
             uptime_ms: self.started_at.elapsed().as_millis() as u64,
+            vnc_endpoint: self.vnc_endpoint.clone(),
         }
     }
 
@@ -1069,6 +1194,12 @@ impl RunningVm {
             return;
         }
         self.cleaned = true;
+        if let RunningBackend::Qemu(ref mut q) = self.inner {
+            for daemon in q.vhost_daemons.drain(..) {
+                daemon.shutdown();
+                drop(daemon);
+            }
+        }
         cleanup_instance_files(&self.instance_dir, self.ephemeral, self.root_disk.as_ref());
     }
 }
@@ -1102,6 +1233,80 @@ async fn wait_child_bounded(child_slot: &mut Option<Child>, timeout: Duration) -
     } else {
         false
     }
+}
+
+fn guest_bind_mounts(mounts: &[HostBindMountAttachment]) -> Vec<GuestBindMountSpec> {
+    mounts
+        .iter()
+        .filter(|m| m.spec.transport == BindMountTransport::OskitFs)
+        .map(|m| GuestBindMountSpec {
+            vol_id: m.vol_id,
+            target: m.spec.guest_path.clone(),
+            read_only: m.spec.readonly,
+        })
+        .collect()
+}
+
+fn prepare_cold_bind_mounts(
+    mounts: &[HostBindMountAttachment],
+    instance_dir: &Path,
+    instances_dir: &Path,
+) -> VmmResult<(
+    HashMap<u32, Arc<HostFsServer>>,
+    Vec<(VhostUserFsDescriptor, Arc<HostFsServer>)>,
+    Vec<MountSpec>,
+)> {
+    let mut fs_servers = HashMap::new();
+    let mut vhost_specs = Vec::new();
+    let mut guest_mounts = Vec::new();
+
+    for (idx, m) in mounts.iter().enumerate() {
+        fs_servers.insert(m.vol_id, Arc::clone(&m.server));
+        if m.spec.transport != BindMountTransport::VhostUserFs {
+            continue;
+        }
+        let sock_path = match m.vhost_socket {
+            Some(ref explicit) => {
+                if let Some(parent) = explicit.parent() {
+                    fs::create_dir_all(parent).map_err(|e| VmmError::io_path(parent, e))?;
+                }
+                explicit.clone()
+            }
+            None => {
+                let direct = instance_dir.join(format!("vfs-{}.sock", m.vol_id));
+                if direct.as_os_str().len() < 100 {
+                    direct
+                } else {
+                    let short_dir = instances_dir
+                        .parent()
+                        .unwrap_or(instances_dir)
+                        .join("work");
+                    fs::create_dir_all(&short_dir).map_err(|e| VmmError::io_path(&short_dir, e))?;
+                    let vm_key = instance_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("vm");
+                    let short_key = &vm_key[..vm_key.len().min(8)];
+                    short_dir.join(format!("v-{short_key}-{}.sock", m.vol_id))
+                }
+            }
+        };
+        let tag = format!("oskitfs{idx}");
+        // Keep `dax_window_bytes = 0` for pure virtqueue FUSE (no slave DAX channel required).
+        let desc = m.spec.vhost_user_fs_descriptor(sock_path, tag.clone(), 0);
+        vhost_specs.push((desc, Arc::clone(&m.server)));
+        guest_mounts.push(MountSpec {
+            device: Some(tag),
+            label: None,
+            serial: None,
+            target: m.spec.guest_path.clone(),
+            fs_type: Some("virtiofs".to_string()),
+            options: Vec::new(),
+            read_only: m.spec.readonly,
+        });
+    }
+
+    Ok((fs_servers, vhost_specs, guest_mounts))
 }
 
 fn split_bind_mounts(
@@ -1159,14 +1364,30 @@ fn cleanup_instance_files(
     ephemeral: bool,
     root_disk: Option<&DiskAttachment>,
 ) {
+    cleanup_short_instance_sockets(instance_dir);
     if ephemeral {
         if let Some(disk) = root_disk {
             let _ = RootDiskManager::cleanup_instance_disk(disk);
         }
         unseal_and_remove_dir(instance_dir);
     } else {
-        for name in ["qmp.sock", "agent.sock", PID_FILENAME, PERSISTED_STATE_FILENAME] {
+        for name in [
+            "qmp.sock",
+            "agent.sock",
+            "vnc.sock",
+            "cold-ram.bin",
+            PID_FILENAME,
+            PERSISTED_STATE_FILENAME,
+        ] {
             let _ = fs::remove_file(instance_dir.join(name));
+        }
+        if let Ok(rd) = fs::read_dir(instance_dir) {
+            for item in rd.flatten() {
+                let name = item.file_name().to_string_lossy().into_owned();
+                if name.starts_with("vfs-") && name.ends_with(".sock") {
+                    let _ = fs::remove_file(item.path());
+                }
+            }
         }
     }
 }

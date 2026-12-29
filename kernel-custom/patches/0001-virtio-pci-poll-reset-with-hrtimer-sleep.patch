@@ -1,0 +1,28 @@
+# Header: virtio-pci waits for device reset with msleep(1), which rounds up to
+# a full scheduler tick (4-8 ms at HZ=250). Polling with a 10-50 us hrtimer
+# sleep cuts reset latency across all VirtIO PCI devices during cold boot.
+--- a/drivers/virtio/virtio_pci_modern.c
++++ b/drivers/virtio/virtio_pci_modern.c
+@@ -562,7 +562,7 @@
+ 	 * including MSI-X interrupts, if any.
+ 	 */
+ 	while (vp_modern_get_status(mdev))
+-		msleep(1);
++		usleep_range(10, 50);
+ 
+ 	/* Flush pending VQ/configuration callbacks. */
+ 	vp_synchronize_vectors(vdev);
+--- a/drivers/virtio/virtio_pci_modern_dev.c
++++ b/drivers/virtio/virtio_pci_modern_dev.c
+@@ -535,10 +535,10 @@
+ 	vp_iowrite16(1, &cfg->queue_reset);
+ 
+ 	while (vp_ioread16(&cfg->queue_reset))
+-		msleep(1);
++		usleep_range(10, 50);
+ 
+ 	while (vp_ioread16(&cfg->cfg.queue_enable))
+-		msleep(1);
++		usleep_range(10, 50);
+ }
+ EXPORT_SYMBOL_GPL(vp_modern_set_queue_reset);

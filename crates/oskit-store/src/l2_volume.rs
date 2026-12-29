@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
-#[cfg(target_os = "linux")]
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -927,64 +925,184 @@ fn gc_old_generations(vol_dir: &Path, active_gens: &[u64]) -> StoreResult<()> {
     Ok(())
 }
 
+const DEFERRED_FORMAT_NOTE: &str = "deferred to guest oskit-agent auto-format on first mount";
+
 fn maybe_format_volume(raw_path: &Path, fs_type: VolumeFsType) -> StoreResult<(bool, Option<String>)> {
     match fs_type {
         VolumeFsType::Ext4 | VolumeFsType::Ext4FastCache => {
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(mkfs) = find_tool("mkfs.ext4") {
-                    let mut cmd = Command::new(mkfs);
-                    cmd.arg("-F");
-                    if matches!(fs_type, VolumeFsType::Ext4FastCache) {
-                        cmd.arg("-O").arg("^has_journal,fast_commit");
-                    }
-                    cmd.arg("-m").arg("0").arg("-E").arg("lazy_itable_init=1").arg(raw_path);
-                    let output = cmd.output().map_err(|e| StoreError::ToolFailed {
-                        tool: "mkfs.ext4".to_string(),
+            let tool = find_tool_with_fallbacks(
+                &["mkfs.ext4", "mke2fs"],
+                &[
+                    "/opt/homebrew/opt/e2fsprogs/sbin",
+                    "/usr/local/opt/e2fsprogs/sbin",
+                ],
+            );
+            if let Some((tool_name, tool_path)) = tool {
+                let mut cmd = Command::new(&tool_path);
+                if tool_name == "mke2fs" {
+                    cmd.arg("-t").arg("ext4");
+                }
+                cmd.arg("-F");
+                if matches!(fs_type, VolumeFsType::Ext4FastCache) {
+                    cmd.arg("-O").arg("^has_journal,fast_commit");
+                }
+                cmd.arg("-m")
+                    .arg("0")
+                    .arg("-E")
+                    .arg("lazy_itable_init=1")
+                    .arg(raw_path);
+                let output = cmd.output().map_err(|e| StoreError::ToolFailed {
+                    tool: tool_name.to_string(),
+                    detail: e.to_string(),
+                })?;
+                if !output.status.success() {
+                    return Err(StoreError::ToolFailed {
+                        tool: tool_name.to_string(),
+                        detail: format_cmd_output(&output),
+                    });
+                }
+                return Ok((true, Some(format!("formatted with {tool_name} on host"))));
+            }
+            Ok((false, Some(DEFERRED_FORMAT_NOTE.to_string())))
+        }
+        VolumeFsType::Ntfs => {
+            let tool = find_tool_with_fallbacks(&["mkfs.ntfs", "mkntfs"], &[]);
+            if let Some((tool_name, tool_path)) = tool {
+                let output = Command::new(&tool_path)
+                    .arg("-F")
+                    .arg("-Q")
+                    .arg(raw_path)
+                    .output()
+                    .map_err(|e| StoreError::ToolFailed {
+                        tool: tool_name.to_string(),
                         detail: e.to_string(),
                     })?;
-                    if !output.status.success() {
-                        return Err(StoreError::ToolFailed {
-                            tool: "mkfs.ext4".to_string(),
-                            detail: format!(
-                                "{}{}",
-                                String::from_utf8_lossy(&output.stderr).trim(),
-                                String::from_utf8_lossy(&output.stdout).trim()
-                            ),
-                        });
-                    }
-                    return Ok((true, Some("formatted with mkfs.ext4 on host".to_string())));
+                if !output.status.success() {
+                    return Err(StoreError::ToolFailed {
+                        tool: tool_name.to_string(),
+                        detail: format_cmd_output(&output),
+                    });
                 }
-                Ok((false, Some("mkfs.ext4 not found; defer format to guest".to_string())))
+                return Ok((true, Some(format!("formatted with {tool_name} on host"))));
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = raw_path;
-                Ok((false, Some("ext4 host formatting only runs on Linux; defer to guest".to_string())))
-            }
+            Ok((false, Some(DEFERRED_FORMAT_NOTE.to_string())))
         }
-        VolumeFsType::Ntfs => Ok((
-            false,
-            Some("NTFS formatting deferred to guest OS".to_string()),
-        )),
-        VolumeFsType::Apfs => Ok((
-            false,
-            Some("APFS formatting deferred to guest OS".to_string()),
-        )),
+        VolumeFsType::Apfs => maybe_format_apfs(raw_path),
         VolumeFsType::Raw => Ok((false, None)),
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn maybe_format_apfs(raw_path: &Path) -> StoreResult<(bool, Option<String>)> {
+    let (Some(hdiutil), Some(newfs_apfs)) = (find_tool("hdiutil"), find_tool("newfs_apfs")) else {
+        return Ok((false, Some(DEFERRED_FORMAT_NOTE.to_string())));
+    };
+    let attach = Command::new(&hdiutil)
+        .args(["attach", "-imagekey", "diskimage-class=CRawDiskImage", "-nomount"])
+        .arg(raw_path)
+        .output();
+    let Ok(attach_out) = attach else {
+        return Ok((false, Some(DEFERRED_FORMAT_NOTE.to_string())));
+    };
+    if !attach_out.status.success() {
+        return Ok((false, Some(DEFERRED_FORMAT_NOTE.to_string())));
+    }
+    let dev = String::from_utf8_lossy(&attach_out.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .find(|tok| tok.starts_with("/dev/disk"))
+        .map(str::to_string);
+    let Some(dev) = dev else {
+        return Ok((false, Some(DEFERRED_FORMAT_NOTE.to_string())));
+    };
+    let fmt_out = Command::new(&newfs_apfs)
+        .args(["-v", "oskit", &dev])
+        .output();
+    let _ = Command::new(&hdiutil).args(["detach", &dev]).output();
+    match fmt_out {
+        Ok(out) if out.status.success() => {
+            Ok((true, Some("formatted with newfs_apfs on host".to_string())))
+        }
+        _ => Ok((false, Some(DEFERRED_FORMAT_NOTE.to_string()))),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn maybe_format_apfs(_raw_path: &Path) -> StoreResult<(bool, Option<String>)> {
+    Ok((false, Some(DEFERRED_FORMAT_NOTE.to_string())))
+}
+
+fn format_cmd_output(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let s = stderr.trim();
+    let o = stdout.trim();
+    if s.is_empty() {
+        o.to_string()
+    } else if o.is_empty() {
+        s.to_string()
+    } else {
+        format!("{s} {o}")
+    }
+}
+
+fn find_tool_with_fallbacks<'a>(
+    names: &[&'a str],
+    extra_dirs: &[&str],
+) -> Option<(&'a str, PathBuf)> {
+    for &name in names {
+        if let Some(p) = find_tool(name) {
+            return Some((name, p));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for &dir in extra_dirs {
+        for &name in names {
+            let candidate = Path::new(dir).join(name);
+            if is_executable_file(&candidate) {
+                return Some((name, candidate));
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = extra_dirs;
+    None
+}
+
 fn find_tool(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if is_executable_file(&exe) {
+                return Some(exe);
+            }
         }
     }
     None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn sanitize_filename_token(raw: &str) -> String {

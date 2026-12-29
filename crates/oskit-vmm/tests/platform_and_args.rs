@@ -12,7 +12,7 @@ use oskit_vmm::{
     GuestPlatform, HYPERV_ENLIGHTENMENTS, HostPlatform, IncomingSource, MACOS_AMD64_CPU_FEATURES,
     MTTCG_AMD64_CPU_MODEL, MTTCG_ARM64_CPU_MODEL, MacosArm64Policy, MemoryBackendMode,
     PREATTACHED_SLOT_COUNT, PlatformError, QemuBinarySource, QemuCommandBuilder, QemuRuntimePaths,
-    QmpEndpoint, SerialConsole, StorageLayout, decode_applesmc_osk,
+    QmpEndpoint, SerialConsole, StorageLayout, VncConfig, decode_applesmc_osk,
 };
 
 fn test_tmp_dir(name: &str) -> PathBuf {
@@ -286,7 +286,7 @@ fn qemu_command_builder_emits_golden_args_for_all_guests_and_snapshot_modes() {
 
     let joined = cold_args.join(" ");
     assert!(joined.contains("-M q35,accel=kvm,kernel-irqchip=split"));
-    assert!(joined.contains("-object memory-backend-ram,id=ram0,size=4096M"));
+    assert!(joined.contains("-object memory-backend-memfd,id=ram0,size=4096M,share=on"));
     assert!(joined.contains("-machine memory-backend=ram0"));
     assert!(joined.contains("-object iothread,id=io0"));
     assert!(joined.contains("-object iothread,id=io1"));
@@ -296,6 +296,37 @@ fn qemu_command_builder_emits_golden_args_for_all_guests_and_snapshot_modes() {
     assert!(joined.contains("host_mtu=9000"));
     assert!(joined.contains("-kernel"));
     assert!(joined.contains("no_timer_check"));
+
+    // Cold boot without `vhost-user-fs` keeps plain `memory-backend-ram`.
+    let plain_cold = QemuCommandBuilder::new(
+        AccelPlan::resolve(HostPlatform::LinuxAmd64, GuestPlatform::LinuxAmd64).unwrap(),
+        2,
+        1024,
+    )
+    .memory_mode(MemoryBackendMode::ColdRam)
+    .build()
+    .unwrap();
+    assert!(
+        plain_cold
+            .join(" ")
+            .contains("-object memory-backend-ram,id=ram0,size=1024M")
+    );
+
+    // Cold boot with `vhost-user-fs` on macOS uses `memory-backend-file,...,share=on`.
+    let mac_vfs = bind.vhost_user_fs_descriptor(dir.join("mac-vfs.sock"), "oskitfs0", 0);
+    let mac_cold_vfs = QemuCommandBuilder::new(
+        AccelPlan::resolve(HostPlatform::DarwinArm64, GuestPlatform::LinuxArm64).unwrap(),
+        2,
+        1024,
+    )
+    .memory_mode(MemoryBackendMode::ColdRam)
+    .vhost_user_fs(vec![mac_vfs])
+    .shared_ram_path(Some(dir.join("mac-cold-ram.bin")))
+    .build()
+    .unwrap();
+    let mac_vfs_joined = mac_cold_vfs.join(" ");
+    assert!(mac_vfs_joined.contains("memory-backend-file,id=ram0,size=1024M,mem-path="));
+    assert!(mac_vfs_joined.contains("mac-cold-ram.bin,share=on"));
 
     // 2. WarmupCapture + WarmRestore with 16 pre-attached slots
     let warmup_args = QemuCommandBuilder::new(
@@ -368,4 +399,82 @@ fn qemu_command_builder_emits_golden_args_for_all_guests_and_snapshot_modes() {
     assert!(mac_joined.contains(MACOS_AMD64_CPU_FEATURES));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vnc_config_parsing_and_qemu_command_builder() {
+    // Parsing valid and invalid VNC specs.
+    assert_eq!(
+        VncConfig::parse_spec("auto").unwrap(),
+        VncConfig::AutoTcp {
+            host: "127.0.0.1".to_string()
+        }
+    );
+    assert_eq!(
+        VncConfig::parse_spec(":1").unwrap(),
+        VncConfig::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 5901
+        }
+    );
+    assert_eq!(
+        VncConfig::parse_spec("127.0.0.1:5905").unwrap().to_qemu_arg().unwrap(),
+        "127.0.0.1:5"
+    );
+    assert_eq!(
+        VncConfig::parse_spec("[::1]:5902").unwrap().to_qemu_arg().unwrap(),
+        "[::1]:2"
+    );
+    assert_eq!(
+        VncConfig::parse_spec("unix:/a/b,c.sock").unwrap().to_qemu_arg().unwrap(),
+        "unix:/a/b,,c.sock"
+    );
+    assert!(VncConfig::parse_spec("127.0.0.1:5899").is_err());
+    assert!(VncConfig::parse_spec("127.0.0.1:1").is_err());
+    assert!(VncConfig::parse_spec("").is_err());
+
+    let auto_resolved = VncConfig::parse_spec("auto").unwrap().resolve().unwrap();
+    match auto_resolved {
+        VncConfig::Tcp { ref host, port } => {
+            assert_eq!(host, "127.0.0.1");
+            assert!((VncConfig::AUTO_PORT_START..VncConfig::AUTO_PORT_END).contains(&port));
+        }
+        other => panic!("expected resolved Tcp, got {other:?}"),
+    }
+
+    // Default headless Linux build emits zero VNC / ramfb / USB HID devices.
+    let linux_plan =
+        AccelPlan::resolve(HostPlatform::LinuxAmd64, GuestPlatform::LinuxAmd64).unwrap();
+    let headless = QemuCommandBuilder::new(linux_plan.clone(), 2, 1024)
+        .build()
+        .unwrap();
+    assert!(!headless.iter().any(|a| a == "-vnc"));
+    assert!(!headless.iter().any(|a| a == "ramfb"));
+    assert!(!headless.iter().any(|a| a.starts_with("qemu-xhci")));
+
+    // Linux with VNC emits `-display none -vnc ...`, single `ramfb`, and USB HID devices.
+    let vnc_args = QemuCommandBuilder::new(linux_plan, 2, 1024)
+        .vnc(Some(VncConfig::parse_spec("127.0.0.1:5901").unwrap()))
+        .build()
+        .unwrap();
+    let vnc_joined = vnc_args.join(" ");
+    assert!(vnc_joined.contains("-display none"));
+    assert!(vnc_joined.contains("-vnc 127.0.0.1:1"));
+    assert_eq!(vnc_args.iter().filter(|a| a.as_str() == "ramfb").count(), 1);
+    assert!(vnc_joined.contains("-device qemu-xhci,id=vncxhci"));
+    assert!(vnc_joined.contains("-device usb-kbd,bus=vncxhci.0"));
+    assert!(vnc_joined.contains("-device usb-tablet,bus=vncxhci.0"));
+
+    // Windows ARM64 enables `ramfb` by default; turning on VNC MUST NOT add a duplicate `ramfb`.
+    let win_arm_plan =
+        AccelPlan::resolve(HostPlatform::WindowsArm64, GuestPlatform::WindowsArm64).unwrap();
+    let win_arm_vnc = QemuCommandBuilder::new(win_arm_plan, 4, 4096)
+        .vnc(Some(VncConfig::parse_spec(":3").unwrap()))
+        .build()
+        .unwrap();
+    assert_eq!(
+        win_arm_vnc.iter().filter(|a| a.as_str() == "ramfb").count(),
+        1
+    );
+    assert!(win_arm_vnc.join(" ").contains("-vnc 127.0.0.1:3"));
 }

@@ -5,12 +5,27 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use oskit_client::{
-    EventFilters, Ipam, IpamConfig, NetworkCreateRequest, Transport, VolumeCreateRequest,
-    WarmupRequest,
+    EventFilters, Ipam, IpamConfig, ManifestPushRequest, NetworkCreateRequest, Transport,
+    VolumeCreateRequest, WarmupRequest,
+};
+use oskit_image::{
+    MacRecoveryClient, MacosAmd64BootstrapOpts, MacosArm64BootstrapOpts, WindowsBootstrapOpts,
+    download_virtio_win_iso, normalize_arch, prepare_macos_amd64_bootstrap,
+    prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
+};
+use oskit_store::{
+    AioBackend, DEFAULT_QUEUE_SIZE, DiskAttachment, DiskCacheConfig, DiskCachePolicy, DiskFormat,
+    ROOT_DISK_SERIAL, ROOT_IOTHREAD_ID, VOLUME_IOTHREAD_ID, parse_size_bytes, resolve_num_queues,
+};
+use oskit_vmm::{
+    AccelPlan, AgentSerialEndpoint, AppleVzInstallConfig, AppleVzMacDriver, Arch, BootConfig,
+    GuestPlatform, HostPlatform, MemoryBackendMode, QemuCommandBuilder, QemuRuntimePaths,
+    SerialConsole, StorageLayout, VncConfig, escape_qemu_path,
 };
 
 use crate::api_types::{
@@ -24,8 +39,8 @@ use crate::cli::handlers::{
     cmd_images, format_human_bytes, is_json_format, parse_cli_filters, short_digest,
 };
 use crate::cli::{
-    EngineCommand, ImageCommand, NetworkCommand, RegistryCommand, RegistryInsecureCommand,
-    SnapshotCommand, StorageCommand, SystemCommand, VolumeCommand,
+    EngineCommand, ImageCommand, ManifestCommand, NetworkCommand, RegistryCommand,
+    RegistryInsecureCommand, SnapshotCommand, StorageCommand, SystemCommand, VolumeCommand,
 };
 use crate::daemon::{DaemonConfig, RunningDaemon};
 use crate::dockerctx::setup_docker_context;
@@ -491,11 +506,66 @@ pub async fn cmd_engine(paths: &OskitPaths, sub: EngineCommand) -> Result<i32> {
                 println!("oskitd is stopped (endpoint={})", st.endpoint);
             }
         }
+        EngineCommand::InstallService {
+            tcp,
+            dry_run,
+            output_dir,
+        } => {
+            let rep = crate::cli::service::install_service(
+                paths,
+                tcp,
+                dry_run,
+                output_dir.as_deref(),
+            )?;
+            println!(
+                "Service platform: {} | file: {}",
+                rep.platform,
+                rep.unit_path.display()
+            );
+            for cmd in &rep.commands {
+                println!("  cmd: {cmd}");
+            }
+            if let Some(note) = &rep.note {
+                println!("  note: {note}");
+            } else if rep.registered {
+                println!("oskitd background service installed and enabled.");
+            }
+        }
+        EngineCommand::UninstallService {
+            dry_run,
+            output_dir,
+        } => {
+            let rep = crate::cli::service::uninstall_service(paths, dry_run, output_dir.as_deref())?;
+            println!(
+                "Service platform: {} | file: {}",
+                rep.platform,
+                rep.unit_path.display()
+            );
+            for cmd in &rep.commands {
+                println!("  cmd: {cmd}");
+            }
+            if let Some(note) = &rep.note {
+                println!("  note: {note}");
+            } else {
+                println!("oskitd background service uninstalled.");
+            }
+        }
     }
     Ok(0)
 }
 
-pub async fn cmd_daemon(paths: OskitPaths, tcp: Option<SocketAddr>) -> Result<i32> {
+pub async fn cmd_daemon(
+    paths: OskitPaths,
+    tcp: Option<SocketAddr>,
+    windows_service: bool,
+) -> Result<i32> {
+    if windows_service {
+        return tokio::task::spawn_blocking(move || {
+            crate::cli::service::run_windows_service(paths, tcp)
+        })
+        .await?;
+    }
+
     let cfg = DaemonConfig::from_paths(paths, tcp);
     let daemon = RunningDaemon::start(cfg).await?;
 
@@ -515,6 +585,31 @@ pub async fn cmd_daemon(paths: OskitPaths, tcp: Option<SocketAddr>) -> Result<i3
 
     daemon.shutdown().await;
     Ok(0)
+}
+
+pub async fn cmd_vnc(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    container: &str,
+) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
+    let resp = client.container_vnc(container).await?;
+    if resp.enabled
+        && let Some(ep) = resp.endpoint
+    {
+        println!("{ep}");
+        return Ok(0);
+    }
+    if let Some(spec) = resp.spec {
+        eprintln!(
+            "VNC is configured (`{spec}`) for `{container}`, but the VM is not currently running."
+        );
+    } else {
+        eprintln!(
+            "VNC is not enabled for `{container}`. Start a VM with `--vnc auto` or `-l io.oskit.vnc=auto`."
+        );
+    }
+    Ok(1)
 }
 
 pub async fn cmd_warmup(
@@ -657,15 +752,36 @@ pub async fn cmd_image(
             disk,
             kernel,
             warmup,
+            work_dir,
+            iso,
+            virtio_iso,
+            download_virtio,
+            recovery_dmg,
+            fetch_recovery,
+            macos_version,
+            opencore_dir,
+            ipsw,
+            fetch_ipsw,
+            disk_size,
+            vnc,
+            prepare_only,
+            json,
         } => {
             let norm_os = target.trim().to_ascii_lowercase();
-            let target_arch = arch.unwrap_or_else(|| {
+            let raw_arch = arch.unwrap_or_else(|| {
                 if std::env::consts::ARCH == "aarch64" {
                     "arm64".to_string()
                 } else {
                     "amd64".to_string()
                 }
             });
+            let target_arch = normalize_arch(&raw_arch);
+            let parsed_disk_bytes = match disk_size.as_deref() {
+                Some(sz) => parse_size_bytes(sz)
+                    .with_context(|| format!("invalid --disk-size `{sz}`"))?,
+                None => 0,
+            };
+
             match norm_os.as_str() {
                 "linux" => {
                     // Resolve explicit --disk or discover workspace `.tmp/base-linux-<arch>/base.raw`.
@@ -699,38 +815,305 @@ pub async fn cmd_image(
                         },
                     )
                     .await?;
-                    println!("Bootstrapped Linux base image `{target_tag}` -> {}", resp.id);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else {
+                        println!("Bootstrapped Linux base image `{target_tag}` -> {}", resp.id);
+                    }
                 }
                 "windows" => {
-                    println!("OSKit Windows Base Image Automated Preparation Workflow:");
-                    println!("  1. Unattended answer file: templates/windows/autounattend.{target_arch}.xml");
-                    println!("  2. VirtIO + Guest Agent installer: templates/windows/setup-oskit-agent.ps1");
-                    println!("  3. Post-import CI recipe: templates/windows/OSKitfile.msvc-ci");
-                    println!("  4. Once `base.raw` is prepared, register with:");
-                    println!(
-                        "     oskit image import-base --tag {} --disk <windows-base.raw> --os windows --arch {target_arch} --warmup",
-                        tag.unwrap_or_else(|| format!("oskit/windows-base:{target_arch}"))
-                    );
+                    if target_arch != "amd64" && target_arch != "arm64" {
+                        bail!("windows bootstrap supports amd64/arm64, got `{target_arch}`");
+                    }
+                    let target_tag =
+                        tag.unwrap_or_else(|| format!("oskit/windows-base:{target_arch}"));
+                    if let Some(ready_disk) = disk {
+                        if !prepare_only {
+                            let resp = invoke_import_local(
+                                paths,
+                                host_override,
+                                LocalImageImportRequest {
+                                    tag: target_tag.clone(),
+                                    base_raw_path: canonical_str(&ready_disk)?,
+                                    os: Some("windows".to_string()),
+                                    arch: Some(target_arch),
+                                    auto_warmup: warmup,
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&resp)?);
+                            } else {
+                                println!(
+                                    "Bootstrapped Windows base image `{target_tag}` -> {}",
+                                    resp.id
+                                );
+                            }
+                            return Ok(0);
+                        }
+                    }
+
+                    let resolved_work_dir = work_dir
+                        .unwrap_or_else(|| paths.root.join("bootstrap").join(format!("windows-{target_arch}")));
+                    std::fs::create_dir_all(&resolved_work_dir).with_context(|| {
+                        format!("failed creating work dir {}", resolved_work_dir.display())
+                    })?;
+
+                    let mut resolved_virtio_iso = virtio_iso;
+                    if download_virtio && resolved_virtio_iso.is_none() {
+                        let dst = resolved_work_dir.join("virtio-win.iso");
+                        if !json {
+                            eprintln!("Downloading virtio-win.iso -> {} ...", dst.display());
+                        }
+                        download_virtio_win_iso(&dst, None).await?;
+                        resolved_virtio_iso = Some(dst);
+                    }
+
+                    let agent_name = format!("oskit-agent-windows-{target_arch}.exe");
+                    let agent_binary = discover_agent_binary(&agent_name);
+                    let template_dir = discover_workspace_dir("templates/windows");
+
+                    let mut opts = WindowsBootstrapOpts::new(&target_arch, &resolved_work_dir);
+                    opts.install_iso = iso.clone();
+                    opts.virtio_win_iso = resolved_virtio_iso.clone();
+                    opts.agent_binary = agent_binary;
+                    opts.template_dir = template_dir;
+                    opts.disk_size_bytes = parsed_disk_bytes;
+                    let ws = prepare_windows_bootstrap(&opts)?;
+
+                    if prepare_only || iso.is_none() {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&ws)?);
+                        } else {
+                            println!("Prepared Windows ({target_arch}) bootstrap workspace: {}", ws.work_dir.display());
+                            println!("  base.raw:              {}", ws.base_raw_path.display());
+                            println!("  autounattend-seed.raw: {}", ws.seed_image_path.display());
+                            println!("  Autounattend.xml:      {}", ws.autounattend_path.display());
+                            println!("  setup-oskit-agent.ps1: {}", ws.setup_script_path.display());
+                            println!("  agent embedded:        {}", ws.agent_binary_included);
+                            if let Some(ref v_iso) = ws.virtio_win_iso {
+                                println!("  virtio-win.iso:        {}", v_iso.display());
+                            }
+                            if iso.is_none() && !prepare_only {
+                                eprintln!(
+                                    "Hint: pass `--iso <windows.iso>` to launch unattended QEMU installation, or `--disk <ready.raw>` to import."
+                                );
+                            }
+                        }
+                        return Ok(0);
+                    }
+
+                    let install_iso = iso.expect("checked Some");
+                    if !install_iso.is_file() {
+                        bail!("Windows ISO not found: {}", install_iso.display());
+                    }
+                    run_windows_qemu_bootstrap(
+                        &ws,
+                        &target_arch,
+                        &install_iso,
+                        ws.virtio_win_iso.as_deref(),
+                        vnc.as_deref(),
+                    )
+                    .await?;
+
+                    let resp = invoke_import_local(
+                        paths,
+                        host_override,
+                        LocalImageImportRequest {
+                            tag: target_tag.clone(),
+                            base_raw_path: canonical_str(&ws.base_raw_path)?,
+                            os: Some("windows".to_string()),
+                            arch: Some(target_arch),
+                            auto_warmup: warmup,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else {
+                        println!("Bootstrapped Windows base image `{target_tag}` -> {}", resp.id);
+                    }
                 }
                 "macos" | "darwin" => {
-                    println!("OSKit macOS Base Image Automated Preparation Workflow (Apple SLA compliant):");
-                    if let Some(recipe_path) = discover_workspace_file("templates/macos/bootstrap-recipe.toml")
-                        && let Ok(raw) = std::fs::read_to_string(&recipe_path)
-                        && let Ok(parsed) = toml::from_str::<toml::Table>(&raw)
-                    {
-                        println!(
-                            "  Loaded recipe: {} ({} sections)",
-                            recipe_path.display(),
-                            parsed.len()
-                        );
+                    if target_arch != "amd64" && target_arch != "arm64" {
+                        bail!("macos bootstrap supports amd64/arm64, got `{target_arch}`");
                     }
-                    println!("  1. IPSW / OpenCore recipe: templates/macos/bootstrap-recipe.toml");
-                    println!("  2. Xcode CI image recipe:  templates/macos/OSKitfile.xcode-ci");
-                    println!("  3. Once `base.raw` is prepared on Apple hardware, register with:");
-                    println!(
-                        "     oskit image import-base --tag {} --disk <macos-base.raw> --os macos --arch {target_arch}",
-                        tag.unwrap_or_else(|| format!("oskit/macos-base:{target_arch}"))
-                    );
+                    let target_tag =
+                        tag.unwrap_or_else(|| format!("oskit/macos-base:{target_arch}"));
+                    if let Some(ready_disk) = disk {
+                        if !prepare_only {
+                            let resp = invoke_import_local(
+                                paths,
+                                host_override,
+                                LocalImageImportRequest {
+                                    tag: target_tag.clone(),
+                                    base_raw_path: canonical_str(&ready_disk)?,
+                                    os: Some("macos".to_string()),
+                                    arch: Some(target_arch),
+                                    auto_warmup: warmup,
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&resp)?);
+                            } else {
+                                println!("Bootstrapped macOS base image `{target_tag}` -> {}", resp.id);
+                            }
+                            return Ok(0);
+                        }
+                    }
+
+                    let preset = macos_version
+                        .unwrap_or_else(|| "sequoia".to_string())
+                        .to_ascii_lowercase();
+                    let resolved_work_dir = work_dir
+                        .unwrap_or_else(|| paths.root.join("bootstrap").join(format!("macos-{target_arch}")));
+                    std::fs::create_dir_all(&resolved_work_dir).with_context(|| {
+                        format!("failed creating work dir {}", resolved_work_dir.display())
+                    })?;
+
+                    if target_arch == "arm64" {
+                        let mut resolved_ipsw = ipsw;
+                        if fetch_ipsw && resolved_ipsw.is_none() {
+                            let url = AppleVzMacDriver::fetch_latest_ipsw_url().await?;
+                            let dst = resolved_work_dir.join("restore.ipsw");
+                            if !json {
+                                eprintln!("Downloading Apple IPSW {url} -> {} ...", dst.display());
+                            }
+                            download_virtio_win_iso(&dst, Some(&url)).await?;
+                            resolved_ipsw = Some(dst);
+                        }
+
+                        let agent_binary = discover_agent_binary("oskit-agent-darwin-arm64");
+                        let mut opts = MacosArm64BootstrapOpts::new(&resolved_work_dir);
+                        opts.disk_size_bytes = parsed_disk_bytes;
+                        opts.ipsw_path = resolved_ipsw.clone();
+                        opts.agent_binary = agent_binary;
+                        opts.recovery_preset = Some(preset);
+                        let ws = prepare_macos_arm64_bootstrap(&opts)?;
+
+                        if prepare_only || resolved_ipsw.is_none() {
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&ws)?);
+                            } else {
+                                println!("Prepared macOS (arm64) bootstrap workspace: {}", ws.work_dir.display());
+                                println!("  base.raw:             {}", ws.base_raw_path.display());
+                                println!("  oskit-agent-seed.raw: {}", ws.agent_seed_path.display());
+                                println!("  agent embedded:       {}", ws.agent_binary_included);
+                                if let Some(ref p) = ws.ipsw_path {
+                                    println!("  ipsw:                 {}", p.display());
+                                }
+                                if resolved_ipsw.is_none() && !prepare_only {
+                                    eprintln!(
+                                        "Hint: pass `--ipsw <restore.ipsw>` or `--fetch-ipsw` on Apple Silicon to install via Virtualization.framework."
+                                    );
+                                }
+                            }
+                            return Ok(0);
+                        }
+
+                        let ipsw_path = resolved_ipsw.expect("checked Some");
+                        let mut inst_cfg = AppleVzInstallConfig::new(ipsw_path, &resolved_work_dir);
+                        if parsed_disk_bytes > 0 {
+                            inst_cfg.disk_size_bytes = parsed_disk_bytes;
+                        }
+                        let artifacts = AppleVzMacDriver::install_macos_from_ipsw(inst_cfg).await?;
+                        let resp = invoke_import_local(
+                            paths,
+                            host_override,
+                            LocalImageImportRequest {
+                                tag: target_tag.clone(),
+                                base_raw_path: canonical_str(&artifacts.base_raw_path)?,
+                                os: Some("macos".to_string()),
+                                arch: Some("arm64".to_string()),
+                                auto_warmup: warmup,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        } else {
+                            println!("Bootstrapped macOS (arm64) base image `{target_tag}` -> {}", resp.id);
+                        }
+                    } else {
+                        let mut resolved_dmg = recovery_dmg;
+                        let mut resolved_chunklist = resolved_dmg.as_ref().and_then(|d| {
+                            let cand = d.with_extension("chunklist");
+                            cand.is_file().then_some(cand)
+                        });
+                        if fetch_recovery && resolved_dmg.is_none() {
+                            let rec_dir = resolved_work_dir.join("recovery");
+                            if !json {
+                                eprintln!(
+                                    "Fetching macOS `{preset}` recovery image from osrecovery.apple.com -> {} ...",
+                                    rec_dir.display()
+                                );
+                            }
+                            let rep = MacRecoveryClient::new()
+                                .download_recovery(&preset, &rec_dir, true)
+                                .await?;
+                            resolved_dmg = Some(rep.dmg_path);
+                            resolved_chunklist = Some(rep.chunklist_path);
+                        }
+
+                        let agent_binary = discover_agent_binary("oskit-agent-darwin-amd64");
+                        let mut opts = MacosAmd64BootstrapOpts::new(&resolved_work_dir);
+                        opts.disk_size_bytes = parsed_disk_bytes;
+                        opts.base_system_dmg = resolved_dmg.clone();
+                        opts.base_system_chunklist = resolved_chunklist;
+                        opts.opencore_overlay_dir = opencore_dir;
+                        opts.agent_binary = agent_binary;
+                        opts.recovery_preset = Some(preset);
+                        let ws = prepare_macos_amd64_bootstrap(&opts)?;
+
+                        if prepare_only || resolved_dmg.is_none() {
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&ws)?);
+                            } else {
+                                println!("Prepared macOS (amd64) bootstrap workspace: {}", ws.work_dir.display());
+                                println!("  base.raw:             {}", ws.base_raw_path.display());
+                                println!("  opencore-esp.raw:     {}", ws.opencore_esp_path.display());
+                                println!("  config.plist:         {}", ws.opencore_config_path.display());
+                                println!("  oskit-agent-seed.raw: {}", ws.agent_seed_path.display());
+                                println!("  agent embedded:       {}", ws.agent_binary_included);
+                                if let Some(ref dmg) = ws.base_system_dmg {
+                                    println!("  BaseSystem.dmg:       {}", dmg.display());
+                                }
+                                if resolved_dmg.is_none() && !prepare_only {
+                                    eprintln!(
+                                        "Hint: pass `--recovery-dmg <BaseSystem.dmg>` or `--fetch-recovery` to boot OpenCore recovery in QEMU."
+                                    );
+                                }
+                            }
+                            return Ok(0);
+                        }
+
+                        let dmg_path = resolved_dmg.expect("checked Some");
+                        run_macos_amd64_qemu_bootstrap(&ws, &dmg_path, vnc.as_deref()).await?;
+
+                        let resp = invoke_import_local(
+                            paths,
+                            host_override,
+                            LocalImageImportRequest {
+                                tag: target_tag.clone(),
+                                base_raw_path: canonical_str(&ws.base_raw_path)?,
+                                os: Some("macos".to_string()),
+                                arch: Some("amd64".to_string()),
+                                auto_warmup: warmup,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        } else {
+                            println!("Bootstrapped macOS (amd64) base image `{target_tag}` -> {}", resp.id);
+                        }
+                    }
                 }
                 other => bail!(
                     "unsupported bootstrap target `{other}` (expected `linux`, `windows`, or `macos`)"
@@ -738,7 +1121,52 @@ pub async fn cmd_image(
             }
             Ok(0)
         }
+        ImageCommand::PushMultiarch {
+            tag,
+            images,
+            no_push_members,
+        } => push_multiarch_impl(paths, host_override, tag, images, !no_push_members).await,
     }
+}
+
+pub async fn cmd_manifest(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    sub: ManifestCommand,
+) -> Result<i32> {
+    match sub {
+        ManifestCommand::Push {
+            target,
+            images,
+            no_push_members,
+        } => push_multiarch_impl(paths, host_override, target, images, !no_push_members).await,
+    }
+}
+
+async fn push_multiarch_impl(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    target: String,
+    sources: Vec<String>,
+    push_members: bool,
+) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
+    let resp = client
+        .push_multiarch_manifest(&ManifestPushRequest {
+            target,
+            sources,
+            push_members,
+        })
+        .await?;
+    println!("Pushed OCI Image Index: {}", resp.target);
+    println!("Digest: {}", resp.digest);
+    for m in &resp.manifests {
+        println!(
+            "  - {}/{} {} ({} bytes) [{}]",
+            m.os, m.architecture, m.digest, m.size, m.reference
+        );
+    }
+    Ok(0)
 }
 
 async fn invoke_import_local(
@@ -774,6 +1202,18 @@ fn discover_workspace_base_linux(arch: &str) -> Option<PathBuf> {
     discover_workspace_file(&format!(".tmp/base-linux-{arch}/base.raw"))
 }
 
+fn discover_workspace_dir(rel: &str) -> Option<PathBuf> {
+    if let Ok(cwd) = env::current_dir() {
+        for anc in cwd.ancestors().take(5) {
+            let cand = anc.join(rel);
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 fn discover_workspace_file(rel: &str) -> Option<PathBuf> {
     if let Ok(cwd) = env::current_dir() {
         for anc in cwd.ancestors().take(5) {
@@ -784,6 +1224,318 @@ fn discover_workspace_file(rel: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn discover_agent_binary(filename: &str) -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        for cand in [
+            exe_dir.join("agents").join(filename),
+            exe_dir.join("../agents").join(filename),
+        ] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    discover_workspace_file(&format!(".tmp/agents/{filename}"))
+        .or_else(|| discover_workspace_file(&format!(".tmp/runtime/agents/{filename}")))
+}
+
+fn bootstrap_disk_attachment(
+    path: PathBuf,
+    iothread_id: &str,
+    serial: &str,
+    readonly: bool,
+    vcpus: u32,
+) -> Result<DiskAttachment> {
+    let virtual_size_bytes = std::fs::metadata(&path)
+        .with_context(|| format!("stat disk image {}", path.display()))?
+        .len()
+        .max(4096);
+    Ok(DiskAttachment {
+        path,
+        format: DiskFormat::Raw,
+        backing_path: None,
+        virtual_size_bytes,
+        iothread_id: iothread_id.to_string(),
+        num_queues: resolve_num_queues(vcpus),
+        queue_size: DEFAULT_QUEUE_SIZE,
+        aio: AioBackend::Threads,
+        cache_policy: DiskCachePolicy::Persistent,
+        cache_config: DiskCacheConfig::for_target(false, DiskCachePolicy::Persistent),
+        readonly,
+        serial: serial.to_string(),
+        write_cache: !readonly,
+        reflink_used: false,
+    })
+}
+
+fn prepare_uefi_boot(runtime: &QemuRuntimePaths, arch: Arch, work_dir: &Path) -> Result<BootConfig> {
+    let pair = runtime
+        .uefi_for(arch)
+        .map_err(|e| anyhow::anyhow!("UEFI firmware unavailable for {arch:?}: {e}"))?;
+    let vars_dst = work_dir.join("uefi_vars.fd");
+    if let Some(ref tmpl) = pair.vars_template {
+        std::fs::copy(tmpl, &vars_dst)
+            .with_context(|| format!("copy UEFI vars {} -> {}", tmpl.display(), vars_dst.display()))?;
+    } else if !vars_dst.exists() {
+        oskit_store::create_sparse_raw(&vars_dst, 540_672)
+            .map_err(|e| anyhow::anyhow!("create UEFI vars {}: {e}", vars_dst.display()))?;
+    }
+    Ok(BootConfig::Uefi {
+        code: pair.code.clone(),
+        vars: vars_dst,
+    })
+}
+
+fn resolve_bootstrap_vnc(raw_vnc: Option<&str>) -> Result<Option<VncConfig>> {
+    match raw_vnc {
+        Some(spec) => {
+            let resolved = VncConfig::parse_spec(spec)
+                .map_err(|e| anyhow::anyhow!("invalid --vnc `{spec}`: {e}"))?
+                .resolve()
+                .map_err(|e| anyhow::anyhow!("failed resolving --vnc `{spec}`: {e}"))?;
+            if let VncConfig::Unix(ref sock) = resolved
+                && let Some(parent) = sock.parent()
+            {
+                std::fs::create_dir_all(parent)?;
+                let _ = std::fs::remove_file(sock);
+            }
+            Ok(Some(resolved))
+        }
+        None => Ok(None),
+    }
+}
+
+fn bootstrap_agent_endpoint(work_dir: &Path) -> Result<AgentSerialEndpoint> {
+    #[cfg(unix)]
+    {
+        let sock = work_dir.join("agent.sock");
+        if sock.as_os_str().len() < 100 {
+            let _ = std::fs::remove_file(&sock);
+            return Ok(AgentSerialEndpoint::UnixSocket(sock));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = work_dir;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = listener.local_addr()?;
+    drop(listener);
+    Ok(AgentSerialEndpoint::Tcp(addr))
+}
+
+async fn run_qemu_bootstrap_until_exit(
+    qemu_bin: &Path,
+    args: &[String],
+    stderr_log: &Path,
+    label: &str,
+    vnc_uri: Option<&str>,
+) -> Result<()> {
+    if let Some(uri) = vnc_uri {
+        eprintln!("[bootstrap] {label} VNC display: {uri}");
+    }
+    eprintln!("[bootstrap] launching {} ({})", qemu_bin.display(), label);
+    let stderr_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(stderr_log)
+        .with_context(|| format!("open {}", stderr_log.display()))?;
+    let mut child = tokio::process::Command::new(qemu_bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file))
+        .spawn()
+        .with_context(|| format!("spawn {}", qemu_bin.display()))?;
+    let status = tokio::time::timeout(Duration::from_secs(7200), child.wait())
+        .await
+        .map_err(|_| anyhow::anyhow!("{label} timed out after 2 hours"))??;
+    if !status.success() {
+        let tail = std::fs::read_to_string(stderr_log).unwrap_or_default();
+        bail!("{label} exited with {status}: {}", tail.trim());
+    }
+    Ok(())
+}
+
+async fn run_windows_qemu_bootstrap(
+    ws: &oskit_image::WindowsBootstrapWorkspace,
+    target_arch: &str,
+    install_iso: &Path,
+    virtio_iso: Option<&Path>,
+    raw_vnc: Option<&str>,
+) -> Result<()> {
+    let host = HostPlatform::current().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let (guest, arch) = if target_arch == "arm64" {
+        (GuestPlatform::WindowsArm64, Arch::Arm64)
+    } else {
+        (GuestPlatform::WindowsAmd64, Arch::Amd64)
+    };
+    let plan = AccelPlan::resolve(host, guest).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let runtime = QemuRuntimePaths::discover();
+    let qemu_bin = runtime
+        .binary_for(arch)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        .path
+        .clone();
+    let boot = prepare_uefi_boot(&runtime, arch, &ws.work_dir)?;
+    let vnc = resolve_bootstrap_vnc(raw_vnc)?;
+    let vnc_uri = vnc.as_ref().and_then(|v| v.to_uri().ok());
+    let cpus = 4u32;
+    let memory_mib = 4096u64;
+
+    let root_att =
+        bootstrap_disk_attachment(ws.base_raw_path.clone(), ROOT_IOTHREAD_ID, ROOT_DISK_SERIAL, false, cpus)?;
+    let seed_att =
+        bootstrap_disk_attachment(ws.seed_image_path.clone(), VOLUME_IOTHREAD_ID, "oskit-seed", true, cpus)?;
+
+    let mut extra = Vec::new();
+    if arch == Arch::Arm64 {
+        extra.extend([
+            "-device".to_string(),
+            "virtio-scsi-pci,id=instscsi".to_string(),
+            "-drive".to_string(),
+            format!(
+                "if=none,id=cd0,media=cdrom,readonly=on,file={}",
+                escape_qemu_path(install_iso)
+            ),
+            "-device".to_string(),
+            "scsi-cd,bus=instscsi.0,drive=cd0,bootindex=2".to_string(),
+        ]);
+        if let Some(v_iso) = virtio_iso {
+            extra.extend([
+                "-drive".to_string(),
+                format!(
+                    "if=none,id=cd1,media=cdrom,readonly=on,file={}",
+                    escape_qemu_path(v_iso)
+                ),
+                "-device".to_string(),
+                "scsi-cd,bus=instscsi.0,drive=cd1".to_string(),
+            ]);
+        }
+    } else {
+        extra.extend([
+            "-drive".to_string(),
+            format!(
+                "if=ide,index=2,media=cdrom,readonly=on,file={}",
+                escape_qemu_path(install_iso)
+            ),
+        ]);
+        if let Some(v_iso) = virtio_iso {
+            extra.extend([
+                "-drive".to_string(),
+                format!(
+                    "if=ide,index=3,media=cdrom,readonly=on,file={}",
+                    escape_qemu_path(v_iso)
+                ),
+            ]);
+        }
+        extra.extend(["-boot".to_string(), "order=dc".to_string()]);
+    }
+
+    let serial_log = ws.work_dir.join("serial.log");
+    let stderr_log = ws.work_dir.join("stderr.log");
+    let agent_ep = bootstrap_agent_endpoint(&ws.work_dir)?;
+    let args = QemuCommandBuilder::new(plan, cpus, memory_mib)
+        .memory_mode(MemoryBackendMode::ColdRam)
+        .storage(StorageLayout::Direct {
+            root: Some(root_att),
+            volumes: vec![seed_att],
+        })
+        .boot(boot)
+        .agent_serial(agent_ep)
+        .serial_console(SerialConsole::File(serial_log))
+        .share_dir(runtime.share_dir.clone())
+        .vnc(vnc)
+        .extra_args(extra)
+        .build()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    run_qemu_bootstrap_until_exit(
+        &qemu_bin,
+        &args,
+        &stderr_log,
+        &format!("windows-{target_arch} unattended install"),
+        vnc_uri.as_deref(),
+    )
+    .await
+}
+
+async fn run_macos_amd64_qemu_bootstrap(
+    ws: &oskit_image::MacosAmd64BootstrapWorkspace,
+    base_system_dmg: &Path,
+    raw_vnc: Option<&str>,
+) -> Result<()> {
+    if !base_system_dmg.is_file() {
+        bail!("BaseSystem.dmg not found: {}", base_system_dmg.display());
+    }
+    let host = HostPlatform::current().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let plan = AccelPlan::resolve(host, GuestPlatform::MacosAmd64)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let runtime = QemuRuntimePaths::discover();
+    let qemu_bin = runtime
+        .binary_for(Arch::Amd64)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        .path
+        .clone();
+    let boot = prepare_uefi_boot(&runtime, Arch::Amd64, &ws.work_dir)?;
+    let vnc = resolve_bootstrap_vnc(raw_vnc)?;
+    let vnc_uri = vnc.as_ref().and_then(|v| v.to_uri().ok());
+    let cpus = 4u32;
+    let memory_mib = 6144u64;
+
+    let root_att =
+        bootstrap_disk_attachment(ws.base_raw_path.clone(), ROOT_IOTHREAD_ID, ROOT_DISK_SERIAL, false, cpus)?;
+    let seed_att =
+        bootstrap_disk_attachment(ws.agent_seed_path.clone(), VOLUME_IOTHREAD_ID, "oskit-seed", true, cpus)?;
+
+    let extra = vec![
+        "-device".to_string(),
+        "ich9-ahci,id=sata".to_string(),
+        "-drive".to_string(),
+        format!(
+            "id=opencore,if=none,format=raw,readonly=on,file={}",
+            escape_qemu_path(&ws.opencore_esp_path)
+        ),
+        "-device".to_string(),
+        "ide-hd,bus=sata.0,drive=opencore,bootindex=0".to_string(),
+        "-drive".to_string(),
+        format!(
+            "id=recovery,if=none,format=dmg,readonly=on,file={}",
+            escape_qemu_path(base_system_dmg)
+        ),
+        "-device".to_string(),
+        "ide-hd,bus=sata.1,drive=recovery".to_string(),
+    ];
+
+    let serial_log = ws.work_dir.join("serial.log");
+    let stderr_log = ws.work_dir.join("stderr.log");
+    let agent_ep = bootstrap_agent_endpoint(&ws.work_dir)?;
+    let args = QemuCommandBuilder::new(plan, cpus, memory_mib)
+        .memory_mode(MemoryBackendMode::ColdRam)
+        .storage(StorageLayout::Direct {
+            root: Some(root_att),
+            volumes: vec![seed_att],
+        })
+        .boot(boot)
+        .agent_serial(agent_ep)
+        .serial_console(SerialConsole::File(serial_log))
+        .share_dir(runtime.share_dir.clone())
+        .vnc(vnc)
+        .extra_args(extra)
+        .build()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    run_qemu_bootstrap_until_exit(
+        &qemu_bin,
+        &args,
+        &stderr_log,
+        "macos-amd64 OpenCore recovery install",
+        vnc_uri.as_deref(),
+    )
+    .await
 }
 
 pub async fn cmd_registry(

@@ -1,9 +1,9 @@
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::fs::{self, File};
 #[cfg(target_os = "linux")]
-use std::fs::{self, OpenOptions};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -22,7 +22,7 @@ use oskit_proto::CAP_TRIM;
 use oskit_proto::{
     ExecStartRequest, HelloResponse, InitInstanceRequest, InitInstanceResponse, MountSpec,
     NetConfig, PrepareSnapshotResponse, SyncFsResponse, TrimFsRequest, TrimFsResponse,
-    CAP_ARCHIVE, CAP_PTY, CAP_SIGNAL_PGID, CAP_SNAPSHOT_INIT, PROTOCOL_VERSION,
+    CAP_ARCHIVE, CAP_OSKIT_FS, CAP_PTY, CAP_SIGNAL_PGID, CAP_SNAPSHOT_INIT, PROTOCOL_VERSION,
 };
 
 use super::{ProcessWaiter, PtyControl, SignalControl, SpawnedProcess};
@@ -176,6 +176,10 @@ pub(super) fn impl_guest_info() -> HelloResponse {
 
     #[allow(unused_mut)]
     let mut caps = CAP_PTY | CAP_ARCHIVE | CAP_SNAPSHOT_INIT | CAP_SIGNAL_PGID;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        caps |= CAP_OSKIT_FS;
+    }
     #[cfg(target_os = "linux")]
     {
         caps |= CAP_TRIM;
@@ -317,6 +321,40 @@ fn set_system_clock(unix_time_ns: u64, warnings: &mut Vec<String>) -> bool {
     }
 }
 
+pub fn cidr_to_ip_and_netmask(cidr: &str) -> Result<(String, String), String> {
+    let trimmed = cidr.trim();
+    let (ip_str, prefix_len) = match trimmed.split_once('/') {
+        Some((ip, p)) => {
+            let len: u32 = p
+                .parse()
+                .map_err(|e| format!("invalid CIDR prefix '{p}' in '{cidr}': {e}"))?;
+            if len > 32 {
+                return Err(format!("IPv4 CIDR prefix out of range: {len}"));
+            }
+            (ip.trim(), len)
+        }
+        None => (trimmed, 24),
+    };
+    let octets: Vec<u8> = ip_str
+        .split('.')
+        .map(|s| s.parse::<u8>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid IPv4 address '{ip_str}': {e}"))?;
+    if octets.len() != 4 {
+        return Err(format!("invalid IPv4 address '{ip_str}'"));
+    }
+    let mask_u32: u32 = if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    };
+    let m = mask_u32.to_be_bytes();
+    Ok((
+        format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]),
+        format!("{}.{}.{}.{}", m[0], m[1], m[2], m[3]),
+    ))
+}
+
 fn detect_primary_iface() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -329,7 +367,22 @@ fn detect_primary_iface() -> Option<String> {
         names.sort();
         names.into_iter().next()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("ifconfig").arg("-l").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(en) = text
+                    .split_whitespace()
+                    .find(|n| *n != "lo0" && n.starts_with("en"))
+                {
+                    return Some(en.to_string());
+                }
+            }
+        }
+        Some(String::from("en0"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Some(String::from("en0"))
     }
@@ -342,36 +395,72 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
             warnings.push("no network interface found".into());
             return false;
         };
-        let mut ok = true;
+        // `virtio_net` advertises `IFF_LIVE_ADDR_CHANGE`, so update MAC live without `down`
+        // (avoiding `virtnet_close` -> `synchronize_net()` ~40ms RCU grace stall); fall back
+        // to `down -> address -> up` below if a non-virtio driver rejects live MAC change.
+        let mut batch = String::with_capacity(256);
         if let Some(ref mac) = net.mac {
-            let _ = run_cmd("ip", &["link", "set", "dev", &iface, "down"]);
-            if let Err(e) = run_cmd("ip", &["link", "set", "dev", &iface, "address", mac]) {
-                warnings.push(e);
-                ok = false;
-            }
+            batch.push_str(&format!("link set dev {iface} address {mac}\n"));
         }
-        if let Err(e) = run_cmd("ip", &["link", "set", &iface, "up"]) {
-            warnings.push(e);
-            ok = false;
-        }
+        batch.push_str(&format!("link set {iface} up\n"));
         if let Some(mtu) = net.mtu {
-            let mtu_s = mtu.to_string();
-            if let Err(e) = run_cmd("ip", &["link", "set", &iface, "mtu", &mtu_s]) {
-                warnings.push(e);
-                ok = false;
-            }
+            batch.push_str(&format!("link set {iface} mtu {mtu}\n"));
         }
         if let Some(ref ip_cidr) = net.ip_cidr {
-            if let Err(e) = run_cmd("ip", &["addr", "replace", ip_cidr, "dev", &iface]) {
+            batch.push_str(&format!("addr replace {ip_cidr} dev {iface}\n"));
+        }
+        if let Some(ref gw) = net.gateway {
+            batch.push_str(&format!("route replace default via {gw} dev {iface}\n"));
+        }
+        let batch_ok = Command::new("ip")
+            .args(["-batch", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut child| {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(batch.as_bytes());
+                }
+                child.wait()
+            })
+            .map(|st| st.success())
+            .unwrap_or(false);
+
+        let mut ok = true;
+        if !batch_ok {
+            if let Some(ref mac) = net.mac {
+                let _ = run_cmd("ip", &["link", "set", "dev", &iface, "down"]);
+                if let Err(e) = run_cmd("ip", &["link", "set", "dev", &iface, "address", mac]) {
+                    warnings.push(e);
+                    ok = false;
+                }
+            }
+            if let Err(e) = run_cmd("ip", &["link", "set", &iface, "up"]) {
                 warnings.push(e);
                 ok = false;
             }
-        }
-        if let Some(ref gw) = net.gateway {
-            if let Err(e) = run_cmd("ip", &["route", "replace", "default", "via", gw, "dev", &iface])
-            {
-                warnings.push(e);
-                ok = false;
+            if let Some(mtu) = net.mtu {
+                let mtu_s = mtu.to_string();
+                if let Err(e) = run_cmd("ip", &["link", "set", &iface, "mtu", &mtu_s]) {
+                    warnings.push(e);
+                    ok = false;
+                }
+            }
+            if let Some(ref ip_cidr) = net.ip_cidr {
+                if let Err(e) = run_cmd("ip", &["addr", "replace", ip_cidr, "dev", &iface]) {
+                    warnings.push(e);
+                    ok = false;
+                }
+            }
+            if let Some(ref gw) = net.gateway {
+                if let Err(e) =
+                    run_cmd("ip", &["route", "replace", "default", "via", gw, "dev", &iface])
+                {
+                    warnings.push(e);
+                    ok = false;
+                }
             }
         }
         if !net.dns.is_empty() {
@@ -387,15 +476,85 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
         }
         ok
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let Some(iface) = net.iface.clone().or_else(detect_primary_iface) else {
+            warnings.push("no network interface found".into());
+            return false;
+        };
+        let mut ok = true;
+        if let Some(ref mac) = net.mac {
+            if run_cmd("ifconfig", &[&iface, "lladdr", mac]).is_err() {
+                if let Err(e) = run_cmd("ifconfig", &[&iface, "ether", mac]) {
+                    warnings.push(e);
+                    ok = false;
+                }
+            }
+        }
+        if let Some(mtu) = net.mtu {
+            let mtu_s = mtu.to_string();
+            if let Err(e) = run_cmd("ifconfig", &[&iface, "mtu", &mtu_s]) {
+                warnings.push(e);
+                ok = false;
+            }
+        }
+        if let Some(ref ip_cidr) = net.ip_cidr {
+            match cidr_to_ip_and_netmask(ip_cidr) {
+                Ok((ip, mask)) => {
+                    if let Err(e) =
+                        run_cmd("ifconfig", &[&iface, "inet", &ip, "netmask", &mask, "up"])
+                    {
+                        warnings.push(e);
+                        ok = false;
+                    }
+                }
+                Err(e) => {
+                    warnings.push(e);
+                    ok = false;
+                }
+            }
+        } else if let Err(e) = run_cmd("ifconfig", &[&iface, "up"]) {
+            warnings.push(e);
+            ok = false;
+        }
+        if let Some(ref gw) = net.gateway {
+            let _ = run_cmd("route", &["-n", "delete", "default"]);
+            if let Err(e) = run_cmd("route", &["-n", "add", "default", gw]) {
+                warnings.push(e);
+                ok = false;
+            }
+        }
+        if !net.dns.is_empty() {
+            let content: String = net
+                .dns
+                .iter()
+                .map(|d| format!("nameserver {d}\n"))
+                .collect();
+            if let Err(e) = fs::write("/etc/resolv.conf", content) {
+                warnings.push(format!("write /etc/resolv.conf failed: {e}"));
+                ok = false;
+            }
+            if let Some(service) = macos_network_service_for_iface(&iface) {
+                let mut args: Vec<&str> = Vec::with_capacity(2 + net.dns.len());
+                args.push("-setdnsservers");
+                args.push(&service);
+                for d in &net.dns {
+                    args.push(d.as_str());
+                }
+                let _ = run_cmd("networksetup", &args);
+            }
+        }
+        ok
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (net, detect_primary_iface());
-        warnings.push("network reconfiguration only implemented on Linux".into());
+        warnings.push("network reconfiguration unsupported on this unix platform".into());
         false
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_cmd(prog: &str, args: &[&str]) -> Result<(), String> {
     let status = Command::new(prog)
         .args(args)
@@ -406,6 +565,278 @@ fn run_cmd(prog: &str, args: &[&str]) -> Result<(), String> {
     } else {
         Err(format!("{prog} {:?} exited with {:?}", args, status.code()))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_network_service_for_iface(iface: &str) -> Option<String> {
+    let out = Command::new("networksetup")
+        .arg("-listallhardwareports")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut current_port: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Hardware Port:") {
+            current_port = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("Device:") {
+            if rest.trim() == iface {
+                return current_port;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_first_64k_all_zero(path: &str) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut remaining = 64 * 1024usize;
+    let mut buf = [0u8; 8192];
+    let mut total_read = 0usize;
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        match f.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf[..n].iter().any(|&b| b != 0) {
+                    return false;
+                }
+                total_read += n;
+                remaining -= n;
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    total_read > 0
+}
+
+#[cfg(target_os = "linux")]
+fn format_linux_volume(dev: &str, fs_type: &str, label: Option<&str>) -> Result<(), String> {
+    let (prog, mut args): (String, Vec<String>) = match fs_type {
+        "ext4" => (
+            "mkfs.ext4".to_string(),
+            vec![
+                "-F".to_string(),
+                "-m".to_string(),
+                "0".to_string(),
+                "-E".to_string(),
+                "lazy_itable_init=1,lazy_journal_init=1".to_string(),
+            ],
+        ),
+        "xfs" => ("mkfs.xfs".to_string(), vec!["-f".to_string()]),
+        "btrfs" => ("mkfs.btrfs".to_string(), vec!["-f".to_string()]),
+        "vfat" | "fat32" => ("mkfs.vfat".to_string(), Vec::new()),
+        other => (format!("mkfs.{other}"), Vec::new()),
+    };
+    if let Some(lbl) = label.filter(|s| !s.is_empty()) {
+        if matches!(fs_type, "vfat" | "fat32") {
+            args.push("-n".to_string());
+        } else {
+            args.push("-L".to_string());
+        }
+        args.push(lbl.to_string());
+    }
+    args.push(dev.to_string());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_cmd(&prog, &arg_refs)
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_mount(dev: &str, spec: &MountSpec) -> Result<(), String> {
+    let mut flags: libc::c_ulong = 0;
+    let mut data_opts = Vec::new();
+    if spec.read_only {
+        flags |= libc::MS_RDONLY;
+    }
+    for opt in &spec.options {
+        match opt.as_str() {
+            "ro" => flags |= libc::MS_RDONLY,
+            "noatime" => flags |= libc::MS_NOATIME,
+            "nosuid" => flags |= libc::MS_NOSUID,
+            "nodev" => flags |= libc::MS_NODEV,
+            "noexec" => flags |= libc::MS_NOEXEC,
+            other => data_opts.push(other.to_string()),
+        }
+    }
+    let data_joined = data_opts.join(",");
+    let c_dev = CString::new(dev).map_err(|e| e.to_string())?;
+    let c_tgt = CString::new(spec.target.as_str()).map_err(|e| e.to_string())?;
+    let c_data = CString::new(data_joined.as_str()).map_err(|e| e.to_string())?;
+    let data_ptr = if data_joined.is_empty() {
+        ptr::null()
+    } else {
+        c_data.as_ptr().cast::<libc::c_void>()
+    };
+    let candidates: Vec<&str> = match spec.fs_type.as_deref() {
+        Some(fs_t) => vec![fs_t],
+        None => vec!["ext4", "xfs", "btrfs", "vfat"],
+    };
+    let mut last_err = String::new();
+    for fs_t in candidates {
+        let c_fs = CString::new(fs_t).map_err(|e| e.to_string())?;
+        let rc = unsafe {
+            libc::mount(
+                c_dev.as_ptr(),
+                c_tgt.as_ptr(),
+                c_fs.as_ptr(),
+                flags,
+                data_ptr,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        last_err = io::Error::last_os_error().to_string();
+    }
+    // Fallback to system `mount` utility if available.
+    let mut cmd = Command::new("mount");
+    if let Some(ref fs_t) = spec.fs_type {
+        cmd.args(["-t", fs_t]);
+    }
+    let mut opts = spec.options.clone();
+    if spec.read_only && !opts.iter().any(|o| o == "ro") {
+        opts.push("ro".into());
+    }
+    if !opts.is_empty() {
+        cmd.args(["-o", &opts.join(",")]);
+    }
+    cmd.args([dev, &spec.target]);
+    if let Ok(st) = cmd.status() {
+        if st.success() {
+            return Ok(());
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_find_disk_by_label(label: &str) -> Option<String> {
+    let out = Command::new("diskutil")
+        .args(["info", label])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Device Node:") {
+            let node = rest.trim();
+            if node.starts_with("/dev/disk") {
+                return Some(node.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_find_unmounted_external_disk() -> Option<String> {
+    let out = Command::new("diskutil").arg("list").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut disks = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(dev) = trimmed.split_whitespace().next() {
+            if dev.starts_with("/dev/disk")
+                && dev != "/dev/disk0"
+                && !dev.contains('s')
+                && (trimmed.contains("external") || trimmed.contains("physical"))
+            {
+                disks.push(dev.to_string());
+            }
+        }
+    }
+    for disk in disks {
+        if macos_disk_is_mounted(&disk) {
+            continue;
+        }
+        return Some(disk);
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_disk_is_mounted(dev: &str) -> bool {
+    let Ok(out) = Command::new("diskutil").args(["info", dev]).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .any(|l| l.trim().starts_with("Mounted:") && l.contains("Yes"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_disk_is_blank(dev: &str) -> bool {
+    if is_first_64k_all_zero(dev) {
+        return true;
+    }
+    let Ok(out) = Command::new("diskutil").args(["list", dev]).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // An unpartitioned whole disk only lists header line + single `0:` entry without slices.
+    let slice_count = text
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("1:") || t.starts_with("2:") || t.contains("APFS") || t.contains("ExFAT")
+        })
+        .count();
+    slice_count == 0
+}
+
+#[cfg(target_os = "macos")]
+fn macos_find_mountable_slice(whole_disk: &str) -> String {
+    let Ok(out) = Command::new("diskutil").args(["list", whole_disk]).output() else {
+        return whole_disk.to_string();
+    };
+    if !out.status.success() {
+        return whole_disk.to_string();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut best: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("EFI") || trimmed.contains("Apple_APFS Container") {
+            continue;
+        }
+        if let Some(last) = trimmed.split_whitespace().last() {
+            if last.starts_with("disk") && last.contains('s') {
+                best = Some(format!("/dev/{last}"));
+            }
+        }
+    }
+    best.unwrap_or_else(|| whole_disk.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_disk(spec: &MountSpec) -> Option<String> {
+    if let Some(ref dev) = spec.device {
+        return Some(dev.clone());
+    }
+    if let Some(ref label) = spec.label {
+        if let Some(dev) = macos_find_disk_by_label(label) {
+            return Some(dev);
+        }
+    }
+    macos_find_unmounted_external_disk()
 }
 
 #[cfg(target_os = "linux")]
@@ -445,69 +876,59 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
             .ok_or_else(|| "could not resolve block device".to_string())?;
         fs::create_dir_all(&spec.target)
             .map_err(|e| format!("mkdir {} failed: {e}", spec.target))?;
-        let mut flags: libc::c_ulong = 0;
-        let mut data_opts = Vec::new();
-        if spec.read_only {
-            flags |= libc::MS_RDONLY;
+        if try_linux_mount(&dev, spec).is_ok() {
+            return Ok(dev);
         }
-        for opt in &spec.options {
-            match opt.as_str() {
-                "ro" => flags |= libc::MS_RDONLY,
-                "noatime" => flags |= libc::MS_NOATIME,
-                "nosuid" => flags |= libc::MS_NOSUID,
-                "nodev" => flags |= libc::MS_NODEV,
-                "noexec" => flags |= libc::MS_NOEXEC,
-                other => data_opts.push(other.to_string()),
-            }
+        if !spec.read_only && is_first_64k_all_zero(&dev) {
+            let target_fs = spec.fs_type.as_deref().unwrap_or("ext4");
+            format_linux_volume(&dev, target_fs, spec.label.as_deref())?;
+            try_linux_mount(&dev, spec)?;
+            return Ok(dev);
         }
-        let data_joined = data_opts.join(",");
-        let c_dev = CString::new(dev.as_str()).map_err(|e| e.to_string())?;
-        let c_tgt = CString::new(spec.target.as_str()).map_err(|e| e.to_string())?;
-        let c_data = CString::new(data_joined.as_str()).map_err(|e| e.to_string())?;
-        let data_ptr = if data_joined.is_empty() {
-            ptr::null()
-        } else {
-            c_data.as_ptr().cast::<libc::c_void>()
-        };
-        let candidates: Vec<&str> = match spec.fs_type.as_deref() {
-            Some(fs_t) => vec![fs_t],
-            None => vec!["ext4", "xfs", "btrfs", "vfat"],
-        };
-        let mut last_err = String::new();
-        for fs_t in candidates {
-            let c_fs = CString::new(fs_t).map_err(|e| e.to_string())?;
-            let rc = unsafe {
-                libc::mount(c_dev.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), flags, data_ptr)
-            };
-            if rc == 0 {
-                return Ok(dev);
-            }
-            last_err = io::Error::last_os_error().to_string();
-        }
-        // Fallback to system `mount` utility if available.
-        let mut cmd = Command::new("mount");
-        if let Some(ref fs_t) = spec.fs_type {
-            cmd.args(["-t", fs_t]);
-        }
-        let mut opts = spec.options.clone();
-        if spec.read_only && !opts.iter().any(|o| o == "ro") {
-            opts.push("ro".into());
-        }
-        if !opts.is_empty() {
-            cmd.args(["-o", &opts.join(",")]);
-        }
-        cmd.args([&dev, &spec.target]);
-        if let Ok(st) = cmd.status() {
-            if st.success() {
-                return Ok(dev);
-            }
-        }
-        Err(last_err)
+        try_linux_mount(&dev, spec).map(|()| dev)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let dev = resolve_macos_disk(spec)
+            .ok_or_else(|| "could not resolve macOS block device".to_string())?;
+        fs::create_dir_all(&spec.target)
+            .map_err(|e| format!("mkdir {} failed: {e}", spec.target))?;
+
+        if !spec.read_only && macos_disk_is_blank(&dev) {
+            let label = spec
+                .label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("OSKIT_DATA");
+            let fs_kind = match spec.fs_type.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("exfat") | Some("vfat") | Some("fat32") => "ExFAT",
+                _ => "APFS",
+            };
+            run_cmd("diskutil", &["eraseDisk", fs_kind, label, "GPT", &dev])?;
+        }
+
+        let target_dev = if !dev.contains('s') {
+            macos_find_mountable_slice(&dev)
+        } else {
+            dev.clone()
+        };
+        if macos_disk_is_mounted(&target_dev) {
+            let _ = run_cmd("diskutil", &["unmount", &target_dev]);
+        }
+        let mut args = vec!["mount"];
+        if spec.read_only {
+            args.push("readOnly");
+        }
+        args.push("-mountPoint");
+        args.push(&spec.target);
+        args.push(&target_dev);
+        run_cmd("diskutil", &args)?;
+        Ok(target_dev)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = spec;
-        Err("block mount only implemented on Linux".into())
+        Err("block mount unsupported on this unix platform".into())
     }
 }
 

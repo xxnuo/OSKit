@@ -370,6 +370,15 @@ impl HostFsServer {
         Ok(())
     }
 
+    pub fn link(&self, existing: &str, new_path: &str) -> StoreResult<FileAttr> {
+        self.ensure_writable()?;
+        let src = self.resolve_safe_path(existing, false)?;
+        let dst = self.resolve_safe_path(new_path, false)?;
+        fs::hard_link(&src, &dst).map_err(|e| StoreError::io_path(&dst, e))?;
+        let meta = fs::symlink_metadata(&dst).map_err(|e| StoreError::io_path(&dst, e))?;
+        Ok(meta_to_attr(&meta))
+    }
+
     pub fn symlink(&self, link_path: &str, target: &str) -> StoreResult<FileAttr> {
         self.ensure_writable()?;
         if target.contains('\0') {

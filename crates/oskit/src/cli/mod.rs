@@ -4,6 +4,7 @@
 pub mod autostart;
 pub mod ext_handlers;
 pub mod handlers;
+pub mod service;
 pub mod term;
 
 use std::net::SocketAddr;
@@ -188,11 +189,18 @@ pub enum Commands {
     /// Manage the background `oskitd` daemon service.
     #[command(subcommand)]
     Engine(EngineCommand),
-    /// Run the `oskitd` daemon in the foreground.
+    /// Run the `oskitd` daemon in the foreground (or as a Windows SCM service).
     Daemon {
         /// Optional additional TCP listen address (e.g. `127.0.0.1:2375`).
         #[arg(long)]
         tcp: Option<SocketAddr>,
+        /// Run under the Windows Service Control Manager (`StartServiceCtrlDispatcherW`).
+        #[arg(long = "windows-service")]
+        windows_service: bool,
+    },
+    /// Print the active VNC connection URI (`vnc://...` or `unix://...`) for a running VM.
+    Vnc {
+        container: String,
     },
     /// Capture or refresh a `0444` `SharedRam` CoW fast-boot snapshot for an image.
     Warmup {
@@ -210,6 +218,9 @@ pub enum Commands {
     /// Manage OSKit VM images, base disk imports, and guest OS bootstrap workflows.
     #[command(subcommand)]
     Image(ImageCommand),
+    /// Manage multi-architecture OCI image indexes (manifests).
+    #[command(subcommand)]
+    Manifest(ManifestCommand),
     /// Manage registry mirrors and insecure HTTP registries.
     #[command(subcommand)]
     Registry(RegistryCommand),
@@ -264,6 +275,9 @@ pub struct RunArgs {
     /// Enable unsafe high-speed ephemeral disk cache (`cache.no-flush=on`).
     #[arg(long)]
     pub ephemeral: bool,
+    /// Expose an on-demand headless VNC display (`auto`, `127.0.0.1:5901`, `:1`, or `unix:/path`).
+    #[arg(long)]
+    pub vnc: Option<String>,
 
     pub image: String,
 
@@ -471,6 +485,22 @@ pub enum EngineCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Install `oskitd` as a native host background service (systemd / launchd / Windows SCM).
+    InstallService {
+        #[arg(long)]
+        tcp: Option<SocketAddr>,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long = "output-dir")]
+        output_dir: Option<PathBuf>,
+    },
+    /// Uninstall the registered `oskitd` background service.
+    UninstallService {
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long = "output-dir")]
+        output_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -529,6 +559,69 @@ pub enum ImageCommand {
         kernel: Option<PathBuf>,
         #[arg(long)]
         warmup: bool,
+        /// Working directory for generated bootstrap artifacts (`base.raw`, seed disks, configs).
+        #[arg(long = "work-dir")]
+        work_dir: Option<PathBuf>,
+        /// Windows installation ISO path.
+        #[arg(long)]
+        iso: Option<PathBuf>,
+        /// Local `virtio-win.iso` driver ISO path.
+        #[arg(long = "virtio-iso")]
+        virtio_iso: Option<PathBuf>,
+        /// Download Fedora stable `virtio-win.iso` into the bootstrap workspace.
+        #[arg(long = "download-virtio")]
+        download_virtio: bool,
+        /// Local macOS `BaseSystem.dmg` recovery image path (`macos/amd64`).
+        #[arg(long = "recovery-dmg")]
+        recovery_dmg: Option<PathBuf>,
+        /// Fetch `BaseSystem.dmg` + `.chunklist` from `osrecovery.apple.com` (`macos/amd64`).
+        #[arg(long = "fetch-recovery")]
+        fetch_recovery: bool,
+        /// Target macOS release preset (`sequoia`, `sonoma`, or `ventura`).
+        #[arg(long = "macos-version")]
+        macos_version: Option<String>,
+        /// Optional OpenCore overlay directory merged into `opencore-esp.raw` (`macos/amd64`).
+        #[arg(long = "opencore-dir")]
+        opencore_dir: Option<PathBuf>,
+        /// Local Apple Silicon macOS `.ipsw` restore image (`macos/arm64`).
+        #[arg(long)]
+        ipsw: Option<PathBuf>,
+        /// Query Apple's catalog and download the latest supported `.ipsw` (`macos/arm64`).
+        #[arg(long = "fetch-ipsw")]
+        fetch_ipsw: bool,
+        /// Sparse base disk size (e.g. `64G`, `80G`).
+        #[arg(long = "disk-size")]
+        disk_size: Option<String>,
+        /// Optional VNC display spec during unattended installation (`auto`, `:1`, `127.0.0.1:5901`, `unix:/path`).
+        #[arg(long)]
+        vnc: Option<String>,
+        /// Prepare workspace disks and seed images only without launching QEMU/AppleVz or importing.
+        #[arg(long = "prepare-only")]
+        prepare_only: bool,
+        /// Emit structured JSON output for the prepared workspace or import result.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Push a multi-architecture OCI image index combining multiple local arch images.
+    PushMultiarch {
+        #[arg(long)]
+        tag: String,
+        #[arg(required = true)]
+        images: Vec<String>,
+        #[arg(long = "no-push-members")]
+        no_push_members: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ManifestCommand {
+    /// Push a multi-architecture OCI image index to a registry.
+    Push {
+        target: String,
+        #[arg(required = true)]
+        images: Vec<String>,
+        #[arg(long = "no-push-members")]
+        no_push_members: bool,
     },
 }
 
@@ -631,7 +724,11 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         Commands::Compose { args } => ext_handlers::cmd_compose(&paths, host_override, &args).await,
         Commands::Setup { use_context } => ext_handlers::cmd_setup(&paths, use_context),
         Commands::Engine(sub) => ext_handlers::cmd_engine(&paths, sub).await,
-        Commands::Daemon { tcp } => ext_handlers::cmd_daemon(paths, tcp).await,
+        Commands::Daemon {
+            tcp,
+            windows_service,
+        } => ext_handlers::cmd_daemon(paths, tcp, windows_service).await,
+        Commands::Vnc { container } => ext_handlers::cmd_vnc(&paths, host_override, &container).await,
         Commands::Warmup {
             image,
             cpus,
@@ -642,6 +739,7 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         }
         Commands::Snapshot(sub) => ext_handlers::cmd_snapshot(&paths, host_override, sub).await,
         Commands::Image(sub) => ext_handlers::cmd_image(&paths, host_override, sub).await,
+        Commands::Manifest(sub) => ext_handlers::cmd_manifest(&paths, host_override, sub).await,
         Commands::Registry(sub) => ext_handlers::cmd_registry(&paths, host_override, sub).await,
         Commands::Storage(sub) => ext_handlers::cmd_storage(&paths, host_override, sub).await,
         Commands::Doctor { json } => ext_handlers::cmd_doctor(&paths, host_override, json).await,

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -164,6 +164,90 @@ enum Session {
 }
 
 type SessionMap = Arc<Mutex<HashMap<u64, Session>>>;
+type PendingRpcMap = Mutex<HashMap<u64, SyncSender<Result<Vec<u8>, i32>>>>;
+
+/// Multiplexed reverse RPC client allowing guest filesystem bridges to invoke
+/// host `oskit_store::HostFsServer` (`0x20..=0x4F`) over the shared control channel.
+pub struct HostRpcClient {
+    writer: Arc<FrameWriter>,
+    next_stream_id: AtomicU64,
+    pending: PendingRpcMap,
+    closed: AtomicBool,
+}
+
+impl HostRpcClient {
+    pub fn new(writer: Arc<FrameWriter>) -> Self {
+        Self {
+            writer,
+            // Reserve the high bit for guest-initiated frames to avoid stream_id collisions.
+            next_stream_id: AtomicU64::new(1u64 << 63),
+            pending: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn call(&self, opcode: Opcode, payload: &[u8]) -> Result<Vec<u8>, i32> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(5);
+        }
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut map = self.pending.lock().map_err(|_| 5)?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(5);
+            }
+            map.insert(stream_id, tx);
+        }
+        let hdr = FrameHeader::request(opcode, stream_id, payload.len() as u32, 0);
+        if self.writer.send(&hdr, payload).is_err() {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&stream_id);
+            }
+            return Err(5);
+        }
+        match rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(5),
+        }
+    }
+
+    pub fn dispatch_response(&self, hdr: &FrameHeader, payload: Vec<u8>) -> bool {
+        let waiter = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&hdr.stream_id));
+        let Some(tx) = waiter else {
+            return false;
+        };
+        let res = if hdr.is_error() {
+            let code = if hdr.status != 0 {
+                hdr.status.abs()
+            } else if !payload.is_empty() {
+                decode_json::<ErrorResponse>(&payload)
+                    .map(|e| e.code.abs())
+                    .unwrap_or(5)
+            } else {
+                5
+            };
+            Err(code)
+        } else {
+            Ok(payload)
+        };
+        let _ = tx.send(res);
+        true
+    }
+
+    pub fn fail_all(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut map) = self.pending.lock() {
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(5));
+            }
+        }
+    }
+}
 
 pub fn serve_connection(
     transport: Transport,
@@ -172,7 +256,14 @@ pub fn serve_connection(
 ) -> io::Result<()> {
     let (mut reader, raw_writer) = transport.split();
     let writer = Arc::new(FrameWriter::new(raw_writer));
+    let host_rpc = Arc::new(HostRpcClient::new(Arc::clone(&writer)));
     let sessions: SessionMap = Arc::new(Mutex::new(HashMap::new()));
+    #[cfg(target_os = "linux")]
+    let mut active_fuse_mounts: Vec<crate::fuse_linux::FuseMount> = Vec::new();
+    #[cfg(target_os = "macos")]
+    let mut active_nfs_mounts: Vec<crate::nfsv3_unix::NfsLoopbackMount> = Vec::new();
+    #[cfg(windows)]
+    let mut active_win_mounts: Vec<crate::bind_windows::WindowsBindMount> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         let (hdr, payload) = match read_frame_sync(&mut reader) {
@@ -185,6 +276,11 @@ pub fn serve_connection(
             }
             Err(e) => return Err(io::Error::other(e.to_string())),
         };
+
+        if hdr.is_response() {
+            let _ = host_rpc.dispatch_response(&hdr, payload);
+            continue;
+        }
 
         match hdr.opcode {
             Opcode::Hello => {
@@ -200,7 +296,39 @@ pub fn serve_connection(
             Opcode::InitInstance => match decode_json::<InitInstanceRequest>(&payload) {
                 Ok(req) => {
                     state.extend_global_env(&req.env);
-                    let resp = platform::init_instance(&req);
+                    let mut resp = platform::init_instance(&req);
+                    if !req.bind_mounts.is_empty() {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let (mounted, warnings) = crate::fuse_linux::mount_bind_mounts(
+                                &req.bind_mounts,
+                                &host_rpc,
+                                &mut active_fuse_mounts,
+                            );
+                            resp.bind_mounted.extend(mounted);
+                            resp.warnings.extend(warnings);
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            let (mounted, warnings) = crate::nfsv3_unix::mount_bind_mounts(
+                                &req.bind_mounts,
+                                &host_rpc,
+                                &mut active_nfs_mounts,
+                            );
+                            resp.bind_mounted.extend(mounted);
+                            resp.warnings.extend(warnings);
+                        }
+                        #[cfg(windows)]
+                        {
+                            let (mounted, warnings) = crate::bind_windows::mount_bind_mounts(
+                                &req.bind_mounts,
+                                &host_rpc,
+                                &mut active_win_mounts,
+                            );
+                            resp.bind_mounted.extend(mounted);
+                            resp.warnings.extend(warnings);
+                        }
+                    }
                     writer.send_json_response(Opcode::InitInstance, hdr.stream_id, &resp)?;
                 }
                 Err(e) => writer.send_error(Opcode::InitInstance, hdr.stream_id, 22, e.to_string()),
@@ -329,6 +457,14 @@ pub fn serve_connection(
             }
         }
     }
+
+    host_rpc.fail_all();
+    #[cfg(target_os = "linux")]
+    active_fuse_mounts.clear();
+    #[cfg(target_os = "macos")]
+    active_nfs_mounts.clear();
+    #[cfg(windows)]
+    active_win_mounts.clear();
 
     // Best-effort cleanup for active sessions when connection drops.
     if let Ok(mut map) = sessions.lock() {

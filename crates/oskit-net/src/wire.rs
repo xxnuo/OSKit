@@ -529,14 +529,26 @@ fn tune_socket_buffers_raw(fd: std::os::fd::RawFd, bytes: i32) {
 
 #[cfg(windows)]
 fn tune_socket_buffers_raw(sock: std::os::windows::io::RawSocket, bytes: i32) {
-    use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
     for opt in [SO_RCVBUF, SO_SNDBUF] {
         unsafe {
             let _ = setsockopt(
-                sock as _,
-                SOL_SOCKET as i32,
-                opt as i32,
-                (&bytes as *const i32).cast(),
+                sock as usize,
+                SOL_SOCKET,
+                opt,
+                (&bytes as *const i32).cast::<u8>(),
                 std::mem::size_of::<i32>() as i32,
             );
         }

@@ -28,12 +28,6 @@ pub async fn cmd_run(
 ) -> Result<i32> {
     let client = connect_or_autostart(paths, host_override).await?;
 
-    // Ensure image exists locally; auto-pull from registry if missing (standard `docker run` UX).
-    if let Err(ClientError::Api { status: 404, .. }) = client.inspect_image(&args.image).await {
-        eprintln!("Unable to find image '{}' locally", args.image);
-        pull_with_progress(&client, &args.image, args.platform.as_deref()).await?;
-    }
-
     let mut labels = HashMap::new();
     for item in &args.label {
         match item.split_once('=') {
@@ -47,6 +41,9 @@ pub async fn cmd_run(
     }
     if args.ephemeral {
         labels.insert("io.oskit.ephemeral".to_string(), "true".to_string());
+    }
+    if let Some(ref vnc_spec) = args.vnc {
+        labels.insert("io.oskit.vnc".to_string(), vnc_spec.clone());
     }
 
     let mut exposed_ports: HashMap<String, Value> = HashMap::new();
@@ -131,13 +128,28 @@ pub async fn cmd_run(
         ..Default::default()
     };
 
-    let created = client
+    let created = match client
         .create_container(
             args.name.as_deref(),
             args.platform.as_deref(),
             &create_req,
         )
-        .await?;
+        .await
+    {
+        Ok(c) => c,
+        Err(ClientError::Api { status: 404, .. }) => {
+            eprintln!("Unable to find image '{}' locally", args.image);
+            pull_with_progress(&client, &args.image, args.platform.as_deref()).await?;
+            client
+                .create_container(
+                    args.name.as_deref(),
+                    args.platform.as_deref(),
+                    &create_req,
+                )
+                .await?
+        }
+        Err(e) => return Err(e.into()),
+    };
     let cid = created.id;
 
     if args.detach {

@@ -13,8 +13,12 @@ mod windows;
 
 #[cfg(unix)]
 pub(crate) use unix::*;
+#[cfg(unix)]
+pub use unix::cidr_to_ip_and_netmask;
 #[cfg(windows)]
 pub(crate) use windows::*;
+#[cfg(windows)]
+pub use windows::run_windows_service;
 
 pub trait PtyControl: Send + Sync {
     fn resize(&self, cols: u16, rows: u16) -> io::Result<()>;

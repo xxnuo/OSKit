@@ -32,8 +32,17 @@ const AGENT_TARGETS: &[(&str, &str)] = &[
     ("aarch64-apple-darwin", "oskit-agent-darwin-arm64"),
 ];
 
-const ALPINE_FALLBACK_URL: &str =
+const ALPINE_FALLBACK_AMD64_URL: &str =
     "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz";
+
+const ALPINE_LATEST_ARM64_YAML: &str =
+    "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/latest-releases.yaml";
+
+const ALPINE_FALLBACK_ARM64_URL: &str =
+    "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz";
+
+const ALPINE_FALLBACK_ARM64_SHA256: &str =
+    "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964";
 
 const DEFAULT_LINUX_PACKAGES: &[&str] = &["bash", "curl", "fio", "iproute2"];
 
@@ -67,21 +76,30 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Build a rootless Direct-Kernel Linux amd64 base image (vmlinuz, base.raw, vm.config.json)
+    /// Build custom OSKit Linux LTS guest kernels (x86_64 bzImage / arm64 Image)
+    BuildKernels {
+        /// Target architecture(s) to build
+        #[arg(long, value_enum, default_value_t = KernelArch::All)]
+        arch: KernelArch,
+    },
+    /// Build a rootless Direct-Kernel Linux base image (vmlinuz, base.raw, vm.config.json)
     BuildLinuxBase {
+        /// Target guest architecture (amd64 or arm64)
+        #[arg(long, value_enum, default_value_t = BaseArch::Amd64)]
+        arch: BaseArch,
         /// Output directory for vmlinuz, base.raw, vm.config.json, and rootfs staging
         #[arg(long)]
         output: Option<PathBuf>,
         /// Virtual disk size in GiB
         #[arg(long, default_value_t = 4)]
         size_gb: u64,
-        /// Path to static oskit-agent-linux-amd64 binary
+        /// Path to static oskit-agent-linux-<arch> binary
         #[arg(long)]
         agent: Option<PathBuf>,
-        /// Path to Linux kernel image (bzImage)
+        /// Path to Linux kernel image (bzImage for amd64, Image for arm64)
         #[arg(long)]
         kernel: Option<PathBuf>,
-        /// Path to host kernel modules directory (/lib/modules/<kver>)
+        /// Path to host kernel modules directory (/lib/modules/<kver>); skipped for custom module-less kernels
         #[arg(long)]
         modules_dir: Option<PathBuf>,
         /// Docker Alpine image to export rootfs from
@@ -91,18 +109,94 @@ enum Commands {
         #[arg(long)]
         skip_packages: bool,
     },
-    /// Package oskit, oskit-qemu-*, firmware, and 6-platform agents into a runtime archive
+    /// Build/archive cross-platform oskit binaries, 6 agents, kernels, and QEMU runtimes
     Dist {
-        /// Output directory for the archive and .sha256 checksum
-        #[arg(long)]
-        output: Option<PathBuf>,
-        /// Runtime staging directory containing bin/, share/firmware/, and agents/
+        /// Output directory for staged distribution artifacts and dist-manifest.json
+        #[arg(long = "out-dir", visible_alias = "output")]
+        out_dir: Option<PathBuf>,
+        /// Linux runtime directory (defaults to .tmp/runtime)
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
-        /// Explicit path to the oskit main binary
+        /// Windows WHPX runtime directory (defaults to .tmp/runtime-windows)
+        #[arg(long)]
+        windows_runtime_dir: Option<PathBuf>,
+        /// Explicit path to the Linux x86_64 oskit main binary
         #[arg(long)]
         bin: Option<PathBuf>,
+        /// Skip building host CLI/daemon binaries and archive existing build outputs
+        #[arg(long)]
+        skip_build: bool,
+        /// Also emit a compressed .tar.gz archive for the Linux runtime bundle
+        #[arg(long)]
+        archive: bool,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum KernelArch {
+    All,
+    Amd64,
+    Arm64,
+}
+
+impl KernelArch {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Amd64 => "amd64",
+            Self::Arm64 => "arm64",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum BaseArch {
+    Amd64,
+    Arm64,
+}
+
+impl BaseArch {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Amd64 => "amd64",
+            Self::Arm64 => "arm64",
+        }
+    }
+
+    fn kernel_arch(self) -> &'static str {
+        match self {
+            Self::Amd64 => "x86_64",
+            Self::Arm64 => "aarch64",
+        }
+    }
+
+    fn agent_filename(self) -> &'static str {
+        match self {
+            Self::Amd64 => "oskit-agent-linux-amd64",
+            Self::Arm64 => "oskit-agent-linux-arm64",
+        }
+    }
+
+    fn machine(self) -> &'static str {
+        match self {
+            Self::Amd64 => "q35",
+            Self::Arm64 => "virt",
+        }
+    }
+
+    fn console_dev(self) -> &'static str {
+        match self {
+            Self::Amd64 => "ttyS0",
+            Self::Arm64 => "ttyAMA0",
+        }
+    }
+
+    fn docker_platform(self) -> &'static str {
+        match self {
+            Self::Amd64 => "linux/amd64",
+            Self::Arm64 => "linux/arm64",
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -148,11 +242,23 @@ struct AgentsManifest {
 }
 
 #[derive(Serialize)]
+struct DistFileEntry {
+    path: String,
+    category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    size_bytes: u64,
+    sha256: String,
+}
+
+#[derive(Serialize)]
 struct DistManifest {
     version: String,
-    host_os: String,
-    host_arch: String,
-    files: Vec<FileEntry>,
+    generated_at_unix: u64,
+    total_files: usize,
+    total_bytes: u64,
+    category_bytes: BTreeMap<String, u64>,
+    files: Vec<DistFileEntry>,
 }
 
 #[derive(Serialize)]
@@ -331,6 +437,19 @@ fn cmd_build_agents(release: bool, output: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn cmd_build_kernels(arch: KernelArch) -> Result<()> {
+    let root = workspace_root();
+    let script = root.join("kernel-custom/scripts/build-kernels.sh");
+    if !script.is_file() {
+        bail!("kernel build script not found: {}", script.display());
+    }
+    let mut cmd = Command::new("bash");
+    cmd.current_dir(&root)
+        .arg(&script)
+        .args(["--arch", arch.as_str()]);
+    ensure_success(&mut cmd, &format!("bash {} --arch {}", script.display(), arch.as_str()))
+}
+
 fn cmd_build_qemu(platform: Option<QemuPlatform>) -> Result<()> {
     let root = workspace_root();
     let platform = match platform {
@@ -492,7 +611,124 @@ fn export_docker_container(container_name: &str, rootfs_dir: &Path) -> Result<()
     Ok(())
 }
 
+fn fetch_latest_alpine_arm64_minirootfs() -> (String, Option<String>) {
+    let yaml_res = Command::new("curl")
+        .args(["-fsSL", "--retry", "2", "--max-time", "15", ALPINE_LATEST_ARM64_YAML])
+        .output();
+    if let Ok(out) = yaml_res {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut in_minirootfs = false;
+            let mut file_name: Option<String> = None;
+            let mut sha256: Option<String> = None;
+            for raw in text.lines() {
+                let line = raw.trim();
+                if line == "-" {
+                    if let Some(f) = file_name.take() {
+                        let url = format!(
+                            "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/{f}"
+                        );
+                        return (url, sha256.take());
+                    }
+                    in_minirootfs = false;
+                    sha256 = None;
+                    continue;
+                }
+                if line == "flavor: alpine-minirootfs" {
+                    in_minirootfs = true;
+                } else if in_minirootfs {
+                    if let Some(rest) = line.strip_prefix("file:") {
+                        file_name = Some(rest.trim().trim_matches('"').to_string());
+                    } else if let Some(rest) = line.strip_prefix("sha256:") {
+                        sha256 = Some(rest.trim().trim_matches('"').to_string());
+                    }
+                }
+            }
+            if let Some(f) = file_name {
+                let url = format!(
+                    "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/{f}"
+                );
+                return (url, sha256);
+            }
+        }
+    }
+    (
+        ALPINE_FALLBACK_ARM64_URL.to_string(),
+        Some(ALPINE_FALLBACK_ARM64_SHA256.to_string()),
+    )
+}
+
+fn download_and_extract_minirootfs(
+    arch: BaseArch,
+    output_dir: &Path,
+    rootfs_dir: &Path,
+) -> Result<()> {
+    let cache_dir = output_dir.join(".cache");
+    fs::create_dir_all(&cache_dir).with_context(|| format!("mkdir {}", cache_dir.display()))?;
+
+    let (url, expected_sha256, cache_name) = match arch {
+        BaseArch::Amd64 => (
+            ALPINE_FALLBACK_AMD64_URL.to_string(),
+            None,
+            "alpine-minirootfs-x86_64.tar.gz",
+        ),
+        BaseArch::Arm64 => {
+            let (u, s) = fetch_latest_alpine_arm64_minirootfs();
+            (u, s, "alpine-minirootfs-aarch64.tar.gz")
+        }
+    };
+
+    let tarball = cache_dir.join(cache_name);
+    let need_download = if tarball.is_file() {
+        if let Some(ref want) = expected_sha256 {
+            let (_, got) = sha256_file(&tarball)?;
+            if &got != want {
+                eprintln!("cached {} sha256 mismatch, re-downloading...", tarball.display());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+
+    if need_download {
+        let part = cache_dir.join(format!("{cache_name}.part"));
+        eprintln!("downloading {url}...");
+        ensure_success(
+            Command::new("curl")
+                .args(["-fSL", "--retry", "3", "--retry-delay", "2", "-o"])
+                .arg(&part)
+                .arg(&url),
+            "curl alpine-minirootfs",
+        )?;
+        if let Some(ref want) = expected_sha256 {
+            let (_, got) = sha256_file(&part)?;
+            if &got != want {
+                let _ = fs::remove_file(&part);
+                bail!("alpine-minirootfs sha256 mismatch: expected {want}, got {got}");
+            }
+            println!("verified {} sha256:{got}", cache_name);
+        }
+        fs::rename(&part, &tarball)
+            .with_context(|| format!("rename {} -> {}", part.display(), tarball.display()))?;
+    }
+
+    ensure_success(
+        Command::new("tar")
+            .args(["-xzpf"])
+            .arg(&tarball)
+            .arg("-C")
+            .arg(rootfs_dir),
+        "tar extract alpine-minirootfs",
+    )
+}
+
 fn populate_alpine_rootfs(
+    arch: BaseArch,
     output_dir: &Path,
     rootfs_dir: &Path,
     alpine_image: &str,
@@ -504,6 +740,12 @@ fn populate_alpine_rootfs(
     }
     fs::create_dir_all(rootfs_dir)
         .with_context(|| format!("mkdir {}", rootfs_dir.display()))?;
+
+    // For arm64 on a non-arm64 host, prefer the verified official Alpine minirootfs tarball directly
+    // (fast, deterministic, no binfmt_misc emulation required).
+    if arch == BaseArch::Arm64 && env::consts::ARCH != "aarch64" {
+        return download_and_extract_minirootfs(arch, output_dir, rootfs_dir);
+    }
 
     let docker_ok = Command::new("docker")
         .arg("version")
@@ -518,7 +760,7 @@ fn populate_alpine_rootfs(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let cname = format!("oskit-alpine-base-{}-{stamp}", std::process::id());
+        let cname = format!("oskit-alpine-base-{}-{}-{stamp}", arch.as_str(), std::process::id());
         let mut exported = false;
 
         if !skip_packages {
@@ -527,9 +769,23 @@ fn populate_alpine_rootfs(
                 "apk add --no-cache {} && rm -rf /var/cache/apk/*",
                 DEFAULT_LINUX_PACKAGES.join(" ")
             );
-            eprintln!("preparing Alpine rootfs with packages ({})...", DEFAULT_LINUX_PACKAGES.join(", "));
+            eprintln!(
+                "preparing Alpine {} rootfs with packages ({})...",
+                arch.as_str(),
+                DEFAULT_LINUX_PACKAGES.join(", ")
+            );
             let run_res = Command::new("docker")
-                .args(["run", "--name", &cname, alpine_image, "sh", "-c", &pkg_cmd])
+                .args([
+                    "run",
+                    "--platform",
+                    arch.docker_platform(),
+                    "--name",
+                    &cname,
+                    alpine_image,
+                    "sh",
+                    "-c",
+                    &pkg_cmd,
+                ])
                 .status();
             match run_res {
                 Ok(status) if status.success() => {
@@ -549,11 +805,18 @@ fn populate_alpine_rootfs(
         }
 
         if !exported {
-            let bare_name = format!("oskit-alpine-bare-{}-{stamp}", std::process::id());
+            let bare_name = format!("oskit-alpine-bare-{}-{}-{stamp}", arch.as_str(), std::process::id());
             let guard = ContainerGuard::new(bare_name.clone());
-            eprintln!("exporting bare Alpine rootfs from {alpine_image}...");
+            eprintln!("exporting bare Alpine {} rootfs from {alpine_image}...", arch.as_str());
             let created = Command::new("docker")
-                .args(["create", "--name", &bare_name, alpine_image])
+                .args([
+                    "create",
+                    "--platform",
+                    arch.docker_platform(),
+                    "--name",
+                    &bare_name,
+                    alpine_image,
+                ])
                 .stdout(Stdio::null())
                 .status();
             if let Ok(status) = created {
@@ -573,27 +836,7 @@ fn populate_alpine_rootfs(
     }
 
     // Fallback: fetch official alpine-minirootfs tarball inside output cache (never /tmp).
-    let cache_dir = output_dir.join(".cache");
-    fs::create_dir_all(&cache_dir).with_context(|| format!("mkdir {}", cache_dir.display()))?;
-    let tarball = cache_dir.join("alpine-minirootfs-x86_64.tar.gz");
-    if !tarball.is_file() {
-        eprintln!("downloading fallback {ALPINE_FALLBACK_URL}...");
-        ensure_success(
-            Command::new("curl")
-                .args(["-fsSL", "-o"])
-                .arg(&tarball)
-                .arg(ALPINE_FALLBACK_URL),
-            "curl alpine-minirootfs",
-        )?;
-    }
-    ensure_success(
-        Command::new("tar")
-            .args(["-xzpf"])
-            .arg(&tarball)
-            .arg("-C")
-            .arg(rootfs_dir),
-        "tar extract alpine-minirootfs",
-    )
+    download_and_extract_minirootfs(arch, output_dir, rootfs_dir)
 }
 
 fn module_stem(rel_path: &str) -> &str {
@@ -736,7 +979,13 @@ fn install_kernel_modules(rootfs_dir: &Path, modules_dir: &Path) -> Result<(Stri
     Ok((kver, guest_paths))
 }
 
-fn write_oskit_init(rootfs_dir: &Path, kver: &str, size_gb: u64) -> Result<()> {
+fn write_oskit_init(
+    rootfs_dir: &Path,
+    arch: BaseArch,
+    kver: &str,
+    size_gb: u64,
+    builtin_kernel: bool,
+) -> Result<()> {
     for dir in [
         "proc",
         "sys",
@@ -759,7 +1008,21 @@ fn write_oskit_init(rootfs_dir: &Path, kver: &str, size_gb: u64) -> Result<()> {
     set_mode(&rootfs_dir.join("tmp"), 0o1777)?;
     set_mode(&rootfs_dir.join("dev/shm"), 0o1777)?;
 
-    let init_script = r#"#!/bin/sh
+    let module_loader = if builtin_kernel {
+        ""
+    } else {
+        r#"
+# Load VirtIO networking and vsock modules in resolved dependency order.
+if [ -f /etc/oskit/modules.load ]; then
+    while IFS= read -r mod; do
+        [ -n "$mod" ] && [ -f "$mod" ] && insmod "$mod" 2>/dev/null || true
+    done < /etc/oskit/modules.load
+fi
+"#
+    };
+
+    let init_script = format!(
+        r#"#!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
 export TERM=xterm-256color
@@ -772,14 +1035,7 @@ mount -t devpts -o gid=5,mode=620 devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
 mount -t tmpfs -o mode=0755 tmpfs /run 2>/dev/null || true
 mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null || true
-
-# Load VirtIO networking and vsock modules in resolved dependency order.
-if [ -f /etc/oskit/modules.load ]; then
-    while IFS= read -r mod; do
-        [ -n "$mod" ] && [ -f "$mod" ] && insmod "$mod" 2>/dev/null || true
-    done < /etc/oskit/modules.load
-fi
-
+{module_loader}
 # Create /dev/virtio-ports/<name> symlinks without udev.
 for port in /sys/class/virtio-ports/*; do
     [ -e "$port/name" ] || continue
@@ -804,7 +1060,8 @@ if grep -qw 'oskit.dhcp=1' /proc/cmdline 2>/dev/null; then
 fi
 
 exec /usr/local/bin/oskit-agent
-"#;
+"#
+    );
 
     let init_path = rootfs_dir.join("sbin/oskit-init");
     fs::write(&init_path, init_script)
@@ -834,17 +1091,21 @@ exec /usr/local/bin/oskit-agent
     )?;
     fs::write(
         rootfs_dir.join("etc/oskit/image-meta.env"),
-        format!("OSKIT_ARCH=amd64\nOSKIT_KERNEL={kver}\nOSKIT_DISK_GB={size_gb}\n"),
+        format!(
+            "OSKIT_ARCH={}\nOSKIT_KERNEL={kver}\nOSKIT_DISK_GB={size_gb}\n",
+            arch.as_str()
+        ),
     )?;
     let _ = fs::remove_dir_all(rootfs_dir.join("var/cache/apk"));
     fs::create_dir_all(rootfs_dir.join("var/cache/apk"))?;
     Ok(())
 }
 
-fn find_default_agent(root: &Path) -> Result<PathBuf> {
+fn find_default_agent(root: &Path, arch: BaseArch) -> Result<PathBuf> {
+    let fname = arch.agent_filename();
     let candidates = [
-        root.join(".tmp/runtime/agents/oskit-agent-linux-amd64"),
-        root.join(".tmp/agents/oskit-agent-linux-amd64"),
+        root.join(".tmp/agents").join(fname),
+        root.join(".tmp/runtime/agents").join(fname),
     ];
     for c in candidates {
         if c.is_file() {
@@ -852,25 +1113,70 @@ fn find_default_agent(root: &Path) -> Result<PathBuf> {
         }
     }
     bail!(
-        "oskit-agent-linux-amd64 not found (checked .tmp/runtime/agents and .tmp/agents); pass --agent or run cargo xtask build-agents"
+        "{fname} not found (checked .tmp/agents and .tmp/runtime/agents); pass --agent or run cargo xtask build-agents"
     )
 }
 
-fn find_default_kernel(kver: &str) -> Result<PathBuf> {
-    let candidates = [
-        PathBuf::from("/boot/vmlinuz-linux"),
-        PathBuf::from(format!("/boot/vmlinuz-{kver}")),
-        PathBuf::from("/boot/vmlinuz"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return Ok(c);
-        }
+fn read_custom_kernel_version(root: &Path) -> Option<String> {
+    let v = fs::read_to_string(root.join("kernel-custom/VERSION")).ok()?;
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("{trimmed}-oskit"))
     }
-    bail!("no readable Linux kernel image found under /boot; pass --kernel")
 }
 
+fn find_default_kernel(root: &Path, arch: BaseArch, host_kver: Option<&str>) -> Result<(PathBuf, bool)> {
+    let custom_name = format!("oskit-vmlinuz-{}", arch.kernel_arch());
+    let custom_candidates = [
+        root.join(".tmp/kernels").join(&custom_name),
+        root.join(".tmp/runtime/share/kernels").join(&custom_name),
+    ];
+    for c in custom_candidates {
+        if c.is_file() {
+            return Ok((c, true));
+        }
+    }
+
+    if arch == BaseArch::Amd64 {
+        let mut host_candidates = vec![PathBuf::from("/boot/vmlinuz-linux")];
+        if let Some(kver) = host_kver {
+            host_candidates.push(PathBuf::from(format!("/boot/vmlinuz-{kver}")));
+        }
+        host_candidates.push(PathBuf::from("/boot/vmlinuz"));
+        for c in host_candidates {
+            if c.is_file() {
+                return Ok((c, false));
+            }
+        }
+    }
+
+    bail!(
+        "no kernel image found for {} (expected .tmp/kernels/{custom_name}); run cargo xtask build-kernels or pass --kernel",
+        arch.as_str()
+    )
+}
+
+fn is_custom_kernel_path(root: &Path, path: &Path) -> bool {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for dir in [
+        root.join(".tmp/kernels"),
+        root.join(".tmp/runtime/share/kernels"),
+    ] {
+        let dir_canon = fs::canonicalize(&dir).unwrap_or(dir);
+        if canon.starts_with(&dir_canon) {
+            return true;
+        }
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("oskit-vmlinuz-"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_build_linux_base(
+    arch: BaseArch,
     output: Option<PathBuf>,
     size_gb: u64,
     agent: Option<PathBuf>,
@@ -883,41 +1189,68 @@ fn cmd_build_linux_base(
         bail!("--size-gb must be greater than 0");
     }
     let root = workspace_root();
-    let out_dir = output.unwrap_or_else(|| root.join(".tmp/base-linux-amd64"));
+    let out_dir = output.unwrap_or_else(|| root.join(format!(".tmp/base-linux-{}", arch.as_str())));
     fs::create_dir_all(&out_dir).with_context(|| format!("mkdir {}", out_dir.display()))?;
 
-    let kver_host = host_kernel_release()?;
+    let host_kver = host_kernel_release().ok();
     let agent_path = match agent {
         Some(p) => p,
-        None => find_default_agent(&root)?,
+        None => find_default_agent(&root, arch)?,
     };
     if !agent_path.is_file() {
         bail!("agent binary not found: {}", agent_path.display());
     }
-    let kernel_path = match kernel {
-        Some(p) => p,
-        None => find_default_kernel(&kver_host)?,
+    let (kernel_path, mut is_custom_kernel) = match kernel {
+        Some(p) => {
+            let custom = is_custom_kernel_path(&root, &p);
+            (p, custom)
+        }
+        None => find_default_kernel(&root, arch, host_kver.as_deref())?,
     };
     if !kernel_path.is_file() {
         bail!("kernel image not found: {}", kernel_path.display());
     }
-    let modules_dir = modules_dir.unwrap_or_else(|| PathBuf::from(format!("/lib/modules/{kver_host}")));
-    if !modules_dir.is_dir() {
-        bail!("modules directory not found: {}", modules_dir.display());
+    if modules_dir.is_some() {
+        is_custom_kernel = false;
     }
 
     let rootfs_dir = out_dir.join("rootfs");
-    populate_alpine_rootfs(&out_dir, &rootfs_dir, &alpine_image, skip_packages)?;
+    populate_alpine_rootfs(arch, &out_dir, &rootfs_dir, &alpine_image, skip_packages)?;
 
     // Inject static oskit-agent binary.
     let agent_dst = rootfs_dir.join("usr/local/bin/oskit-agent");
     copy_file_with_mode(&agent_path, &agent_dst, 0o755)?;
 
-    // Decompress and install VirtIO net/vsock kernel modules in dependency order.
-    let (kver, loaded_modules) = install_kernel_modules(&rootfs_dir, &modules_dir)?;
+    // Skip host .ko injection when using a custom module-less built-in kernel (or arm64 without explicit --modules-dir).
+    let (kver, loaded_modules) = if is_custom_kernel || (arch == BaseArch::Arm64 && modules_dir.is_none()) {
+        let label = read_custom_kernel_version(&root).unwrap_or_else(|| {
+            kernel_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("custom-oskit")
+                .to_string()
+        });
+        println!("using built-in module-less kernel ({label}): skipping /lib/modules injection");
+        (label, Vec::new())
+    } else {
+        let mod_dir = match modules_dir {
+            Some(p) => p,
+            None => {
+                let kver = host_kver
+                    .clone()
+                    .context("failed to detect host kernel release for /lib/modules")?;
+                PathBuf::from(format!("/lib/modules/{kver}"))
+            }
+        };
+        if !mod_dir.is_dir() {
+            bail!("modules directory not found: {}", mod_dir.display());
+        }
+        install_kernel_modules(&rootfs_dir, &mod_dir)?
+    };
 
     // Write fast /sbin/oskit-init and metadata.
-    write_oskit_init(&rootfs_dir, &kver, size_gb)?;
+    let builtin_kernel = loaded_modules.is_empty();
+    write_oskit_init(&rootfs_dir, arch, &kver, size_gb, builtin_kernel)?;
 
     // Create sparse ext4 image without root/sudo mount.
     let raw_tmp = out_dir.join("base.raw.tmp");
@@ -954,18 +1287,28 @@ fn cmd_build_linux_base(
     // Write vm.config.json compatible with oskit-image's VmImageConfig schema.
     let mut labels = BTreeMap::new();
     labels.insert("io.oskit.kernel".to_string(), kver.clone());
-    labels.insert("io.oskit.agent".to_string(), "oskit-agent-linux-amd64".to_string());
+    labels.insert("io.oskit.agent".to_string(), arch.agent_filename().to_string());
     labels.insert("io.oskit.modules".to_string(), loaded_modules.len().to_string());
+
+    let cmdline = format!(
+        "console={} root=/dev/vda rootfstype=ext4 rw rootwait init=/sbin/oskit-init quiet loglevel=3 random.trust_cpu=on",
+        arch.console_dev()
+    );
+    let origin = if arch == BaseArch::Arm64 && env::consts::ARCH != "aarch64" {
+        "alpine-minirootfs-aarch64"
+    } else {
+        alpine_image.as_str()
+    };
 
     let vm_cfg = VmImageConfig {
         os: "linux".to_string(),
-        architecture: "amd64".to_string(),
+        architecture: arch.as_str().to_string(),
         boot: VmBootConfig {
             mode: "direct-kernel",
-            machine: "q35".to_string(),
+            machine: arch.machine().to_string(),
             kernel_filename: "vmlinuz".to_string(),
             initrd_filename: None,
-            cmdline: "console=ttyS0 root=/dev/vda rootfstype=ext4 rw rootwait init=/sbin/oskit-init quiet loglevel=3 random.trust_cpu=on".to_string(),
+            cmdline,
             hyperv_enlightenments: false,
             disk_bus: "virtio-blk".to_string(),
         },
@@ -990,7 +1333,7 @@ fn cmd_build_linux_base(
         },
         rootfs_diff_ids: Vec::new(),
         history: vec![VmHistoryEntry {
-            created_by: format!("xtask build-linux-base ({alpine_image}, kernel {kver})"),
+            created_by: format!("xtask build-linux-base --arch {} ({origin}, kernel {kver})", arch.as_str()),
             empty_layer: false,
         }],
     };
@@ -998,7 +1341,7 @@ fn cmd_build_linux_base(
     fs::write(&cfg_path, serde_json::to_vec_pretty(&vm_cfg)?)
         .with_context(|| format!("write {}", cfg_path.display()))?;
 
-    println!("built Linux base image in {}", out_dir.display());
+    println!("built Linux {} base image in {}", arch.as_str(), out_dir.display());
     println!("  vmlinuz:        {}", vmlinuz_dst.display());
     println!("  base.raw:       {}", raw_final.display());
     println!("  vm.config.json: {}", cfg_path.display());
@@ -1025,198 +1368,393 @@ fn find_oskit_bin(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
     bail!("oskit binary not found under target/{{release,fast,debug}}/{exe}; build oskit or pass --bin")
 }
 
-fn copy_dir_files(
-    src_dir: &Path,
-    dst_dir: &Path,
-    rel_prefix: &str,
-    predicate: impl Fn(&str) -> bool,
-    mode: u32,
-    files_out: &mut Vec<FileEntry>,
+fn copy_tree_recursive(
+    src_root: &Path,
+    dst_root: &Path,
+    dist_base: &Path,
+    category: &str,
+    files_out: &mut Vec<DistFileEntry>,
 ) -> Result<usize> {
-    if !src_dir.is_dir() {
+    if !src_root.is_dir() {
         return Ok(0);
     }
-    let mut names: Vec<PathBuf> = fs::read_dir(src_dir)?
+    let mut entries: Vec<PathBuf> = fs::read_dir(src_root)
+        .with_context(|| format!("readdir {}", src_root.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
         .collect();
-    names.sort();
+    entries.sort();
 
     let mut count = 0usize;
-    for path in names {
-        let fname = path
+    for path in entries {
+        let name = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_string();
-        if !predicate(&fname) {
-            continue;
+            .unwrap_or_default();
+        if path.is_dir() {
+            count += copy_tree_recursive(&path, &dst_root.join(name), dist_base, category, files_out)?;
+        } else if path.is_file() {
+            let dst = dst_root.join(name);
+            let mode = if src_root.file_name().and_then(|s| s.to_str()) == Some("bin") {
+                0o755
+            } else {
+                0o644
+            };
+            copy_file_with_mode(&path, &dst, mode)?;
+            let (size_bytes, sha256) = sha256_file(&dst)?;
+            let rel = dst
+                .strip_prefix(dist_base)
+                .unwrap_or(&dst)
+                .to_string_lossy()
+                .replace('\\', "/");
+            files_out.push(DistFileEntry {
+                path: rel,
+                category: category.to_string(),
+                target: None,
+                size_bytes,
+                sha256,
+            });
+            count += 1;
         }
-        let dst = dst_dir.join(&fname);
-        copy_file_with_mode(&path, &dst, mode)?;
-        let (size_bytes, sha256) = sha256_file(&dst)?;
-        files_out.push(FileEntry {
-            name: format!("{rel_prefix}/{fname}"),
-            target: None,
-            size_bytes,
-            sha256,
-        });
-        count += 1;
     }
     Ok(count)
 }
 
+fn ensure_cargo_tmp_dir(root: &Path) -> Result<PathBuf> {
+    let dir = root.join(".tmp/cargo-tmp");
+    fs::create_dir_all(&dir).with_context(|| format!("mkdir {}", dir.display()))?;
+    Ok(dir)
+}
+
+fn record_dist_file(
+    src: &Path,
+    dst: &Path,
+    dist_base: &Path,
+    category: &str,
+    target: Option<&str>,
+    mode: u32,
+    files_out: &mut Vec<DistFileEntry>,
+) -> Result<()> {
+    copy_file_with_mode(src, dst, mode)?;
+    let (size_bytes, sha256) = sha256_file(dst)?;
+    let rel = dst
+        .strip_prefix(dist_base)
+        .unwrap_or(dst)
+        .to_string_lossy()
+        .replace('\\', "/");
+    files_out.push(DistFileEntry {
+        path: rel,
+        category: category.to_string(),
+        target: target.map(str::to_string),
+        size_bytes,
+        sha256,
+    });
+    Ok(())
+}
+
 fn cmd_dist(
-    output: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
+    windows_runtime_dir: Option<PathBuf>,
     bin: Option<PathBuf>,
+    skip_build: bool,
+    archive: bool,
 ) -> Result<()> {
     let root = workspace_root();
-    let out_dir = output.unwrap_or_else(|| root.join("dist"));
-    let runtime_dir = runtime_dir.unwrap_or_else(|| root.join(".tmp/runtime"));
+    let out_dir = out_dir.unwrap_or_else(|| root.join(".tmp/dist"));
+    let linux_rt_dir = runtime_dir.unwrap_or_else(|| root.join(".tmp/runtime"));
+    let win_rt_dir = windows_runtime_dir.unwrap_or_else(|| root.join(".tmp/runtime-windows"));
+    let cargo_tmp = ensure_cargo_tmp_dir(&root)?;
+    let target_root = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)
+            .with_context(|| format!("clean {}", out_dir.display()))?;
+    }
     fs::create_dir_all(&out_dir).with_context(|| format!("mkdir {}", out_dir.display()))?;
 
-    let oskit_bin = find_oskit_bin(&root, bin)?;
-    let version = env!("CARGO_PKG_VERSION");
-    let bundle_name = format!(
-        "oskit-runtime-{}-{}-{version}",
-        env::consts::OS,
-        env::consts::ARCH
-    );
+    // 1. Build host CLI/daemon binaries for Linux x86_64 (fast), Linux aarch64-musl (release via zigbuild),
+    //    and Windows x86_64-gnu (release).
+    let linux_x64_bin = match bin {
+        Some(p) => {
+            if !p.is_file() {
+                bail!("oskit binary not found: {}", p.display());
+            }
+            p
+        }
+        None => {
+            if !skip_build {
+                eprintln!("building oskit for Linux x86_64 (--profile fast)...");
+                let mut cmd = Command::new("cargo");
+                cmd.current_dir(&root)
+                    .env("TMPDIR", &cargo_tmp)
+                    .args(["build", "--profile", "fast", "-p", "oskit"]);
+                ensure_success(&mut cmd, "cargo build --profile fast -p oskit")?;
+            }
+            let p = target_root.join("fast/oskit");
+            if p.is_file() {
+                p
+            } else {
+                find_oskit_bin(&root, None)?
+            }
+        }
+    };
 
-    let stage_parent = out_dir.join(".oskit-dist-stage");
-    if stage_parent.exists() {
-        fs::remove_dir_all(&stage_parent)?;
+    let linux_arm64_bin = target_root.join("aarch64-unknown-linux-musl/release/oskit");
+    if !skip_build {
+        eprintln!("building oskit for aarch64-unknown-linux-musl (cargo zigbuild --release)...");
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(&root)
+            .env("TMPDIR", &cargo_tmp)
+            .env("RUSTC_WRAPPER", "")
+            .args([
+                "zigbuild",
+                "--release",
+                "-p",
+                "oskit",
+                "--target",
+                "aarch64-unknown-linux-musl",
+            ]);
+        ensure_success(&mut cmd, "cargo zigbuild aarch64-unknown-linux-musl oskit")?;
     }
-    let stage_root = stage_parent.join(&bundle_name);
-    fs::create_dir_all(stage_root.join("bin"))?;
+    if !linux_arm64_bin.is_file() {
+        bail!(
+            "missing {} (omit --skip-build to compile)",
+            linux_arm64_bin.display()
+        );
+    }
 
-    let result = (|| -> Result<()> {
-        let mut files = Vec::new();
+    let win_x64_bin = target_root.join("x86_64-pc-windows-gnu/release/oskit.exe");
+    if !skip_build {
+        eprintln!("building oskit.exe for x86_64-pc-windows-gnu (--release)...");
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(&root)
+            .env("TMPDIR", &cargo_tmp)
+            .env("RUSTC_WRAPPER", "")
+            .args([
+                "build",
+                "--release",
+                "-p",
+                "oskit",
+                "--target",
+                "x86_64-pc-windows-gnu",
+            ]);
+        ensure_success(&mut cmd, "cargo build x86_64-pc-windows-gnu oskit")?;
+    }
+    if !win_x64_bin.is_file() {
+        bail!(
+            "missing {} (omit --skip-build to compile)",
+            win_x64_bin.display()
+        );
+    }
 
-        // 1. oskit main binary
-        let oskit_fname = oskit_bin
+    let mut files = Vec::<DistFileEntry>::new();
+
+    // Archive host CLI/daemon binaries
+    record_dist_file(
+        &linux_x64_bin,
+        &out_dir.join("bin/linux-x86_64/oskit"),
+        &out_dir,
+        "oskit-bin",
+        Some("x86_64-unknown-linux-gnu"),
+        0o755,
+        &mut files,
+    )?;
+    record_dist_file(
+        &linux_arm64_bin,
+        &out_dir.join("bin/linux-aarch64-musl/oskit"),
+        &out_dir,
+        "oskit-bin",
+        Some("aarch64-unknown-linux-musl"),
+        0o755,
+        &mut files,
+    )?;
+    record_dist_file(
+        &win_x64_bin,
+        &out_dir.join("bin/windows-x86_64-gnu/oskit.exe"),
+        &out_dir,
+        "oskit-bin",
+        Some("x86_64-pc-windows-gnu"),
+        0o755,
+        &mut files,
+    )?;
+
+    // 2. Archive 6-platform oskit-agent binaries (.tmp/agents)
+    let agents_src = if root.join(".tmp/agents").is_dir() {
+        root.join(".tmp/agents")
+    } else {
+        linux_rt_dir.join("agents")
+    };
+    let mut agent_entries: Vec<PathBuf> = fs::read_dir(&agents_src)
+        .with_context(|| format!("readdir {}", agents_src.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("oskit-agent-"))
+        })
+        .collect();
+    agent_entries.sort();
+    if agent_entries.is_empty() {
+        bail!("no oskit-agent-* binaries found in {}", agents_src.display());
+    }
+    for agent_path in agent_entries {
+        let fname = agent_path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("oskit")
-            .to_string();
-        let oskit_dst = stage_root.join("bin").join(&oskit_fname);
-        copy_file_with_mode(&oskit_bin, &oskit_dst, 0o755)?;
-        let (size_bytes, sha256) = sha256_file(&oskit_dst)?;
-        files.push(FileEntry {
-            name: format!("bin/{oskit_fname}"),
-            target: None,
-            size_bytes,
-            sha256,
-        });
-
-        // 2. oskit-qemu-* binaries
-        let qemu_count = copy_dir_files(
-            &runtime_dir.join("bin"),
-            &stage_root.join("bin"),
-            "bin",
-            |n| n.starts_with("oskit-qemu-"),
+            .unwrap_or_default();
+        let target = AGENT_TARGETS
+            .iter()
+            .find(|&&(_, name)| name == fname)
+            .map(|&(triple, _)| triple);
+        record_dist_file(
+            &agent_path,
+            &out_dir.join("agents").join(fname),
+            &out_dir,
+            "agent",
+            target,
             0o755,
             &mut files,
         )?;
-        if qemu_count == 0 {
-            eprintln!(
-                "warning: no oskit-qemu-* binaries found in {}",
-                runtime_dir.join("bin").display()
-            );
-        }
+    }
 
-        // 3. UEFI firmware files
-        let fw_count = copy_dir_files(
-            &runtime_dir.join("share/firmware"),
-            &stage_root.join("share/firmware"),
-            "share/firmware",
-            |_| true,
-            0o644,
-            &mut files,
-        )?;
-        if fw_count == 0 {
-            eprintln!(
-                "warning: no firmware files found in {}",
-                runtime_dir.join("share/firmware").display()
-            );
+    // 3. Archive dual-arch Linux LTS kernels (.tmp/kernels/oskit-vmlinuz-*)
+    let kernels_src = root.join(".tmp/kernels");
+    let mut kernel_count = 0usize;
+    if kernels_src.is_dir() {
+        let mut k_entries: Vec<PathBuf> = fs::read_dir(&kernels_src)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.starts_with("oskit-vmlinuz-"))
+            })
+            .collect();
+        k_entries.sort();
+        for kp in k_entries {
+            let fname = kp.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            let arch_target = if fname.ends_with(".config") {
+                None
+            } else if fname.contains("aarch64") {
+                Some("aarch64-linux")
+            } else if fname.contains("x86_64") {
+                Some("x86_64-linux")
+            } else {
+                None
+            };
+            record_dist_file(
+                &kp,
+                &out_dir.join("kernels").join(fname),
+                &out_dir,
+                "kernel",
+                arch_target,
+                0o644,
+                &mut files,
+            )?;
+            kernel_count += 1;
         }
+    }
+    if kernel_count == 0 {
+        eprintln!("warning: no oskit-vmlinuz-* files found in {}", kernels_src.display());
+    }
 
-        // 4. 6-platform oskit-agent binaries (prefer runtime_dir/agents, fallback .tmp/agents)
-        let agents_src = if runtime_dir.join("agents").is_dir() {
-            runtime_dir.join("agents")
-        } else {
-            root.join(".tmp/agents")
-        };
-        let agent_count = copy_dir_files(
-            &agents_src,
-            &stage_root.join("agents"),
-            "agents",
-            |n| n.starts_with("oskit-agent-"),
-            0o755,
-            &mut files,
-        )?;
-        if agent_count == 0 {
-            bail!(
-                "no oskit-agent-* binaries found in {} (run cargo xtask build-agents)",
-                agents_src.display()
-            );
-        }
-        let manifest_src = agents_src.join("manifest.json");
-        if manifest_src.is_file() {
-            let dst = stage_root.join("agents/manifest.json");
-            copy_file_with_mode(&manifest_src, &dst, 0o644)?;
-        }
+    // 4. Archive Linux static QEMU runtime (.tmp/runtime, including share/keymaps)
+    let linux_rt_count = copy_tree_recursive(
+        &linux_rt_dir,
+        &out_dir.join("runtime-linux"),
+        &out_dir,
+        "runtime-linux",
+        &mut files,
+    )?;
+    if linux_rt_count == 0 {
+        eprintln!("warning: no Linux runtime files found in {}", linux_rt_dir.display());
+    }
 
-        let manifest = DistManifest {
-            version: version.to_string(),
-            host_os: env::consts::OS.to_string(),
-            host_arch: env::consts::ARCH.to_string(),
-            files,
-        };
-        fs::write(
-            stage_root.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest)?,
-        )?;
+    // 5. Archive Windows WHPX QEMU runtime (.tmp/runtime-windows, exe + 15 DLLs + firmware + keymaps)
+    let win_rt_count = copy_tree_recursive(
+        &win_rt_dir,
+        &out_dir.join("runtime-windows"),
+        &out_dir,
+        "runtime-windows",
+        &mut files,
+    )?;
+    if win_rt_count == 0 {
+        eprintln!("warning: no Windows runtime files found in {}", win_rt_dir.display());
+    }
 
-        let archive_name = format!("{bundle_name}.tar.gz");
-        let archive_path = out_dir.join(&archive_name);
+    // 6. Compute totals and write dist-manifest.json
+    let mut category_bytes = BTreeMap::<String, u64>::new();
+    let mut total_bytes = 0u64;
+    for f in &files {
+        total_bytes = total_bytes.saturating_add(f.size_bytes);
+        *category_bytes.entry(f.category.clone()).or_insert(0) += f.size_bytes;
+    }
+    let generated_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    let manifest = DistManifest {
+        version: version.clone(),
+        generated_at_unix,
+        total_files: files.len(),
+        total_bytes,
+        category_bytes,
+        files,
+    };
+    let manifest_path = out_dir.join("dist-manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)
+        .with_context(|| format!("write {}", manifest_path.display()))?;
+
+    println!(
+        "archived {} files ({} bytes) into {}",
+        manifest.total_files,
+        manifest.total_bytes,
+        out_dir.display()
+    );
+    for (cat, bytes) in &manifest.category_bytes {
+        println!("  {cat:<16} {bytes} bytes");
+    }
+    println!("manifest: {}", manifest_path.display());
+
+    if archive {
+        let bundle_name = format!(
+            "oskit-runtime-{}-{}-{version}",
+            env::consts::OS,
+            env::consts::ARCH
+        );
+        let archive_path = out_dir.join(format!("{bundle_name}.tar.gz"));
         ensure_success(
             Command::new("tar")
                 .args(["-czf"])
                 .arg(&archive_path)
                 .args(["-C"])
-                .arg(&stage_parent)
-                .arg(&bundle_name),
+                .arg(&out_dir)
+                .args(["bin/linux-x86_64", "agents", "kernels", "runtime-linux", "dist-manifest.json"]),
             "tar -czf",
         )?;
-
         let (archive_size, archive_sha) = sha256_file(&archive_path)?;
-        let sha_path = out_dir.join(format!("{archive_name}.sha256"));
-        fs::write(&sha_path, format!("{archive_sha}  {archive_name}\n"))
+        let sha_path = out_dir.join(format!("{bundle_name}.tar.gz.sha256"));
+        fs::write(&sha_path, format!("{archive_sha}  {bundle_name}.tar.gz\n"))
             .with_context(|| format!("write {}", sha_path.display()))?;
+        println!("archive: {} ({archive_size} bytes, sha256:{archive_sha})", archive_path.display());
+    }
 
-        println!(
-            "packaged {} ({} bytes, sha256:{})",
-            archive_path.display(),
-            archive_size,
-            archive_sha
-        );
-        println!("checksum: {}", sha_path.display());
-        Ok(())
-    })();
-
-    let _ = fs::remove_dir_all(&stage_parent);
-    result
+    Ok(())
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::BuildKernels { arch } => cmd_build_kernels(arch),
         Commands::BuildAgents { release, output } => cmd_build_agents(release, output),
         Commands::BuildQemu { platform } => cmd_build_qemu(platform),
         Commands::CollectFirmware { output } => cmd_collect_firmware(output),
         Commands::BuildLinuxBase {
+            arch,
             output,
             size_gb,
             agent,
@@ -1225,6 +1763,7 @@ fn main() -> Result<()> {
             alpine_image,
             skip_packages,
         } => cmd_build_linux_base(
+            arch,
             output,
             size_gb,
             agent,
@@ -1234,9 +1773,12 @@ fn main() -> Result<()> {
             skip_packages,
         ),
         Commands::Dist {
-            output,
+            out_dir,
             runtime_dir,
+            windows_runtime_dir,
             bin,
-        } => cmd_dist(output, runtime_dir, bin),
+            skip_build,
+            archive,
+        } => cmd_dist(out_dir, runtime_dir, windows_runtime_dir, bin, skip_build, archive),
     }
 }

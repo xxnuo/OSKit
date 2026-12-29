@@ -171,6 +171,10 @@ for blob in efi-virtio.rom qboot.rom kvmvapic.bin linuxboot_dma.bin bios-256k.bi
         cp "$QEMU_SRC/pc-bios/$blob" "$RUNTIME_DIR/share/$blob"
     fi
 done
+if [[ -d "$QEMU_SRC/pc-bios/keymaps" ]]; then
+    rm -rf "$RUNTIME_DIR/share/keymaps"
+    cp -r "$QEMU_SRC/pc-bios/keymaps" "$RUNTIME_DIR/share/keymaps"
+fi
 
 echo "[build-macos] Built and signed HVF binaries in $RUNTIME_DIR/bin:"
 ls -lh "$RUNTIME_DIR/bin" "$RUNTIME_DIR/share"

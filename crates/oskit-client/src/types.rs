@@ -1033,3 +1033,48 @@ pub struct DoctorCheck {
     pub message: String,
     pub hint: Option<String>,
 }
+
+/// Request body for `POST /oskit/v1/images/manifest-push`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManifestPushRequest {
+    /// Target multi-arch OCI index reference (e.g. `127.0.0.1:5000/oskit/linux:latest`).
+    pub target: String,
+    /// Local member image references to combine into the index.
+    pub sources: Vec<String>,
+    /// Push member images to the target registry before publishing the index.
+    #[serde(default = "default_true")]
+    pub push_members: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Member manifest metadata embedded inside [`ManifestPushResponse`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestMemberInfo {
+    pub reference: String,
+    pub digest: String,
+    pub size: u64,
+    pub os: String,
+    pub architecture: String,
+}
+
+/// Response from `POST /oskit/v1/images/manifest-push`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestPushResponse {
+    pub target: String,
+    pub digest: String,
+    pub manifests: Vec<ManifestMemberInfo>,
+}
+
+/// Response from `GET /oskit/v1/containers/{id}/vnc`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerVncResponse {
+    pub container_id: String,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
+}

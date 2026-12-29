@@ -65,6 +65,15 @@ pub struct MountSpec {
     pub read_only: bool,
 }
 
+/// L3 host bind-mount specification mounted inside the guest via `/dev/fuse` (`oskit-fs`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuestBindMountSpec {
+    pub vol_id: u32,
+    pub target: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 /// Guest network configuration applied during `OP_INIT_INSTANCE`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct NetConfig {
@@ -93,6 +102,8 @@ pub struct InitInstanceRequest {
     #[serde(default)]
     pub mounts: Vec<MountSpec>,
     #[serde(default)]
+    pub bind_mounts: Vec<GuestBindMountSpec>,
+    #[serde(default)]
     pub env: Vec<(String, String)>,
     #[serde(default)]
     pub unix_time_ns: Option<u64>,
@@ -105,6 +116,7 @@ impl Default for InitInstanceRequest {
             hostname: None,
             network: None,
             mounts: Vec::new(),
+            bind_mounts: Vec::new(),
             env: Vec::new(),
             unix_time_ns: None,
         }
@@ -119,6 +131,8 @@ pub struct InitInstanceResponse {
     pub clock_set: bool,
     #[serde(default)]
     pub mounted: Vec<String>,
+    #[serde(default)]
+    pub bind_mounted: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -385,6 +399,11 @@ mod tests {
                 target: "/cache".into(),
                 fs_type: Some("ext4".into()),
                 options: vec!["noatime".into()],
+                read_only: false,
+            }],
+            bind_mounts: vec![GuestBindMountSpec {
+                vol_id: 0,
+                target: "/mnt/host".into(),
                 read_only: false,
             }],
             env: vec![("CI".into(), "true".into())],

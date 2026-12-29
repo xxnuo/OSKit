@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -14,7 +15,7 @@ use oskit_proto::{
     CopyFileRangeReq, CopyFileRangeResp, DirEntryPlus, ErrorResponse, ExecStartRequest,
     ExecStartResponse, ExitStatus, FileKind as ProtoFileKind, FlushReq, FrameHeader, FsyncReq,
     GetattrReq, HelloRequest, HelloResponse, INPUT_WINDOW, InitInstanceRequest,
-    InitInstanceResponse, InputConsumed, LookupReq, MAX_OUTPUT_CHUNK, MkdirReq, NodeTarget,
+    InitInstanceResponse, InputConsumed, LinkReq, LookupReq, MAX_OUTPUT_CHUNK, MkdirReq, NodeTarget,
     OPENDIR_INITIAL_BUDGET, Opcode, OpenReq, OpenResp, OpendirReq, OpendirResp, PROTO_O_ACCMODE,
     PROTO_O_APPEND, PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_NOFOLLOW, PROTO_O_RDWR, PROTO_O_TRUNC,
     PROTO_O_WRONLY, PROTOCOL_VERSION, PrepareSnapshotResponse, ProtoError, ReadReq,
@@ -308,7 +309,7 @@ impl AgentClient {
                             path.display()
                         )));
                     }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 Err(e) => return Err(AgentError::Io(e)),
             }
@@ -361,7 +362,7 @@ impl AgentClient {
                             "connecting to agent TCP {addr} timed out: {e}"
                         )));
                     }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 Err(e) => return Err(AgentError::Io(e)),
             }
@@ -831,6 +832,7 @@ async fn perform_hello_handshake(
     let payload = encode_json(&req)?;
     let start = Instant::now();
 
+    let mut retry_ms = 8u64;
     loop {
         if state.closed.load(Ordering::Acquire) {
             return Err(AgentError::Disconnected(
@@ -844,8 +846,9 @@ async fn perform_hello_handshake(
                 "OP_HELLO handshake timed out after {timeout:?}"
             )));
         }
-        // Retry quickly (30ms) so SharedRam warm restores handshake immediately after `cont`.
-        let attempt_wait = left.min(Duration::from_millis(30));
+        // Retry quickly (8ms -> 16ms -> 30ms) so SharedRam warm restores handshake immediately after `cont`.
+        let attempt_wait = left.min(Duration::from_millis(retry_ms));
+        retry_ms = (retry_ms * 2).min(30);
         match tokio::time::timeout(
             attempt_wait,
             call_raw_inner(writer, state, stream_id, Opcode::Hello, &payload),
@@ -1238,6 +1241,14 @@ fn handle_fs_op(
             srv.rename(&req.old_path, &req.new_path)
                 .map_err(store_err_to_errno)?;
             Ok(Vec::new())
+        }
+        Opcode::Link => {
+            let req = LinkReq::decode(payload).map_err(|_| EINVAL)?;
+            let srv = resolve_server(req.vol_id, servers)?;
+            let attr = srv
+                .link(&req.existing_path, &req.new_path)
+                .map_err(store_err_to_errno)?;
+            Ok(file_attr_to_stat(&attr).encode().to_vec())
         }
         Opcode::Statfs => {
             let req = StatfsReq::decode(payload).map_err(|_| EINVAL)?;

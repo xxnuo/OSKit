@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::{VmmError, VmmResult};
-use crate::platform::{AccelBackend, AccelPlan, Arch, GuestPlatform};
+use crate::platform::{AccelBackend, AccelPlan, Arch, GuestPlatform, HostPlatform};
 
 /// Number of pre-attached `virtio-blk-pci` hot-swap slots (`slot0..slot15`).
 pub const PREATTACHED_SLOT_COUNT: usize = 16;
@@ -208,7 +208,7 @@ impl QmpEndpoint {
         match self {
             Self::Unix(path) => format!("unix:{},server=on,wait=off", escape_qemu_path(path)),
             Self::Tcp(addr) => {
-                format!("tcp:{}:{},server=on,wait=off", addr.ip(), addr.port())
+                format!("tcp:{}:{},server=on,wait=off,nodelay=on", addr.ip(), addr.port())
             }
         }
     }
@@ -233,7 +233,7 @@ impl AgentSerialEndpoint {
             }
             Self::NamedPipe(pipe) => format!("pipe,id={id},path={pipe}"),
             Self::Tcp(addr) => format!(
-                "socket,id={id},host={},port={},server=on,wait=off",
+                "socket,id={id},host={},port={},server=on,wait=off,nodelay=on",
                 addr.ip(),
                 addr.port()
             ),
@@ -248,6 +248,167 @@ pub enum SerialConsole {
     Null,
     File(PathBuf),
     UnixSocket(PathBuf),
+}
+
+/// On-demand headless VNC server configuration for troubleshooting and image baking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VncConfig {
+    /// Fixed TCP endpoint (`port` must be `>= 5900`, mapped to QEMU `-vnc <host>:<port - 5900>`).
+    Tcp { host: String, port: u16 },
+    /// Automatically allocates a free local TCP port in `5900..6100`.
+    AutoTcp { host: String },
+    /// Unix domain socket (`-vnc unix:<escaped_path>`).
+    Unix(PathBuf),
+}
+
+impl VncConfig {
+    /// Port range probed by [`VncConfig::AutoTcp`].
+    pub const AUTO_PORT_START: u16 = 5900;
+    pub const AUTO_PORT_END: u16 = 6100;
+
+    /// Parses a user-supplied VNC specification:
+    /// - `"auto"` -> `AutoTcp { host: "127.0.0.1" }`
+    /// - `":1"` -> `Tcp { host: "127.0.0.1", port: 5901 }`
+    /// - `"127.0.0.1:5901"` or `"[::1]:5901"` -> `Tcp { host, port }` (`port >= 5900`)
+    /// - `"unix:/path/to/vnc.sock"` -> `Unix("/path/to/vnc.sock")`
+    pub fn parse_spec(raw: &str) -> VmmResult<Self> {
+        let spec = raw.trim();
+        if spec.is_empty() {
+            return Err(VmmError::InvalidConfig("VNC spec cannot be empty".to_string()));
+        }
+        if spec.eq_ignore_ascii_case("auto") {
+            return Ok(Self::AutoTcp {
+                host: "127.0.0.1".to_string(),
+            });
+        }
+        if let Some(path) = spec.strip_prefix("unix:") {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err(VmmError::InvalidConfig(
+                    "VNC unix socket path cannot be empty".to_string(),
+                ));
+            }
+            return Ok(Self::Unix(PathBuf::from(trimmed)));
+        }
+        if let Some(display_str) = spec.strip_prefix(':') {
+            let display: u16 = display_str.parse().map_err(|_| {
+                VmmError::InvalidConfig(format!("invalid VNC display spec `{spec}`"))
+            })?;
+            let port = 5900u16.checked_add(display).ok_or_else(|| {
+                VmmError::InvalidConfig(format!("VNC display `{spec}` overflows TCP port range"))
+            })?;
+            return Ok(Self::Tcp {
+                host: "127.0.0.1".to_string(),
+                port,
+            });
+        }
+        let (host, port_str) = if let Some(rest) = spec.strip_prefix('[') {
+            let (h, p) = rest.split_once("]:").ok_or_else(|| {
+                VmmError::InvalidConfig(format!(
+                    "invalid IPv6 VNC spec `{spec}` (expected `[host]:port`)"
+                ))
+            })?;
+            (h, p)
+        } else {
+            spec.rsplit_once(':').ok_or_else(|| {
+                VmmError::InvalidConfig(format!(
+                    "invalid VNC spec `{spec}` (expected `auto`, `:N`, `host:port`, or `unix:/path`)"
+                ))
+            })?
+        };
+        if host.trim().is_empty() {
+            return Err(VmmError::InvalidConfig(format!(
+                "VNC host cannot be empty in `{spec}`"
+            )));
+        }
+        let port: u16 = port_str.parse().map_err(|_| {
+            VmmError::InvalidConfig(format!("invalid VNC TCP port in `{spec}`"))
+        })?;
+        if port < 5900 {
+            return Err(VmmError::InvalidConfig(format!(
+                "VNC TCP port must be >= 5900 (got {port} in `{spec}`); use `:N` for display offsets"
+            )));
+        }
+        Ok(Self::Tcp {
+            host: host.trim().to_string(),
+            port,
+        })
+    }
+
+    /// Resolves `AutoTcp` to a concrete free TCP port in `5900..6100`; leaves `Tcp`/`Unix` unchanged.
+    pub fn resolve(&self) -> VmmResult<Self> {
+        match self {
+            Self::AutoTcp { host } => {
+                for port in Self::AUTO_PORT_START..Self::AUTO_PORT_END {
+                    let bind_addr = if host.contains(':') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    };
+                    if std::net::TcpListener::bind(&bind_addr).is_ok() {
+                        return Ok(Self::Tcp {
+                            host: host.clone(),
+                            port,
+                        });
+                    }
+                }
+                Err(VmmError::InvalidConfig(format!(
+                    "no free VNC TCP port available in {}..{} on {host}",
+                    Self::AUTO_PORT_START,
+                    Self::AUTO_PORT_END
+                )))
+            }
+            Self::Tcp { host, port } => {
+                if *port < 5900 {
+                    return Err(VmmError::InvalidConfig(format!(
+                        "VNC TCP port must be >= 5900 (got {port})"
+                    )));
+                }
+                Ok(Self::Tcp {
+                    host: host.clone(),
+                    port: *port,
+                })
+            }
+            Self::Unix(path) => Ok(Self::Unix(path.clone())),
+        }
+    }
+
+    /// Formats the QEMU `-vnc <value>` argument. Resolves `AutoTcp` if still unresolved.
+    pub fn to_qemu_arg(&self) -> VmmResult<String> {
+        match self {
+            Self::AutoTcp { .. } => self.resolve()?.to_qemu_arg(),
+            Self::Tcp { host, port } => {
+                if *port < 5900 {
+                    return Err(VmmError::InvalidConfig(format!(
+                        "VNC TCP port must be >= 5900 (got {port})"
+                    )));
+                }
+                let display = port - 5900;
+                if host.contains(':') {
+                    Ok(format!("[{host}]:{display}"))
+                } else {
+                    Ok(format!("{host}:{display}"))
+                }
+            }
+            Self::Unix(path) => Ok(format!("unix:{}", escape_qemu_path(path))),
+        }
+    }
+
+    /// Formats the user-facing VNC connection URI (`vnc://host:port` or `unix:///path`).
+    pub fn to_uri(&self) -> VmmResult<String> {
+        match self {
+            Self::AutoTcp { .. } => self.resolve()?.to_uri(),
+            Self::Tcp { host, port } => {
+                if host.contains(':') {
+                    Ok(format!("vnc://[{host}]:{port}"))
+                } else {
+                    Ok(format!("vnc://{host}:{port}"))
+                }
+            }
+            Self::Unix(path) => Ok(format!("unix://{}", path.display())),
+        }
+    }
 }
 
 /// Golden-tuned QEMU 11.2 command-line builder aligned with `02-qemu-customization.md`
@@ -268,8 +429,10 @@ pub struct QemuCommandBuilder {
     vhost_user_fs: Vec<VhostUserFsDescriptor>,
     serial_console: SerialConsole,
     share_dir: Option<PathBuf>,
+    shared_ram_path: Option<PathBuf>,
     start_paused: bool,
     enable_ramfb: bool,
+    vnc: Option<VncConfig>,
     extra_args: Vec<String>,
 }
 
@@ -291,8 +454,10 @@ impl QemuCommandBuilder {
             vhost_user_fs: Vec::new(),
             serial_console: SerialConsole::Null,
             share_dir: None,
+            shared_ram_path: None,
             start_paused: false,
             enable_ramfb,
+            vnc: None,
             extra_args: Vec::new(),
         }
     }
@@ -357,6 +522,11 @@ impl QemuCommandBuilder {
         self
     }
 
+    pub fn shared_ram_path(mut self, path: Option<PathBuf>) -> Self {
+        self.shared_ram_path = path;
+        self
+    }
+
     pub fn start_paused(mut self, paused: bool) -> Self {
         self.start_paused = paused;
         self
@@ -364,6 +534,11 @@ impl QemuCommandBuilder {
 
     pub fn enable_ramfb(mut self, enable: bool) -> Self {
         self.enable_ramfb = enable;
+        self
+    }
+
+    pub fn vnc(mut self, vnc: Option<VncConfig>) -> Self {
+        self.vnc = vnc;
         self
     }
 
@@ -388,6 +563,13 @@ impl QemuCommandBuilder {
         if let Some(ref dir) = self.share_dir {
             args.push("-L".to_string());
             args.push(dir.to_string_lossy().into_owned());
+            if self.vnc.is_some()
+                && !dir.join("keymaps").join("en-us").is_file()
+                && let Some(km_dir) = discover_vnc_keymap_dir(dir)
+            {
+                args.push("-L".to_string());
+                args.push(km_dir.to_string_lossy().into_owned());
+            }
         }
 
         // 1. Machine & Accelerator
@@ -426,9 +608,25 @@ impl QemuCommandBuilder {
             ]);
         }
 
-        if self.enable_ramfb || self.plan.effective_guest == GuestPlatform::WindowsArm64 {
+        let need_ramfb = self.enable_ramfb
+            || self.plan.effective_guest == GuestPlatform::WindowsArm64
+            || self.vnc.is_some();
+        if need_ramfb {
             args.push("-device".to_string());
             args.push("ramfb".to_string());
+        }
+
+        if let Some(ref vnc_cfg) = self.vnc {
+            args.push("-vnc".to_string());
+            args.push(vnc_cfg.to_qemu_arg()?);
+            args.extend([
+                "-device".to_string(),
+                "qemu-xhci,id=vncxhci".to_string(),
+                "-device".to_string(),
+                "usb-kbd,bus=vncxhci.0".to_string(),
+                "-device".to_string(),
+                "usb-tablet,bus=vncxhci.0".to_string(),
+            ]);
         }
 
         // 5. Boot Loader (Direct Kernel or UEFI pflash)
@@ -583,10 +781,45 @@ impl QemuCommandBuilder {
         args.push("-object".to_string());
         match &self.memory_mode {
             MemoryBackendMode::ColdRam => {
-                args.push(format!(
-                    "memory-backend-ram,id=ram0,size={}M",
-                    self.memory_mib
-                ));
+                if !self.vhost_user_fs.is_empty() {
+                    if matches!(
+                        self.plan.host,
+                        HostPlatform::LinuxAmd64 | HostPlatform::LinuxArm64
+                    ) {
+                        args.push(format!(
+                            "memory-backend-memfd,id=ram0,size={}M,share=on",
+                            self.memory_mib
+                        ));
+                    } else if matches!(
+                        self.plan.host,
+                        HostPlatform::DarwinAmd64 | HostPlatform::DarwinArm64
+                    ) {
+                        let mem_path = self
+                            .shared_ram_path
+                            .clone()
+                            .or_else(|| {
+                                self.vhost_user_fs.first().and_then(|d| {
+                                    d.socket_path.parent().map(|p| p.join("cold-ram.bin"))
+                                })
+                            })
+                            .unwrap_or_else(|| PathBuf::from("cold-ram.bin"));
+                        args.push(format!(
+                            "memory-backend-file,id=ram0,size={}M,mem-path={},share=on",
+                            self.memory_mib,
+                            escape_qemu_path(&mem_path)
+                        ));
+                    } else {
+                        args.push(format!(
+                            "memory-backend-ram,id=ram0,size={}M",
+                            self.memory_mib
+                        ));
+                    }
+                } else {
+                    args.push(format!(
+                        "memory-backend-ram,id=ram0,size={}M",
+                        self.memory_mib
+                    ));
+                }
             }
             MemoryBackendMode::WarmupCapture { staging_ram_path } => {
                 args.push(format!(
@@ -618,6 +851,16 @@ impl QemuCommandBuilder {
                 initrd,
                 cmdline,
             } => {
+                if self.plan.effective_guest == GuestPlatform::LinuxAmd64
+                    && self.vnc.is_none()
+                    && self
+                        .share_dir
+                        .as_ref()
+                        .is_some_and(|d| d.join("qboot.rom").is_file())
+                {
+                    args.push("-bios".to_string());
+                    args.push("qboot.rom".to_string());
+                }
                 args.push("-kernel".to_string());
                 args.push(kernel.to_string_lossy().into_owned());
                 if let Some(initrd_path) = initrd {
@@ -734,4 +977,27 @@ impl QemuCommandBuilder {
         }
         Ok(())
     }
+}
+
+/// Locates a fallback QEMU data directory containing `keymaps/en-us` when `share_dir` omits
+/// keymaps (required by QEMU 11.2's `-vnc` keyboard layout initialization).
+fn discover_vnc_keymap_dir(share_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for anc in share_dir.ancestors().take(3) {
+        candidates.push(anc.join("share/qemu"));
+        candidates.push(anc.join("share"));
+    }
+    #[cfg(windows)]
+    {
+        candidates.push(PathBuf::from(r"C:\Program Files\qemu\share"));
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/usr/share/qemu"));
+        candidates.push(PathBuf::from("/usr/local/share/qemu"));
+        candidates.push(PathBuf::from("/opt/homebrew/share/qemu"));
+    }
+    candidates
+        .into_iter()
+        .find(|d| d != share_dir && d.join("keymaps").join("en-us").is_file())
 }

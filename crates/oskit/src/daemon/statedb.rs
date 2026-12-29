@@ -36,6 +36,8 @@ pub struct PersistedMount {
     pub destination: String,
     pub read_only: bool,
     pub mode: String,
+    #[serde(default)]
+    pub transport: Option<String>,
 }
 
 /// Per-network endpoint record persisted for a container/VM.
@@ -75,6 +77,8 @@ pub struct PersistedContainer {
     pub pid: Option<u32>,
     pub process_start_token: Option<String>,
     pub boot_kind: Option<String>,
+    #[serde(default)]
+    pub vnc_endpoint: Option<String>,
     pub cpus: u32,
     pub memory_mib: u64,
     pub root_disk_size_bytes: Option<u64>,
@@ -145,7 +149,10 @@ impl StateDb {
 
     pub fn put_container(&self, container: &PersistedContainer) -> Result<()> {
         let raw = serde_json::to_string(container)?;
-        let txn = self.db.begin_write()?;
+        let mut txn = self.db.begin_write()?;
+        if container.auto_remove || container.ephemeral {
+            let _ = txn.set_durability(redb::Durability::None);
+        }
         {
             let mut tbl = txn.open_table(TABLE_CONTAINERS)?;
             tbl.insert(container.id.as_str(), raw.as_str())?;

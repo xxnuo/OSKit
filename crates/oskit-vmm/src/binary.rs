@@ -509,7 +509,8 @@ fn probe_dev_rw(path: &str) -> bool {
 fn probe_whpx_available(runtime: &QemuRuntimePaths) -> bool {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, LoadLibraryW};
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
         let dll: Vec<u16> = "WinHvPlatform.dll\0".encode_utf16().collect();
         let h = unsafe { LoadLibraryW(dll.as_ptr()) };
         if !h.is_null() {

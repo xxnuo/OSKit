@@ -11,6 +11,7 @@ pub mod l2_volume;
 pub mod l3_bind;
 pub mod qcow2;
 pub mod reflink;
+pub mod vhost_user_fs;
 
 pub use aio::{
     AioBackend, DEFAULT_QUEUE_SIZE, DetectZeroesMode, DiscardMode, DiskCacheConfig,
@@ -43,4 +44,8 @@ pub use reflink::{
     CloneOutcome, FilesystemKind, PunchStats, ReflinkCapability, ReflinkMechanism, allocated_bytes,
     clone_or_fallback, clone_reflink_only, create_sparse_raw, extend_sparse_raw, is_block_device,
     probe_reflink_capability, punch_zero_holes, seal_readonly_base, unseal_writable,
+};
+pub use vhost_user_fs::{
+    DEFAULT_MAX_WRITE, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION,
+    VHOST_USER_MAX_MEM_SLOTS, VHOST_USER_QUEUE_NUM, VhostUserFsDaemon,
 };

@@ -63,6 +63,9 @@ pub enum StoreError {
 
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+
+    #[error("unsupported operation: {0}")]
+    Unsupported(String),
 }
 
 impl StoreError {

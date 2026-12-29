@@ -23,7 +23,7 @@ use oskit_client::{
     NetworkSettings, PortBinding, StreamType, SystemDataUsage, SystemInfo, VersionComponent,
     VersionPlatform, VersionResponse, encode_mux_frame,
 };
-use oskit_image::{BootMode, ImageDb, ImageRecord};
+use oskit_image::{BootMode, ImageDb, ImageRecord, ImageRef, Platform, normalize_arch, normalize_os};
 use oskit_net::{
     NetBackendAttachment, NetworkConfig, NetworkManager, Protocol, StreamServerHandle,
     VirtualNetwork, VmEndpointConfig, format_mac, mac_for_ip,
@@ -37,7 +37,8 @@ use oskit_store::{
 use oskit_vmm::{
     AgentClient, AttachedVolumeSpec, BootConfig, BootKind, ExecOutput as VmmExecOutput,
     GuestPlatform, HostBindMountAttachment, QemuRuntimePaths, RunningVm, VmManager,
-    VmManagerConfig, VmSpec, escape_qemu_path, probe_host_capabilities, read_process_start_token,
+    VmManagerConfig, VmSpec, VncConfig, escape_qemu_path, probe_host_capabilities,
+    read_process_start_token,
 };
 use regex_lite::Regex;
 use serde_json::json;
@@ -174,6 +175,7 @@ impl OskitEngine {
                 c.status = "exited".to_string();
                 c.pid = None;
                 c.process_start_token = None;
+                c.vnc_endpoint = None;
                 c.finished_at = now_rfc3339();
                 if c.exit_code == 0 {
                     c.exit_code = 137;
@@ -620,10 +622,48 @@ impl OskitEngine {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| HttpError::bad_request("Image is required"))?;
 
-        let image_rec = self
+        let requested_platform = match req.query_param("platform").filter(|s| !s.trim().is_empty()) {
+            Some(p) => Some(
+                Platform::parse(p)
+                    .map_err(|e| HttpError::bad_request(format!("invalid platform `{p}`: {e}")))?,
+            ),
+            None => None,
+        };
+
+        let mut image_rec = self
             .image_db
             .inspect(image_ref)
             .map_err(|_| HttpError::not_found(format!("No such image: {image_ref}")))?;
+
+        if let Some(ref target_plat) = requested_platform {
+            let matches_plat = |rec: &ImageRecord| {
+                normalize_os(&rec.config.os) == normalize_os(&target_plat.os)
+                    && normalize_arch(&rec.config.architecture)
+                        == normalize_arch(&target_plat.architecture)
+            };
+            if !matches_plat(&image_rec) {
+                let canonical_ref = ImageRef::parse(image_ref).ok().map(|r| r.canonical());
+                let matched_alt = self.image_db.list().ok().and_then(|all| {
+                    all.into_iter().find(|rec| {
+                        matches_plat(rec)
+                            && (rec.id == image_ref
+                                || rec.tags.iter().any(|t| {
+                                    t == image_ref
+                                        || canonical_ref.as_deref() == Some(t.as_str())
+                                }))
+                    })
+                });
+                match matched_alt {
+                    Some(found) => image_rec = found,
+                    None => {
+                        return Err(HttpError::not_found(format!(
+                            "No such image: {image_ref} for platform {target_plat} (local image is {}/{})",
+                            image_rec.config.os, image_rec.config.architecture
+                        )));
+                    }
+                }
+            }
+        }
 
         let id = self.alloc_hex64_id();
         let name = match req.query_param("name").map(str::trim).filter(|s| !s.is_empty()) {
@@ -827,6 +867,7 @@ impl OskitEngine {
             pid: None,
             process_start_token: None,
             boot_kind: None,
+            vnc_endpoint: None,
             cpus,
             memory_mib,
             root_disk_size_bytes,
@@ -909,6 +950,7 @@ impl OskitEngine {
                         destination: target,
                         read_only: ro,
                         mode: if ro { "ro" } else { "rw" }.to_string(),
+                        transport: None,
                     });
                 } else {
                     let vol_name = if src.is_empty() {
@@ -937,6 +979,7 @@ impl OskitEngine {
                         destination: target,
                         read_only: ro,
                         mode,
+                        transport: None,
                     });
                 }
             }
@@ -950,12 +993,15 @@ impl OskitEngine {
             .ok_or_else(|| HttpError::bad_request(format!("invalid volume bind spec `{spec}`")))?;
         let mut ro = false;
         let mut cow = false;
+        let mut transport: Option<String> = None;
         if let Some(opt_str) = opts {
             for tok in opt_str.split(',') {
-                match tok.trim() {
+                match tok.trim().to_ascii_lowercase().as_str() {
                     "ro" | "readonly" => ro = true,
                     "cow" => cow = true,
-                    "rw" | "z" | "Z" | "cached" | "delegated" | "consistent" | "" => {}
+                    "virtiofs" => transport = Some("virtiofs".to_string()),
+                    "oskitfs" | "oskit-fs" => transport = Some("oskitfs".to_string()),
+                    "rw" | "z" | "cached" | "delegated" | "consistent" | "" => {}
                     _ => {}
                 }
             }
@@ -978,6 +1024,7 @@ impl OskitEngine {
                 destination: dst.to_string(),
                 read_only: ro,
                 mode: if ro { "ro" } else { "rw" }.to_string(),
+                transport,
             })
         } else {
             self.ensure_named_volume_exists(src)?;
@@ -1006,6 +1053,7 @@ impl OskitEngine {
                 destination: dst.to_string(),
                 read_only: ro,
                 mode: mode.to_string(),
+                transport: None,
             })
         }
     }
@@ -1058,10 +1106,23 @@ impl OskitEngine {
             container.cpus,
             container.memory_mib,
             container.root_disk_size_bytes,
-            container.ephemeral,
+            container.ephemeral || container.auto_remove,
         )?;
         base_spec.hostname = container.config.hostname.clone();
         base_spec.env = parse_env_pairs(container.config.env.as_deref().unwrap_or(&[]));
+        if let Some(raw_vnc) = container
+            .config
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("io.oskit.vnc"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            base_spec.vnc = Some(
+                VncConfig::parse_spec(raw_vnc)
+                    .map_err(|e| HttpError::bad_request(format!("invalid io.oskit.vnc: {e}")))?,
+            );
+        }
 
         // Check whether a SharedRam CoW warmup snapshot is available for `(image_id, guest, cpus, memory_mib)`.
         let snap_key = self
@@ -1080,6 +1141,23 @@ impl OskitEngine {
         let mut volume_leases: Vec<VolumeLease> = Vec::new();
         let mut raw_vol_mounts: Vec<(oskit_store::DiskAttachment, MountSpec)> = Vec::new();
         let mut bind_mounts: Vec<HostBindMountAttachment> = Vec::new();
+
+        let storage_opt_bind = container
+            .host_config
+            .storage_opt
+            .as_ref()
+            .and_then(|m| m.get("bind"))
+            .map(|s| s.trim());
+        let label_bind = container
+            .config
+            .labels
+            .as_ref()
+            .and_then(|m| m.get("io.oskit.bind"))
+            .map(|s| s.trim());
+        let default_virtiofs = storage_opt_bind
+            .or(label_bind)
+            .is_some_and(|v| v.eq_ignore_ascii_case("virtiofs"));
+        let target_is_linux = image_rec.config.os.eq_ignore_ascii_case("linux");
 
         for pm in &container.mounts {
             match &pm.kind {
@@ -1130,11 +1208,23 @@ impl OskitEngine {
                         host_path.clone(),
                         pm.destination.clone(),
                         pm.read_only,
-                        image_rec.config.os == "linux",
+                        target_is_linux,
                     );
-                    // Multiplex L3 oskit-fs over AgentClient virtio-serial so both cold and warm
-                    // snapshot VMs work seamlessly without external virtiofsd processes.
-                    spec.transport = BindMountTransport::OskitFs;
+                    // Keep `oskit-fs` as default for zero-PCI warm snapshots and all guest OSes.
+                    // Switch to embedded `vhost-user-fs` (`virtiofs`) when explicitly requested on Linux guests.
+                    let want_virtiofs = match pm.transport.as_deref() {
+                        Some(t) if t.eq_ignore_ascii_case("virtiofs") => true,
+                        Some(t) if t.eq_ignore_ascii_case("oskitfs") || t.eq_ignore_ascii_case("oskit-fs") => false,
+                        _ => default_virtiofs,
+                    };
+                    spec.transport = if want_virtiofs
+                        && cfg!(any(target_os = "linux", target_os = "macos"))
+                        && target_is_linux
+                    {
+                        BindMountTransport::VhostUserFs
+                    } else {
+                        BindMountTransport::OskitFs
+                    };
                     bind_mounts.push(HostBindMountAttachment {
                         vol_id,
                         spec,
@@ -1271,7 +1361,12 @@ impl OskitEngine {
         // 3. Boot VM: prefer SharedRam `boot_warm` whenever a matching snapshot exists and
         //    at most one NIC is attached (matching the snapshot's baked template `virtio-net-pci`
         //    while live-connecting `oskit-net` for `host.oskit.internal`, DNS, `-p`, and custom nets).
-        let prefer_warm = has_warm_snapshot && vm_attachments.len() <= 1;
+        let has_vhost_fs = base_spec
+            .bind_mounts
+            .iter()
+            .any(|m| m.spec.transport == BindMountTransport::VhostUserFs);
+        let prefer_warm =
+            has_warm_snapshot && vm_attachments.len() <= 1 && base_spec.vnc.is_none() && !has_vhost_fs;
 
         let mut stream_handles: Vec<StreamServerHandle> = Vec::new();
         let running_vm = if prefer_warm {
@@ -1289,7 +1384,15 @@ impl OskitEngine {
                 let mut bound_backend = None;
                 #[cfg(unix)]
                 {
-                    let sock = inst_dir.join("net0.sock");
+                    let direct_sock = inst_dir.join("net0.sock");
+                    let sock = if direct_sock.as_os_str().len() < 95 {
+                        direct_sock
+                    } else {
+                        self.paths.run_dir().join(format!(
+                            "{}-n0.s",
+                            &container.id[..container.id.len().min(12)]
+                        ))
+                    };
                     if sock.as_os_str().len() < 95
                         && let Ok((backend, handle)) = att.serve_unix_stream(&sock)
                     {
@@ -1365,6 +1468,7 @@ impl OskitEngine {
             BootKind::ColdFallback => "cold_fallback",
         }
         .to_string();
+        let vnc_endpoint = running_vm.vnc_endpoint().map(str::to_string);
         let agent = running_vm.agent().cloned();
 
         container.status = "running".to_string();
@@ -1375,6 +1479,7 @@ impl OskitEngine {
         container.pid = pid;
         container.process_start_token = start_token;
         container.boot_kind = Some(boot_kind_str);
+        container.vnc_endpoint = vnc_endpoint;
         container.networks = updated_net_endpoints;
         container.active_ports = updated_ports;
         self.state_db
@@ -1433,7 +1538,15 @@ impl OskitEngine {
             let netdev_id = format!("net{idx}");
             #[cfg(unix)]
             {
-                let sock = inst_dir.join(format!("net{idx}.sock"));
+                let direct_sock = inst_dir.join(format!("net{idx}.sock"));
+                let sock = if direct_sock.as_os_str().len() < 95 {
+                    direct_sock
+                } else {
+                    self.paths.run_dir().join(format!(
+                        "{}-n{idx}.s",
+                        &spec.vm_id[..spec.vm_id.len().min(12)]
+                    ))
+                };
                 if sock.as_os_str().len() < 95 {
                     let (backend, handle) = att
                         .serve_unix_stream(&sock)
@@ -1580,11 +1693,96 @@ impl OskitEngine {
             .unwrap_or_else(|e| e.into_inner())
             .remove(container_id);
 
+        let mut auto_remove = false;
+        let mut die_attrs = HashMap::new();
+        let mut persisted_rec = self.state_db.find_container(container_id).ok().flatten();
+        if let Some(ref c) = persisted_rec {
+            auto_remove = c.auto_remove;
+        }
+
+        let has_exclusive_rw_vol = rt_opt.as_ref().is_some_and(|rt| {
+            rt.volume_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|l| l.mode == VolumeMountMode::ExclusiveRw)
+        });
+
+        // Fast path for `--rm` containers without exclusive RW volume mutations: record exit and
+        // wake `/attach` + `/wait` immediately while tearing down QEMU & virtual NICs in parallel.
+        let fast_ephemeral_exit = auto_remove && !has_exclusive_rw_vol;
+        if fast_ephemeral_exit {
+            self.recent_exits
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(container_id.to_string(), exit_code);
+            if let Some(mut c) = persisted_rec.take() {
+                c.status = "exited".to_string();
+                c.pid = None;
+                c.process_start_token = None;
+                c.vnc_endpoint = None;
+                c.exit_code = exit_code;
+                if let Some(ref err) = error_msg {
+                    c.error = err.clone();
+                }
+                c.finished_at = now_rfc3339();
+                die_attrs = c.config.labels.clone().unwrap_or_default();
+                die_attrs.insert("image".to_string(), c.image.clone());
+                die_attrs.insert("name".to_string(), c.name.clone());
+                die_attrs.insert("exitCode".to_string(), exit_code.to_string());
+                let _ = self.state_db.put_container(&c);
+            }
+            if let Some(hub) = self
+                .io_hubs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(container_id)
+                .cloned()
+            {
+                hub.notify_exited(exit_code);
+            }
+            self.emit_event("container", "die", container_id, die_attrs);
+
+            let engine = Arc::clone(self);
+            let cid = container_id.to_string();
+            tokio::spawn(async move {
+                if let Some(rt) = rt_opt {
+                    rt.stop_requested.notify_waiters();
+                    {
+                        let mut vm = rt.vm.lock().await;
+                        let _ = vm.kill().await;
+                    }
+                    let handles: Vec<StreamServerHandle> = {
+                        let mut sh = rt.stream_handles.lock().await;
+                        std::mem::take(&mut *sh)
+                    };
+                    for h in handles {
+                        h.shutdown().await;
+                    }
+                    let nets: Vec<Arc<VirtualNetwork>> = {
+                        let mut an = rt.attached_networks.lock().unwrap_or_else(|e| e.into_inner());
+                        std::mem::take(&mut *an)
+                    };
+                    for net in nets {
+                        net.detach_vm(&cid).await;
+                    }
+                    let leases: Vec<VolumeLease> = {
+                        let mut vl = rt.volume_leases.lock().unwrap_or_else(|e| e.into_inner());
+                        std::mem::take(&mut *vl)
+                    };
+                    drop(leases);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = engine.remove_container_by_id(&cid, true, false).await;
+            });
+            return;
+        }
+
         if let Some(rt) = rt_opt {
             rt.stop_requested.notify_waiters();
             {
                 let mut vm = rt.vm.lock().await;
-                if !vm.is_ephemeral()
+                if (!vm.is_ephemeral() || has_exclusive_rw_vol)
                     && let Some(ag) = rt.agent.as_ref()
                 {
                     let _ = tokio::time::timeout(Duration::from_millis(400), ag.sync_fs()).await;
@@ -1617,12 +1815,11 @@ impl OskitEngine {
             .unwrap_or_else(|e| e.into_inner())
             .insert(container_id.to_string(), exit_code);
 
-        let mut auto_remove = false;
-        let mut die_attrs = HashMap::new();
-        if let Ok(Some(mut c)) = self.state_db.find_container(container_id) {
+        if let Some(mut c) = persisted_rec {
             c.status = "exited".to_string();
             c.pid = None;
             c.process_start_token = None;
+            c.vnc_endpoint = None;
             c.exit_code = exit_code;
             if let Some(err) = error_msg {
                 c.error = err;
@@ -2225,6 +2422,9 @@ impl OskitEngine {
         extra.insert("LogPath".to_string(), json!(c.log_path.display().to_string()));
         if let Some(ref bk) = c.boot_kind {
             extra.insert("OskitBootKind".to_string(), json!(bk));
+        }
+        if let Some(ref vnc_ep) = c.vnc_endpoint {
+            extra.insert("OskitVncEndpoint".to_string(), json!(vnc_ep));
         }
 
         let inspect = ContainerInspect {

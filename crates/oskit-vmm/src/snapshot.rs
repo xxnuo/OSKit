@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oskit_net::NetBackendAttachment;
-use oskit_proto::{InitInstanceRequest, MountSpec, NetConfig};
+use oskit_proto::{GuestBindMountSpec, InitInstanceRequest, MountSpec, NetConfig};
 use oskit_store::{
     DiskAttachment, HostFsServer, OverlayStrategy, ROOT_DISK_SERIAL, RootDiskManager,
     RootDiskPrepareOpts, VhostUserFsDescriptor, allocated_bytes, create_sparse_raw,
@@ -31,7 +31,7 @@ use crate::platform::{AccelPlan, GuestPlatform, HostPlatform};
 use crate::qmp::QmpClient;
 
 /// Bump whenever the pre-attached 16-slot PCI/virtio device topology changes.
-pub const SNAPSHOT_DEVICE_LAYOUT_REV: u32 = 2;
+pub const SNAPSHOT_DEVICE_LAYOUT_REV: u32 = 3;
 
 /// Fixed template PCI MAC address baked into SharedRam snapshots; each restored VM
 /// updates its guest NIC MAC via `OP_INIT_INSTANCE` immediately after `cont`.
@@ -222,6 +222,7 @@ pub struct RestoreSnapshotRequest {
     pub root_disk_size_bytes: Option<u64>,
     pub overlay_strategy: OverlayStrategy,
     pub volumes: Vec<AttachedVolumeSpec>,
+    pub bind_mounts: Vec<GuestBindMountSpec>,
     pub fs_servers: HashMap<u32, Arc<HostFsServer>>,
     pub vhost_user_fs: Vec<VhostUserFsDescriptor>,
     pub networks: Vec<NetBackendAttachment>,
@@ -444,7 +445,7 @@ impl SnapshotManager {
                     "guest OP_PREPARE_SNAPSHOT completed"
                 );
                 drop(agent);
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(4)).await;
             }
 
             // Pause vCPUs and swap `slot0` back to `slot0-null` so no temporary host paths
@@ -455,7 +456,7 @@ impl SnapshotManager {
                 qmp.detach_slot_to_null(0, Some(&init_node)).await?;
             }
 
-            qmp.set_migration_capabilities(&[("x-ignore-shared", true)])
+            qmp.set_migration_capabilities(&[("x-ignore-shared", true), ("events", true)])
                 .await?;
             qmp.migrate_to_file_with_timeout(&staging_artifacts.vmstate_bin, req.qmp_timeout)
                 .await?;
@@ -681,14 +682,15 @@ impl SnapshotManager {
                     )
                     .await?,
                 );
-                qmp.set_migration_capabilities(&[("x-ignore-shared", true)])
+                qmp.set_migration_capabilities(&[("x-ignore-shared", true), ("events", true)])
                     .await?;
                 qmp.migrate_incoming_file_with_timeout(&artifacts.vmstate_bin, req.qmp_timeout)
                     .await?;
                 let vmstate_load_ms = t_load.elapsed().as_millis() as u64;
 
                 // Step 4: While vCPUs remain paused (`-S`), hot-swap `slot0` root disk and
-                // `slot1..=N` L2 Named Block Volumes via `blockdev-reopen`, then `cont`!
+                // `slot1..=N` L2 Named Block Volumes via `blockdev-reopen`, pre-attach host
+                // virtio-serial socket so `host_connected` is already true on wake, then `cont`!
                 let t_reopen = Instant::now();
                 if let Some(ref root) = root_disk {
                     qmp.attach_disk_to_slot(0, root, "inst-root").await?;
@@ -701,22 +703,96 @@ impl SnapshotManager {
                 }
                 let blockdev_reopen_ms = t_reopen.elapsed().as_millis() as u64;
 
+                #[cfg(unix)]
+                let preconnected_unix = if req.wait_for_agent {
+                    if let AgentSerialEndpoint::UnixSocket(ref path) = agent_ep {
+                        tokio::net::UnixStream::connect(path).await.ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let preconnected_tcp = if req.wait_for_agent {
+                    if let AgentSerialEndpoint::Tcp(addr) = agent_ep {
+                        let s = tokio::net::TcpStream::connect(addr).await.ok();
+                        if let Some(ref tcp) = s {
+                            let _ = tcp.set_nodelay(true);
+                        }
+                        s
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 qmp.cont().await?;
 
                 // Step 5: Immediate `OP_INIT_INSTANCE` (fresh 32B entropy, hostname, net, L2 mounts, clock).
                 let t_agent = Instant::now();
                 let agent = if req.wait_for_agent {
-                    let client = Arc::new(
-                        connect_agent_with_child_check(
-                            &agent_ep,
-                            req.fs_servers.clone(),
-                            req.agent_timeout,
-                            &mut child,
-                            &stderr_log,
-                            &serial_log,
+                    #[cfg(unix)]
+                    let client = if let Some(stream) = preconnected_unix {
+                        let (rd, wr) = stream.into_split();
+                        Arc::new(
+                            AgentClient::from_io(
+                                rd,
+                                wr,
+                                req.fs_servers.clone(),
+                                req.agent_timeout,
+                            )
+                            .await?,
                         )
-                        .await?,
-                    );
+                    } else if let Some(stream) = preconnected_tcp {
+                        let (rd, wr) = stream.into_split();
+                        Arc::new(
+                            AgentClient::from_io(
+                                rd,
+                                wr,
+                                req.fs_servers.clone(),
+                                req.agent_timeout,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        Arc::new(
+                            connect_agent_with_child_check(
+                                &agent_ep,
+                                req.fs_servers.clone(),
+                                req.agent_timeout,
+                                &mut child,
+                                &stderr_log,
+                                &serial_log,
+                            )
+                            .await?,
+                        )
+                    };
+                    #[cfg(not(unix))]
+                    let client = if let Some(stream) = preconnected_tcp {
+                        let (rd, wr) = stream.into_split();
+                        Arc::new(
+                            AgentClient::from_io(
+                                rd,
+                                wr,
+                                req.fs_servers.clone(),
+                                req.agent_timeout,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        Arc::new(
+                            connect_agent_with_child_check(
+                                &agent_ep,
+                                req.fs_servers.clone(),
+                                req.agent_timeout,
+                                &mut child,
+                                &stderr_log,
+                                &serial_log,
+                            )
+                            .await?,
+                        )
+                    };
 
                     let mut mounts = Vec::new();
                     for (idx, vol) in req.volumes.iter().enumerate() {
@@ -733,6 +809,7 @@ impl SnapshotManager {
                         hostname: req.hostname.clone().or_else(|| Some(req.vm_id.clone())),
                         network: req.guest_net_config.clone(),
                         mounts,
+                        bind_mounts: req.bind_mounts.clone(),
                         env: req.env.clone(),
                         unix_time_ns: Some(now_unix_nanos()),
                     };
@@ -879,15 +956,61 @@ pub fn validate_snapshot_dir(
     Ok((artifacts, meta))
 }
 
-pub(crate) fn allocate_qmp_endpoint(run_dir: &Path) -> VmmResult<QmpEndpoint> {
+#[cfg(unix)]
+fn resolve_short_unix_socket_path(
+    run_dir: &Path,
+    direct_name: &str,
+    short_suffix: &str,
+) -> Option<PathBuf> {
+    let canon = fs::canonicalize(run_dir).unwrap_or_else(|_| run_dir.to_path_buf());
+    let direct = canon.join(direct_name);
+    if direct.as_os_str().len() < 100 {
+        return Some(direct);
+    }
+    let base_parent = canon
+        .parent()
+        .and_then(|p| p.parent())
+        .or_else(|| canon.parent())
+        .unwrap_or(&canon);
+    let short_dir = base_parent.join("s");
+    let mut hasher = Sha256::new();
+    hasher.update(canon.as_os_str().as_encoded_bytes());
+    let hash = hex::encode(hasher.finalize());
+    let candidate = short_dir.join(format!("{}-{short_suffix}", &hash[..16]));
+    if candidate.as_os_str().len() < 100 && fs::create_dir_all(&short_dir).is_ok() {
+        return Some(candidate);
+    }
+    None
+}
+
+pub(crate) fn cleanup_short_instance_sockets(run_dir: &Path) {
     #[cfg(unix)]
     {
         let canon = fs::canonicalize(run_dir).unwrap_or_else(|_| run_dir.to_path_buf());
-        let sock = canon.join("qmp.sock");
-        if sock.as_os_str().len() < 100 {
-            let _ = fs::remove_file(&sock);
-            return Ok(QmpEndpoint::Unix(sock));
+        let base_parent = canon
+            .parent()
+            .and_then(|p| p.parent())
+            .or_else(|| canon.parent())
+            .unwrap_or(&canon);
+        let short_dir = base_parent.join("s");
+        if short_dir.is_dir() {
+            let mut hasher = Sha256::new();
+            hasher.update(canon.as_os_str().as_encoded_bytes());
+            let hash = hex::encode(hasher.finalize());
+            for suffix in ["q.s", "a.s"] {
+                let _ = fs::remove_file(short_dir.join(format!("{}-{suffix}", &hash[..16])));
+            }
         }
+    }
+    #[cfg(not(unix))]
+    let _ = run_dir;
+}
+
+pub(crate) fn allocate_qmp_endpoint(run_dir: &Path) -> VmmResult<QmpEndpoint> {
+    #[cfg(unix)]
+    if let Some(sock) = resolve_short_unix_socket_path(run_dir, "qmp.sock", "q.s") {
+        let _ = fs::remove_file(&sock);
+        return Ok(QmpEndpoint::Unix(sock));
     }
     #[cfg(not(unix))]
     let _ = run_dir;
@@ -899,13 +1022,9 @@ pub(crate) fn allocate_qmp_endpoint(run_dir: &Path) -> VmmResult<QmpEndpoint> {
 
 pub(crate) fn allocate_agent_serial_endpoint(run_dir: &Path) -> VmmResult<AgentSerialEndpoint> {
     #[cfg(unix)]
-    {
-        let canon = fs::canonicalize(run_dir).unwrap_or_else(|_| run_dir.to_path_buf());
-        let sock = canon.join("agent.sock");
-        if sock.as_os_str().len() < 100 {
-            let _ = fs::remove_file(&sock);
-            return Ok(AgentSerialEndpoint::UnixSocket(sock));
-        }
+    if let Some(sock) = resolve_short_unix_socket_path(run_dir, "agent.sock", "a.s") {
+        let _ = fs::remove_file(&sock);
+        return Ok(AgentSerialEndpoint::UnixSocket(sock));
     }
     #[cfg(not(unix))]
     let _ = run_dir;

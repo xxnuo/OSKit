@@ -908,6 +908,20 @@ impl OskitClient {
         self.delete_json(&url).await
     }
 
+    /// `POST /oskit/v1/images/manifest-push` — push a multi-arch OCI Image Index combining local member images.
+    pub async fn push_multiarch_manifest(
+        &self,
+        req: &ManifestPushRequest,
+    ) -> Result<ManifestPushResponse> {
+        self.post_json("/oskit/v1/images/manifest-push", req).await
+    }
+
+    /// `GET /oskit/v1/containers/{id}/vnc` — query the active VNC endpoint for a running VM.
+    pub async fn container_vnc(&self, id: &str) -> Result<ContainerVncResponse> {
+        let path = format!("/oskit/v1/containers/{}/vnc", percent_encode(id));
+        self.get_json(&path).await
+    }
+
     /// `GET /oskit/v1/doctor` — run daemon-side virtualization and dependency diagnostics.
     pub async fn doctor(&self) -> Result<DoctorReport> {
         self.get_json("/oskit/v1/doctor").await

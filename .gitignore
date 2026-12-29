@@ -6,7 +6,9 @@
 # Project-local temporary workspace (never use /tmp)
 /.tmp/
 
-# OS / Editor metadata
+# OS / Editor / Python metadata
 .DS_Store
 Thumbs.db
 *.swp
+__pycache__/
+*.pyc

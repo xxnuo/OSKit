@@ -194,12 +194,10 @@ mod unix {
             return open_virtio_serial(Path::new(path));
         }
 
-        let port = cfg
-            .vsock_port
-            .or_else(cmdline_vsock_port)
-            .unwrap_or(DEFAULT_VSOCK_PORT);
-
-        if let Ok(t) = connect_vsock(port) {
+        let explicit_vsock = cfg.vsock_port.or_else(cmdline_vsock_port);
+        if let Some(port) = explicit_vsock
+            && let Ok(t) = connect_vsock(port)
+        {
             return Ok(t);
         }
 
@@ -214,6 +212,13 @@ mod unix {
                     }
                 }
             }
+        }
+
+        let port = explicit_vsock.unwrap_or(DEFAULT_VSOCK_PORT);
+        if explicit_vsock.is_none()
+            && let Ok(t) = connect_vsock(port)
+        {
+            return Ok(t);
         }
 
         #[cfg(target_os = "macos")]

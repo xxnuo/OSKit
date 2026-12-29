@@ -22,8 +22,8 @@ pub use agent_client::{AgentClient, AgentError, ExecHandle, ExecOutput};
 pub use args::{
     AgentSerialEndpoint, ArmGicVersion, BootConfig, IncomingSource, MemoryBackendMode,
     PREATTACHED_SLOT_COUNT, PreattachedSlotSpec, QemuCommandBuilder, QmpEndpoint, SerialConsole,
-    StorageLayout, decode_applesmc_osk, escape_qemu_path, slot_device_id, slot_init_node_name,
-    slot_iothread_id, slot_node_name, slot_null_node_name, slot_serial,
+    StorageLayout, VncConfig, decode_applesmc_osk, escape_qemu_path, slot_device_id,
+    slot_init_node_name, slot_iothread_id, slot_node_name, slot_null_node_name, slot_serial,
 };
 pub use binary::{
     HostCapabilitiesReport, QemuBinarySource, QemuRuntimePaths, ResolvedQemuBinary,
@@ -48,4 +48,8 @@ pub use vm::{
     VmManager, VmManagerConfig, VmMetrics, VmSpec, VmState, is_vm_process_alive,
     read_process_start_token,
 };
-pub use vz_macos::{AppleVzConfig, AppleVzMacDriver, VmmBackendKind};
+#[cfg(unix)]
+pub use vz_macos::spawn_dgram_to_stream_l2_bridge;
+pub use vz_macos::{
+    AppleVzConfig, AppleVzInstallArtifacts, AppleVzInstallConfig, AppleVzMacDriver, VmmBackendKind,
+};
