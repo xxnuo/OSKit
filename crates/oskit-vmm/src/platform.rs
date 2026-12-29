@@ -578,9 +578,8 @@ fn build_cpu_arg(backend: AccelBackend, guest: GuestPlatform) -> String {
         (AccelBackend::Kvm, GuestPlatform::WindowsAmd64) => {
             format!("host,migratable=on,{hv_suffix}")
         }
-        (AccelBackend::Kvm, GuestPlatform::LinuxArm64 | GuestPlatform::WindowsArm64) => {
-            "host".to_string()
-        }
+        (AccelBackend::Kvm, GuestPlatform::LinuxArm64) => "host".to_string(),
+        (AccelBackend::Kvm, GuestPlatform::WindowsArm64) => windows_arm64_kvm_cpu_arg(),
 
         (AccelBackend::Whpx { .. }, GuestPlatform::LinuxAmd64) => "host".to_string(),
         (AccelBackend::Whpx { .. }, GuestPlatform::WindowsAmd64) => {
@@ -602,4 +601,23 @@ fn build_cpu_arg(backend: AccelBackend, guest: GuestPlatform) -> String {
             "apple-silicon-vz".to_string()
         }
     }
+}
+
+fn windows_arm64_kvm_cpu_arg() -> String {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // Windows 11 ARM64 NT context switch does not manage ARMv9 SVE Z0-Z31 vector state;
+        // disable SVE exposure when the ARM64 KVM host advertises `sve` in `/proc/cpuinfo`.
+        if let Ok(raw) = std::fs::read_to_string("/proc/cpuinfo")
+            && raw.lines().any(|line| {
+                line.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("Features")
+                        && v.split_whitespace().any(|f| f == "sve")
+                })
+            })
+        {
+            return "host,sve=off".to_string();
+        }
+    }
+    "host".to_string()
 }

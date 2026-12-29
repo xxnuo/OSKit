@@ -369,16 +369,8 @@ fn detect_primary_iface() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("ifconfig").arg("-l").output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(en) = text
-                    .split_whitespace()
-                    .find(|n| *n != "lo0" && n.starts_with("en"))
-                {
-                    return Some(en.to_string());
-                }
-            }
+        if let Some(en) = wait_macos_primary_iface(std::time::Duration::from_secs(20)) {
+            return Some(en);
         }
         Some(String::from("en0"))
     }
@@ -391,7 +383,12 @@ fn detect_primary_iface() -> Option<String> {
 fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let Some(iface) = net.iface.clone().or_else(detect_primary_iface) else {
+        let requested_iface = net
+            .iface
+            .as_deref()
+            .filter(|i| !i.is_empty() && Path::new(&format!("/sys/class/net/{i}")).exists())
+            .map(str::to_string);
+        let Some(iface) = requested_iface.or_else(detect_primary_iface) else {
             warnings.push("no network interface found".into());
             return false;
         };
@@ -576,6 +573,46 @@ fn run_cmd(prog: &str, args: &[&str]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{prog} {:?} exited with {:?}", args, status.code()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_macos_primary_iface(timeout: std::time::Duration) -> Option<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(out) = Command::new("/sbin/ifconfig").arg("-l").output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(en) = text
+                .split_whitespace()
+                .find(|n| *n != "lo0" && n.starts_with("en"))
+            {
+                return Some(en.to_string());
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_macos_diskarbitration_ready(timeout: std::time::Duration) {
+    let diskutil = macos_diskutil_bin();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(out) = Command::new(diskutil).arg("list").output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("/dev/disk0")
+        {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(150));
     }
 }
 
@@ -1801,6 +1838,14 @@ fn discover_trimmable_mounts() -> Vec<String> {
 }
 
 pub(super) fn impl_prepare_snapshot() -> PrepareSnapshotResponse {
+    #[cfg(target_os = "macos")]
+    {
+        // Under zero-TCP `AF_VSOCK`, `oskit-agent` answers `OP_HELLO` seconds before `configd`
+        // (`InterfaceNamer`) registers `en0` and `diskarbitrationd` finishes starting; wait once
+        // before freezing VM RAM so warm snapshots restore with `en0` and `diskutil` ready in 0 ms.
+        let _ = wait_macos_primary_iface(std::time::Duration::from_secs(25));
+        wait_macos_diskarbitration_ready(std::time::Duration::from_secs(25));
+    }
     unsafe { libc::sync() };
     #[cfg(target_os = "macos")]
     macos_fullfsync_mounts();

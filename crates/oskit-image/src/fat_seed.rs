@@ -1847,3 +1847,234 @@ pub fn build_iso9660_joliet_seed_image(
     write_bytes_atomic(output_path, &img)?;
     Ok(img.len() as u64)
 }
+
+/// Locates the `(byte_offset, total_byte_len)` of a file inside an ISO9660 / Joliet image
+/// (supports case-insensitive lookup and multi-extent ISO9660 Level 3 files > 4 GiB).
+pub fn locate_iso9660_file_extents(iso_path: &Path, rel_path: &str) -> Result<Vec<(u64, u64)>> {
+    const ISO_SECTOR: u64 = 2048;
+
+    let parts: Vec<&str> = rel_path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(ImageError::InvalidManifest(
+            "ISO9660 path must not be empty".to_string(),
+        ));
+    }
+
+    let mut f = File::open(iso_path)?;
+    let file_len = f.metadata()?.len();
+
+    // Prefer Joliet SVD (exact Unicode names) when present, falling back to PVD (LBA 16..32).
+    let mut pvd_root: Option<(u64, u64)> = None;
+    let mut jvd_root: Option<(u64, u64)> = None;
+    for lba in 16u64..32 {
+        let off = lba * ISO_SECTOR;
+        if off + ISO_SECTOR > file_len {
+            break;
+        }
+        let mut vd = [0u8; 2048];
+        f.seek(SeekFrom::Start(off))?;
+        f.read_exact(&mut vd)?;
+        if &vd[1..6] != b"CD001" {
+            break;
+        }
+        match vd[0] {
+            1 if pvd_root.is_none() => {
+                let ext = u32::from_le_bytes(vd[158..162].try_into().unwrap()) as u64;
+                let len = u32::from_le_bytes(vd[166..170].try_into().unwrap()) as u64;
+                pvd_root = Some((ext, len));
+            }
+            2 if (&vd[88..91] == b"%/E" || &vd[88..91] == b"%/C" || &vd[88..91] == b"%/@")
+                && jvd_root.is_none() =>
+            {
+                let ext = u32::from_le_bytes(vd[158..162].try_into().unwrap()) as u64;
+                let len = u32::from_le_bytes(vd[166..170].try_into().unwrap()) as u64;
+                jvd_root = Some((ext, len));
+            }
+            255 => break,
+            _ => {}
+        }
+    }
+
+    let candidates: Vec<(bool, (u64, u64))> = [
+        jvd_root.map(|r| (true, r)),
+        pvd_root.map(|r| (false, r)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    for (is_joliet, (mut dir_lba, mut dir_len)) in candidates {
+        let mut found_extents = Vec::new();
+        let mut ok_tree = true;
+
+        for (depth, want_part) in parts.iter().enumerate() {
+            let is_last = depth + 1 == parts.len();
+            let dir_off = dir_lba * ISO_SECTOR;
+            if dir_len == 0 || dir_len > 16 * 1024 * 1024 || dir_off + dir_len > file_len {
+                ok_tree = false;
+                break;
+            }
+            let mut buf = vec![0u8; dir_len as usize];
+            f.seek(SeekFrom::Start(dir_off))?;
+            f.read_exact(&mut buf)?;
+
+            let mut pos = 0usize;
+            let mut matched_dir: Option<(u64, u64)> = None;
+            let mut extents = Vec::new();
+
+            while pos < buf.len() {
+                let rec_len = buf[pos] as usize;
+                if rec_len == 0 {
+                    let next_sec = ((pos / 2048) + 1) * 2048;
+                    if next_sec <= pos || next_sec >= buf.len() {
+                        break;
+                    }
+                    pos = next_sec;
+                    continue;
+                }
+                if pos + rec_len > buf.len() || rec_len < 34 {
+                    break;
+                }
+                let rec = &buf[pos..pos + rec_len];
+                pos += rec_len;
+
+                let ext_lba = u32::from_le_bytes(rec[2..6].try_into().unwrap()) as u64;
+                let data_len = u32::from_le_bytes(rec[10..14].try_into().unwrap()) as u64;
+                let flags = rec[25];
+                let is_dir = (flags & 0x02) != 0;
+                let id_len = rec[32] as usize;
+                if 33 + id_len > rec.len() {
+                    continue;
+                }
+                let raw_id = &rec[33..33 + id_len];
+                if raw_id == [0] || raw_id == [1] {
+                    continue;
+                }
+
+                let mut name = if is_joliet && id_len % 2 == 0 {
+                    let u16s: Vec<u16> = raw_id
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&u16s)
+                } else {
+                    String::from_utf8_lossy(raw_id).into_owned()
+                };
+                // Also inspect Rock Ridge `NM` alternate name in System Use area if present.
+                let su_start = 33 + id_len + ((33 + id_len) % 2);
+                if !is_joliet && su_start + 5 <= rec.len() {
+                    let mut sp = su_start;
+                    let mut rr_name = String::new();
+                    while sp + 4 <= rec.len() {
+                        let sig = &rec[sp..sp + 2];
+                        let elen = rec[sp + 2] as usize;
+                        if elen < 4 || sp + elen > rec.len() {
+                            break;
+                        }
+                        if sig == b"NM" && elen > 5 {
+                            rr_name.push_str(&String::from_utf8_lossy(&rec[sp + 5..sp + elen]));
+                        }
+                        sp += elen;
+                    }
+                    if !rr_name.is_empty() {
+                        name = rr_name;
+                    }
+                }
+                if let Some((base, _ver)) = name.split_once(';') {
+                    name = base.to_string();
+                }
+                if let Some(stripped) = name.strip_suffix('.') {
+                    if !want_part.ends_with('.') {
+                        name = stripped.to_string();
+                    }
+                }
+
+                if name.eq_ignore_ascii_case(want_part) {
+                    if is_last && !is_dir {
+                        extents.push((ext_lba * ISO_SECTOR, data_len));
+                        if (flags & 0x80) == 0 {
+                            break;
+                        }
+                    } else if !is_last && is_dir {
+                        matched_dir = Some((ext_lba, data_len));
+                        break;
+                    }
+                }
+            }
+
+            if is_last {
+                if extents.is_empty() {
+                    ok_tree = false;
+                    break;
+                }
+                found_extents = extents;
+            } else if let Some((next_lba, next_len)) = matched_dir {
+                dir_lba = next_lba;
+                dir_len = next_len;
+            } else {
+                ok_tree = false;
+                break;
+            }
+        }
+
+        if ok_tree && !found_extents.is_empty() {
+            return Ok(found_extents);
+        }
+    }
+
+    Err(ImageError::ImageNotFound(format!(
+        "ISO9660 entry '{rel_path}' not found in '{}'",
+        iso_path.display()
+    )))
+}
+
+/// Streams a file from an ISO9660 / Joliet / Rock Ridge `.iso` image directly to `dest_path`.
+pub fn extract_iso9660_file_to_path(
+    iso_path: &Path,
+    rel_path: &str,
+    dest_path: &Path,
+) -> Result<u64> {
+    let extents = locate_iso9660_file_extents(iso_path, rel_path)?;
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut src = File::open(iso_path)?;
+    let tmp = dest_path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    let mut out = File::create(&tmp)?;
+    let mut buf = vec![0u8; COPY_BUF_BYTES];
+    let mut total = 0u64;
+
+    let copy_res = (|| -> io::Result<()> {
+        for (off, len) in extents {
+            src.seek(SeekFrom::Start(off))?;
+            let mut rem = len;
+            while rem > 0 {
+                let want = (rem as usize).min(buf.len());
+                let n = src.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated ISO9660 extent",
+                    ));
+                }
+                out.write_all(&buf[..n])?;
+                rem -= n as u64;
+                total += n as u64;
+            }
+        }
+        out.sync_all()?;
+        Ok(())
+    })();
+
+    drop(out);
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    fs::rename(&tmp, dest_path)?;
+    Ok(total)
+}

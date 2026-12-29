@@ -23,11 +23,20 @@
         <PathAndCredentials wcm:action="add" wcm:keyValue="5"><Path>D:\NetKVM\w11\ARM64</Path></PathAndCredentials>
         <PathAndCredentials wcm:action="add" wcm:keyValue="6"><Path>E:\NetKVM\w11\ARM64</Path></PathAndCredentials>
         <PathAndCredentials wcm:action="add" wcm:keyValue="7"><Path>F:\NetKVM\w11\ARM64</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="8"><Path>D:\vioserial\w11\ARM64</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="9"><Path>E:\vioserial\w11\ARM64</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="10"><Path>F:\vioserial\w11\ARM64</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="11"><Path>E:\Balloon\w11\ARM64</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="12"><Path>F:\virtio\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="8"><Path>G:\NetKVM\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="9"><Path>D:\vioserial\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="10"><Path>E:\vioserial\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="11"><Path>F:\vioserial\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="12"><Path>G:\vioserial\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="13"><Path>D:\Balloon\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="14"><Path>E:\Balloon\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="15"><Path>F:\Balloon\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="16"><Path>D:\viorng\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="17"><Path>E:\viorng\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="18"><Path>F:\viorng\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="19"><Path>D:\viofs\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="20"><Path>E:\viofs\w11\ARM64</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="21"><Path>F:\viofs\w11\ARM64</Path></PathAndCredentials>
       </DriverPaths>
     </component>
 
@@ -61,6 +70,16 @@
           <Order>5</Order>
           <Description>Bypass Storage check</Description>
           <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path>
+        </RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add">
+          <Order>6</Order>
+          <Description>Bypass Disk check</Description>
+          <Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassDiskCheck /t REG_DWORD /d 1 /f</Path>
+        </RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add">
+          <Order>7</Order>
+          <Description>Log WinPE stage to COM1</Description>
+          <Path>cmd.exe /c &quot;(echo [oskit-winpe] LabConfig configured, starting disk partition and WIM apply &gt; COM1) 2&gt;nul &amp; exit /b 0&quot;</Path>
         </RunSynchronousCommand>
       </RunSynchronous>
       <DiskConfiguration>
@@ -169,7 +188,7 @@
       </OOBE>
       <UserAccounts>
         <AdministratorPassword>
-          <Value>oskit</Value>
+          <Value>Oskit@2026!</Value>
           <PlainText>true</PlainText>
         </AdministratorPassword>
         <LocalAccounts>
@@ -178,7 +197,7 @@
             <DisplayName>OSKit Admin</DisplayName>
             <Group>Administrators</Group>
             <Password>
-              <Value>oskit</Value>
+              <Value>Oskit@2026!</Value>
               <PlainText>true</PlainText>
             </Password>
           </LocalAccount>
@@ -189,7 +208,7 @@
         <LogonCount>1</LogonCount>
         <Username>oskit</Username>
         <Password>
-          <Value>oskit</Value>
+          <Value>Oskit@2026!</Value>
           <PlainText>true</PlainText>
         </Password>
       </AutoLogon>

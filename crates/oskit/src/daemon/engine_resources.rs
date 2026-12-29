@@ -1607,23 +1607,37 @@ impl OskitEngine {
         if let Some(wd) = ireq.workdir {
             cfg.runtime.workdir = Some(wd);
         }
+        let explicit_uefi = ireq
+            .boot_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("uefi"));
+        if explicit_uefi {
+            cfg.boot.mode = BootMode::Uefi;
+            cfg.boot.kernel_filename = None;
+            cfg.boot.initrd_filename = None;
+            cfg.boot.cmdline = None;
+        }
 
         // Stage boot directory (`vmlinuz` + optional `initramfs`) without packing `base.raw`.
-        let resolved_kernel: Option<PathBuf> = match ireq.kernel_path.as_deref() {
-            Some(kp) if !kp.is_empty() => {
-                let p = PathBuf::from(kp);
-                if !p.is_file() {
-                    return Err(HttpError::bad_request(format!(
-                        "kernel_path `{}` does not exist",
-                        p.display()
-                    )));
+        let resolved_kernel: Option<PathBuf> = if explicit_uefi {
+            None
+        } else {
+            match ireq.kernel_path.as_deref() {
+                Some(kp) if !kp.is_empty() => {
+                    let p = PathBuf::from(kp);
+                    if !p.is_file() {
+                        return Err(HttpError::bad_request(format!(
+                            "kernel_path `{}` does not exist",
+                            p.display()
+                        )));
+                    }
+                    Some(p)
                 }
-                Some(p)
+                _ => raw_path
+                    .parent()
+                    .map(|p| p.join("vmlinuz"))
+                    .filter(|p| cfg.os == "linux" && p.is_file()),
             }
-            _ => raw_path
-                .parent()
-                .map(|p| p.join("vmlinuz"))
-                .filter(|p| cfg.os == "linux" && p.is_file()),
         };
 
         let resolved_initrd: Option<PathBuf> = match ireq.initrd_path.as_deref() {
@@ -1654,8 +1668,14 @@ impl OskitEngine {
             _ => raw_path
                 .parent()
                 .map(|p| p.join("uefi_vars.fd"))
-                .filter(|p| cfg.os != "linux" && p.is_file()),
+                .filter(|p| p.is_file()),
         };
+        if resolved_kernel.is_none() && resolved_uefi_vars.is_some() && cfg.os == "linux" {
+            cfg.boot.mode = BootMode::Uefi;
+            cfg.boot.kernel_filename = None;
+            cfg.boot.initrd_filename = None;
+            cfg.boot.cmdline = None;
+        }
 
         let resolved_opencore_esp: Option<PathBuf> = match ireq.opencore_esp_path.as_deref() {
             Some(ep) if !ep.is_empty() => {
@@ -1674,10 +1694,39 @@ impl OskitEngine {
                 .filter(|p| (cfg.os == "darwin" || cfg.os == "macos") && p.is_file()),
         };
 
+        let resolve_optional_file =
+            |explicit: Option<&str>, fallback_name: &str| -> Result<Option<PathBuf>, HttpError> {
+                match explicit {
+                    Some(s) if !s.is_empty() => {
+                        let p = PathBuf::from(s);
+                        if !p.is_file() {
+                            return Err(HttpError::bad_request(format!(
+                                "artifact `{}` does not exist",
+                                p.display()
+                            )));
+                        }
+                        Ok(Some(p))
+                    }
+                    _ => Ok(raw_path
+                        .parent()
+                        .map(|p| p.join(fallback_name))
+                        .filter(|p| (cfg.os == "darwin" || cfg.os == "macos") && p.is_file())),
+                }
+            };
+        let resolved_aux_img =
+            resolve_optional_file(ireq.auxiliary_img_path.as_deref(), "auxiliary.img")?;
+        let resolved_hw_model =
+            resolve_optional_file(ireq.hardware_model_path.as_deref(), "hardware_model.bin")?;
+        let resolved_machine_id =
+            resolve_optional_file(ireq.machine_id_path.as_deref(), "machine_id.bin")?;
+
         let staged_boot_dir = if resolved_kernel.is_some()
             || resolved_initrd.is_some()
             || resolved_uefi_vars.is_some()
             || resolved_opencore_esp.is_some()
+            || resolved_aux_img.is_some()
+            || resolved_hw_model.is_some()
+            || resolved_machine_id.is_some()
         {
             let tmp_boot = self
                 .image_db
@@ -1713,6 +1762,18 @@ impl OskitEngine {
             }
             if let Some(ref ep) = resolved_opencore_esp {
                 fs::copy(ep, tmp_boot.join("opencore-esp.raw"))
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+            }
+            if let Some(ref ap) = resolved_aux_img {
+                fs::copy(ap, tmp_boot.join("auxiliary.img"))
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+            }
+            if let Some(ref hp) = resolved_hw_model {
+                fs::copy(hp, tmp_boot.join("hardware_model.bin"))
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+            }
+            if let Some(ref mp) = resolved_machine_id {
+                fs::copy(mp, tmp_boot.join("machine_id.bin"))
                     .map_err(|e| HttpError::internal(e.to_string()))?;
             }
             Some(tmp_boot)

@@ -14,15 +14,17 @@ use oskit_client::{
     VolumeCreateRequest, WarmupRequest,
 };
 use oskit_image::{
-    ImageError, MacRecoveryClient, MacosAmd64BootstrapOpts, MacosArm64BootstrapOpts,
-    WindowsBootstrapOpts, discover_cached_opencore_x64_dir, download_virtio_win_iso,
-    ensure_opencore_x64_tree, extract_and_patch_headless_recovery_dmg, normalize_arch,
+    ImageError, LinuxBootstrapMode, LinuxBootstrapOpts, MacRecoveryClient, MacosAmd64BootstrapOpts,
+    MacosArm64BootstrapOpts, WindowsBootstrapOpts, copy_sparse_raw,
+    discover_cached_opencore_x64_dir, download_virtio_win_iso, ensure_opencore_x64_tree,
+    extract_and_patch_headless_recovery_dmg, normalize_arch, prepare_linux_bootstrap,
     prepare_macos_amd64_bootstrap, prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
     verify_apple_chunklist,
 };
 use oskit_store::{
     AioBackend, DEFAULT_QUEUE_SIZE, DiskAttachment, DiskCacheConfig, DiskCachePolicy, DiskFormat,
-    ROOT_DISK_SERIAL, ROOT_IOTHREAD_ID, VOLUME_IOTHREAD_ID, parse_size_bytes, resolve_num_queues,
+    ROOT_DISK_SERIAL, ROOT_IOTHREAD_ID, VOLUME_IOTHREAD_ID, convert_qcow2_to_raw,
+    parse_size_bytes, resolve_num_queues,
 };
 use oskit_vmm::{
     AccelPlan, AgentSerialEndpoint, AppleVzInstallConfig, AppleVzMacDriver, Arch, BootConfig,
@@ -792,12 +794,138 @@ pub async fn cmd_image(
 
             match norm_os.as_str() {
                 "linux" => {
+                    if target_arch != "amd64" && target_arch != "arm64" {
+                        bail!("linux bootstrap supports amd64/arm64, got `{target_arch}`");
+                    }
+                    let target_tag =
+                        tag.unwrap_or_else(|| format!("oskit/linux-base:{target_arch}"));
+
+                    let needs_distro_bootstrap = iso.is_some()
+                        || prepare_only
+                        || disk.as_ref().is_some_and(|d| {
+                            kernel.is_none()
+                                && !d
+                                    .parent()
+                                    .map(|p| p.join("vmlinuz").is_file())
+                                    .unwrap_or(false)
+                                && (file_has_qcow2_magic(d) || disk_has_gpt_header(d))
+                        });
+
+                    if needs_distro_bootstrap {
+                        let resolved_work_dir = work_dir.unwrap_or_else(|| {
+                            paths
+                                .root
+                                .join("bootstrap")
+                                .join(format!("linux-{target_arch}"))
+                        });
+                        std::fs::create_dir_all(&resolved_work_dir).with_context(|| {
+                            format!("failed creating work dir {}", resolved_work_dir.display())
+                        })?;
+
+                        let existing_base_raw = if iso.is_none()
+                            && let Some(ref src_disk) = disk
+                        {
+                            if !src_disk.is_file() {
+                                bail!("Linux disk image not found: {}", src_disk.display());
+                            }
+                            let staged_raw = resolved_work_dir.join("base.raw");
+                            if file_has_qcow2_magic(src_disk) {
+                                if !json {
+                                    eprintln!(
+                                        "Flattening qcow2 cloud image {} -> {} ...",
+                                        src_disk.display(),
+                                        staged_raw.display()
+                                    );
+                                }
+                                let src_c = src_disk.clone();
+                                let dst_c = staged_raw.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    convert_qcow2_to_raw(&src_c, &dst_c)
+                                })
+                                .await??;
+                            } else if std::fs::canonicalize(src_disk).ok()
+                                != std::fs::canonicalize(&staged_raw).ok()
+                            {
+                                let src_c = src_disk.clone();
+                                let dst_c = staged_raw.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    copy_sparse_raw(&src_c, &dst_c, false)
+                                })
+                                .await??;
+                            }
+                            Some(staged_raw)
+                        } else {
+                            None
+                        };
+
+                        let agent_name = format!("oskit-agent-linux-{target_arch}");
+                        let agent_binary = discover_agent_binary(&agent_name);
+                        let mut opts = LinuxBootstrapOpts::new(&target_arch, &resolved_work_dir);
+                        opts.existing_base_raw = existing_base_raw;
+                        opts.install_iso = iso.clone();
+                        opts.agent_binary = agent_binary;
+                        opts.disk_size_bytes = parsed_disk_bytes;
+                        let ws = prepare_linux_bootstrap(&opts)?;
+
+                        if prepare_only || (iso.is_none() && disk.is_none()) {
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&ws)?);
+                            } else {
+                                println!(
+                                    "Prepared Linux ({target_arch}) bootstrap workspace: {}",
+                                    ws.work_dir.display()
+                                );
+                                println!("  base.raw:       {}", ws.base_raw_path.display());
+                                println!("  cidata.iso:     {}", ws.cidata_iso_path.display());
+                                println!("  user-data:      {}", ws.user_data_path.display());
+                                println!("  agent embedded: {}", ws.agent_binary_included);
+                            }
+                            return Ok(0);
+                        }
+
+                        if !ws.agent_binary_included {
+                            bail!(
+                                "Linux cloudimg/ISO bootstrap requires `{agent_name}` (run `cargo run -p xtask -- build-agents --release`)"
+                            );
+                        }
+                        run_linux_qemu_bootstrap(&ws, &target_arch, vnc.as_deref()).await?;
+
+                        let uefi_vars_cand = ws.work_dir.join("uefi_vars.fd");
+                        let resp = invoke_import_local(
+                            paths,
+                            host_override,
+                            LocalImageImportRequest {
+                                tag: target_tag.clone(),
+                                base_raw_path: canonical_str(&ws.base_raw_path)?,
+                                uefi_vars_path: uefi_vars_cand
+                                    .is_file()
+                                    .then(|| canonical_str(&uefi_vars_cand))
+                                    .transpose()?,
+                                boot_mode: Some("uefi".to_string()),
+                                os: Some("linux".to_string()),
+                                arch: Some(target_arch),
+                                auto_warmup: warmup,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        } else {
+                            println!(
+                                "Bootstrapped Linux UEFI image `{target_tag}` -> {}",
+                                resp.id
+                            );
+                        }
+                        return Ok(0);
+                    }
+
                     // Resolve explicit --disk or discover workspace `.tmp/base-linux-<arch>/base.raw`.
                     let resolved_disk = match disk {
                         Some(d) => d,
                         None => discover_workspace_base_linux(&target_arch).ok_or_else(|| {
                             anyhow::anyhow!(
-                                "no local Linux base disk provided; pass `--disk <base.raw>` or run `templates/linux/bootstrap-rootfs.sh` first"
+                                "no local Linux base disk provided; pass `--disk <base.raw|cloudimg.img>` or `--iso <ubuntu-live-server.iso>`"
                             )
                         })?,
                     };
@@ -807,8 +935,6 @@ pub async fn cmd_image(
                             .map(|p| p.join("vmlinuz"))
                             .filter(|p| p.is_file())
                     });
-                    let target_tag =
-                        tag.unwrap_or_else(|| format!("oskit/linux-base:{target_arch}"));
                     let resp = invoke_import_local(
                         paths,
                         host_override,
@@ -1040,6 +1166,21 @@ pub async fn cmd_image(
                             LocalImageImportRequest {
                                 tag: target_tag.clone(),
                                 base_raw_path: canonical_str(&artifacts.base_raw_path)?,
+                                auxiliary_img_path: artifacts
+                                    .auxiliary_storage_path
+                                    .is_file()
+                                    .then(|| canonical_str(&artifacts.auxiliary_storage_path))
+                                    .transpose()?,
+                                hardware_model_path: artifacts
+                                    .hardware_model_path
+                                    .is_file()
+                                    .then(|| canonical_str(&artifacts.hardware_model_path))
+                                    .transpose()?,
+                                machine_id_path: artifacts
+                                    .machine_identifier_path
+                                    .is_file()
+                                    .then(|| canonical_str(&artifacts.machine_identifier_path))
+                                    .transpose()?,
                                 os: Some("macos".to_string()),
                                 arch: Some("arm64".to_string()),
                                 auto_warmup: warmup,
@@ -1502,25 +1643,35 @@ async fn run_windows_qemu_bootstrap(
     // remains the sole `DiskDrive` (`DiskID 0`) once `viostor.sys` loads.
     let mut extra = Vec::new();
     if arch == Arch::Arm64 {
+        // Use `usb-bot` + `scsi-cd` (SCSI peripheral type `0x05` CD-ROM over standard driverless
+        // USB Bulk-Only Transport) rather than `usb-storage` (`0x00` USB Hard Drive) so WinPE
+        // never enumerates read-only ISOs as `DiskID 0` ahead of `virtio-blk-pci` `base.raw`.
         extra.extend([
             "-device".to_string(),
             "qemu-xhci,id=instxhci".to_string(),
-            "-device".to_string(),
-            "usb-kbd,bus=instxhci.0".to_string(),
+        ]);
+        if vnc.is_none() {
+            extra.extend(["-device".to_string(), "usb-kbd,bus=instxhci.0".to_string()]);
+        }
+        extra.extend([
             "-drive".to_string(),
             format!(
                 "if=none,id=cd0,media=cdrom,readonly=on,file={}",
                 escape_qemu_path(install_iso)
             ),
             "-device".to_string(),
-            "usb-storage,id=instcd0,bus=instxhci.0,drive=cd0,removable=on,bootindex=0".to_string(),
+            "usb-bot,id=bot0,bus=instxhci.0".to_string(),
+            "-device".to_string(),
+            "scsi-cd,id=instcd0,bus=bot0.0,lun=0,drive=cd0,bootindex=0".to_string(),
             "-drive".to_string(),
             format!(
                 "if=none,id=cdseed,media=cdrom,readonly=on,file={}",
                 escape_qemu_path(seed_cd)
             ),
             "-device".to_string(),
-            "usb-storage,bus=instxhci.0,drive=cdseed,removable=on,bootindex=2".to_string(),
+            "usb-bot,id=bot1,bus=instxhci.0".to_string(),
+            "-device".to_string(),
+            "scsi-cd,id=instcdseed,bus=bot1.0,lun=0,drive=cdseed,bootindex=2".to_string(),
         ]);
         if let Some(v_iso) = virtio_iso {
             extra.extend([
@@ -1530,7 +1681,9 @@ async fn run_windows_qemu_bootstrap(
                     escape_qemu_path(v_iso)
                 ),
                 "-device".to_string(),
-                "usb-storage,bus=instxhci.0,drive=cd1,removable=on,bootindex=3".to_string(),
+                "usb-bot,id=bot2,bus=instxhci.0".to_string(),
+                "-device".to_string(),
+                "scsi-cd,id=instcd1,bus=bot2.0,lun=0,drive=cd1,bootindex=3".to_string(),
             ]);
         }
     } else {
@@ -1624,6 +1777,15 @@ fn bootstrap_qmp_endpoint(work_dir: &Path) -> Result<oskit_vmm::QmpEndpoint> {
     Ok(oskit_vmm::QmpEndpoint::Tcp(addr))
 }
 
+fn file_has_qcow2_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == *b"QFI\xfb"
+}
+
 fn disk_has_gpt_header(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -1633,6 +1795,166 @@ fn disk_has_gpt_header(path: &Path) -> bool {
     f.seek(SeekFrom::Start(512)).is_ok()
         && f.read_exact(&mut sig).is_ok()
         && &sig == b"EFI PART"
+}
+
+async fn run_linux_qemu_bootstrap(
+    ws: &oskit_image::LinuxBootstrapWorkspace,
+    target_arch: &str,
+    raw_vnc: Option<&str>,
+) -> Result<()> {
+    let host = HostPlatform::current().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let (guest, arch) = if target_arch == "arm64" {
+        (GuestPlatform::LinuxArm64, Arch::Arm64)
+    } else {
+        (GuestPlatform::LinuxAmd64, Arch::Amd64)
+    };
+    let plan = AccelPlan::resolve(host, guest).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let runtime = QemuRuntimePaths::discover();
+    let qemu_bin = runtime
+        .binary_for(arch)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        .path
+        .clone();
+    let boot = prepare_uefi_boot(&runtime, arch, &ws.work_dir)?;
+    let vnc = resolve_bootstrap_vnc(raw_vnc)?;
+    let cpus = std::thread::available_parallelism()
+        .map(|n| (n.get() as u32).clamp(2, 8))
+        .unwrap_or(4);
+    let memory_mib = if ws.mode == LinuxBootstrapMode::LiveIso {
+        4096u64
+    } else {
+        2048u64
+    };
+    let root_att = bootstrap_disk_attachment(
+        ws.base_raw_path.clone(),
+        ROOT_IOTHREAD_ID,
+        ROOT_DISK_SERIAL,
+        false,
+        cpus,
+    )?;
+
+    let mut extra = Vec::new();
+    if arch == Arch::Arm64 {
+        extra.extend([
+            "-device".to_string(),
+            "qemu-xhci,id=instxhci".to_string(),
+            "-drive".to_string(),
+            format!(
+                "if=none,id=cdseed,media=cdrom,readonly=on,file={}",
+                escape_qemu_path(&ws.cidata_iso_path)
+            ),
+            "-device".to_string(),
+            "usb-bot,id=botseed,bus=instxhci.0".to_string(),
+            "-device".to_string(),
+            "scsi-cd,bus=botseed.0,lun=0,drive=cdseed".to_string(),
+        ]);
+        if let Some(ref iso) = ws.install_iso {
+            extra.extend([
+                "-drive".to_string(),
+                format!(
+                    "if=none,id=cd0,media=cdrom,readonly=on,file={}",
+                    escape_qemu_path(iso)
+                ),
+                "-device".to_string(),
+                "usb-bot,id=bot0,bus=instxhci.0".to_string(),
+                "-device".to_string(),
+                "scsi-cd,id=instcd0,bus=bot0.0,lun=0,drive=cd0".to_string(),
+            ]);
+        }
+    } else {
+        extra.extend([
+            "-drive".to_string(),
+            format!(
+                "if=none,id=cdseed,media=cdrom,readonly=on,file={}",
+                escape_qemu_path(&ws.cidata_iso_path)
+            ),
+            "-device".to_string(),
+            "ide-cd,bus=ide.1,drive=cdseed".to_string(),
+        ]);
+        if let Some(ref iso) = ws.install_iso {
+            extra.extend([
+                "-drive".to_string(),
+                format!(
+                    "if=none,id=cd0,media=cdrom,readonly=on,file={}",
+                    escape_qemu_path(iso)
+                ),
+                "-device".to_string(),
+                "ide-cd,id=instcd0,bus=ide.0,drive=cd0".to_string(),
+            ]);
+        }
+    }
+
+    if ws.mode == LinuxBootstrapMode::LiveIso
+        && let (Some(k), Some(i)) = (&ws.extracted_kernel_path, &ws.extracted_initrd_path)
+    {
+        let console = if arch == Arch::Arm64 {
+            "ttyAMA0,115200n8"
+        } else {
+            "ttyS0,115200n8"
+        };
+        extra.extend([
+            "-kernel".to_string(),
+            k.display().to_string(),
+            "-initrd".to_string(),
+            i.display().to_string(),
+            "-append".to_string(),
+            format!("autoinstall ds=nocloud console={console}"),
+        ]);
+    }
+
+    let qmp_ep = bootstrap_qmp_endpoint(&ws.work_dir)?;
+    let serial_log = ws.work_dir.join("serial.log");
+    let stderr_log = ws.work_dir.join("stderr.log");
+    let agent_ep = bootstrap_agent_endpoint(&ws.work_dir)?;
+    let args = QemuCommandBuilder::new(plan, cpus, memory_mib)
+        .no_reboot(true)
+        .memory_mode(MemoryBackendMode::ColdRam)
+        .storage(StorageLayout::Direct {
+            root: Some(root_att),
+            volumes: Vec::new(),
+        })
+        .boot(boot)
+        .qmp(qmp_ep)
+        .agent_serial(agent_ep)
+        .serial_console(SerialConsole::File(serial_log.clone()))
+        .share_dir(runtime.share_dir.clone())
+        .vnc(vnc)
+        .extra_args(extra)
+        .build()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    let label = match ws.mode {
+        LinuxBootstrapMode::CloudImage => format!("linux-{target_arch} cloud-init seal"),
+        LinuxBootstrapMode::LiveIso => format!("linux-{target_arch} autoinstall"),
+    };
+    eprintln!("[bootstrap] launching {} ({label})", qemu_bin.display());
+    let _ = std::fs::write(&serial_log, b"");
+    let stderr_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&stderr_log)
+        .with_context(|| format!("open {}", stderr_log.display()))?;
+    let mut child = tokio::process::Command::new(&qemu_bin)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file))
+        .spawn()
+        .with_context(|| format!("spawn {}", qemu_bin.display()))?;
+
+    let status = tokio::time::timeout(Duration::from_secs(3600), child.wait())
+        .await
+        .map_err(|_| anyhow::anyhow!("{label} timed out after 1 hour"))??;
+    if !status.success() {
+        let tail = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+        bail!("{label} exited with {status}: {}", tail.trim());
+    }
+    let serial_text = String::from_utf8_lossy(&std::fs::read(&serial_log).unwrap_or_default()).into_owned();
+    if serial_text.contains("[oskit-linux-bootstrap] FATAL:") {
+        bail!("{label} failed during guest cloud-init setup; inspect {}", serial_log.display());
+    }
+    Ok(())
 }
 
 async fn run_windows_qemu_with_qmp_supervisor(
@@ -1711,7 +2033,7 @@ async fn run_windows_qemu_with_qmp_supervisor(
                     }
                     // Answer retail `cdboot.efi` ("Press any key to boot from CD or DVD...")
                     // with harmless `.` keystrokes only while `base.raw` is still unpartitioned.
-                    if !cd_ejected && key_ticks < 20 && !disk_has_gpt_header(&base_bg) {
+                    if !cd_ejected && key_ticks < 60 && !disk_has_gpt_header(&base_bg) {
                         key_ticks += 1;
                         let _ = qmp
                             .execute(
@@ -1730,7 +2052,7 @@ async fn run_windows_qemu_with_qmp_supervisor(
                                 let _ = qmp
                                     .execute(
                                         "eject",
-                                        Some(serde_json::json!({ "id": "instcd0", "force": true })),
+                                        Some(serde_json::json!({ "device": "cd0", "force": true })),
                                     )
                                     .await;
                                 cd_ejected = true;
@@ -1754,6 +2076,14 @@ async fn run_windows_qemu_with_qmp_supervisor(
     if !status.success() {
         let tail = std::fs::read_to_string(stderr_log).unwrap_or_default();
         bail!("{label} exited with {status}: {}", tail.trim());
+    }
+    let serial_text =
+        String::from_utf8_lossy(&std::fs::read(serial_log).unwrap_or_default()).into_owned();
+    if serial_text.contains("[oskit-setup] FATAL:") {
+        bail!(
+            "{label} guest setup reported FATAL error; inspect {}",
+            serial_log.display()
+        );
     }
     Ok(())
 }

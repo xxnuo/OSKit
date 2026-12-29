@@ -20,6 +20,7 @@ const QCOW2_HEADER_LEN_V3: u32 = 104;
 const QCOW2_EXT_BACKING_FMT: u32 = 0xE279_2ACA;
 const QCOW2_COMPAT_LAZY_REFCOUNTS: u64 = 1 << 0;
 const QCOW2_INCOMPAT_DIRTY: u64 = 1 << 0;
+const QCOW2_INCOMPAT_COMPRESSION: u64 = 1 << 3;
 const QCOW2_INCOMPAT_EXTL2: u64 = 1 << 4;
 const QCOW2_REFCOUNT_ORDER_16BIT: u32 = 4;
 const QCOW2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
@@ -346,8 +347,8 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
         return Err(StoreError::Qcow2("qcow2 header truncated (< 72 bytes)".to_string()));
     }
 
-    let mut hdr = [0u8; 104];
-    let hdr_read = ov_len.min(104) as usize;
+    let mut hdr = [0u8; 112];
+    let hdr_read = ov_len.min(112) as usize;
     read_exact_at(&mut ov, overlay_path, 0, &mut hdr[..hdr_read])?;
 
     if &hdr[0..4] != QCOW2_MAGIC {
@@ -378,17 +379,33 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
     let l1_size = u32::from_be_bytes(hdr[36..40].try_into().unwrap()) as usize;
     let l1_table_offset = u64::from_be_bytes(hdr[40..48].try_into().unwrap());
 
-    let ext_l2 = if version == QCOW2_VERSION_3 {
+    let (ext_l2, compression_type) = if version == QCOW2_VERSION_3 {
         if hdr_read < 104 {
             return Err(StoreError::Qcow2(
                 "qcow2 v3 header truncated (< 104 bytes)".to_string(),
             ));
         }
         let incompat = u64::from_be_bytes(hdr[72..80].try_into().unwrap());
-        let supported = QCOW2_INCOMPAT_DIRTY | QCOW2_INCOMPAT_EXTL2;
+        let supported = QCOW2_INCOMPAT_DIRTY | QCOW2_INCOMPAT_COMPRESSION | QCOW2_INCOMPAT_EXTL2;
         if (incompat & !supported) != 0 {
             return Err(StoreError::Qcow2(format!(
                 "unsupported qcow2 incompatible_features {incompat:#x}; install qemu-img"
+            )));
+        }
+        let hdr_len = u32::from_be_bytes(hdr[100..104].try_into().unwrap()) as usize;
+        let comp_type = if (incompat & QCOW2_INCOMPAT_COMPRESSION) != 0 {
+            if hdr_len <= 104 || hdr_read <= 104 {
+                return Err(StoreError::Qcow2(
+                    "qcow2 compression_type feature set but header_length <= 104".to_string(),
+                ));
+            }
+            hdr[104]
+        } else {
+            0
+        };
+        if comp_type > 1 {
+            return Err(StoreError::Qcow2(format!(
+                "unsupported qcow2 compression_type {comp_type}"
             )));
         }
         let ext = (incompat & QCOW2_INCOMPAT_EXTL2) != 0;
@@ -397,9 +414,9 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
                 "extended_l2 requires cluster_bits >= 14".to_string(),
             ));
         }
-        ext
+        (ext, comp_type)
     } else {
-        false
+        (false, 0u8)
     };
 
     let mut out = OpenOptions::new()
@@ -489,13 +506,31 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
             }
             let e_off = l2_idx * l2_entry_size;
             let desc = u64::from_be_bytes(l2_buf[e_off..e_off + 8].try_into().unwrap());
+            let cluster_valid = cluster_size.min(virtual_size - guest_off) as usize;
             if (desc & QCOW2_OFLAG_COMPRESSED) != 0 {
-                return Err(StoreError::Qcow2(
-                    "compressed qcow2 cluster requires qemu-img".to_string(),
-                ));
+                // qcow2 spec: `x = 62 - (cluster_bits - 8)`; bits `0..x` = unaligned byte offset,
+                // bits `x..62` = additional 512-byte sectors beyond the sector containing `c_off`.
+                let csize_bits = cluster_bits - 8;
+                let coff_bits = 62 - csize_bits;
+                let c_off = desc & ((1u64 << coff_bits) - 1);
+                let nb_csectors = ((desc >> coff_bits) & ((1u64 << csize_bits) - 1)) + 1;
+                let max_avail = ov_len.saturating_sub(c_off);
+                let c_bytes_len = (nb_csectors * 512)
+                    .saturating_sub(c_off & 511)
+                    .min(max_avail) as usize;
+                let mut cbuf = vec![0u8; c_bytes_len];
+                read_exact_at(&mut ov, overlay_path, c_off, &mut cbuf)?;
+                decompress_qcow2_cluster(
+                    compression_type,
+                    &cbuf,
+                    &mut data_buf[..cluster_valid],
+                )?;
+                if guest_off < backing_copied_limit || !is_all_zero(&data_buf[..cluster_valid]) {
+                    write_all_at(&mut out, output_raw, guest_off, &data_buf[..cluster_valid])?;
+                }
+                continue;
             }
             let host_off = desc & QCOW2_OFFSET_MASK;
-            let cluster_valid = cluster_size.min(virtual_size - guest_off) as usize;
 
             if !ext_l2 {
                 let zero_flag = (desc & 1) != 0;
@@ -562,6 +597,69 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
 
     out.flush().map_err(|e| StoreError::io_path(output_raw, e))?;
     Ok(())
+}
+
+fn decompress_qcow2_cluster(
+    compression_type: u8,
+    compressed: &[u8],
+    dst: &mut [u8],
+) -> StoreResult<()> {
+    match compression_type {
+        0 => {
+            let mut dec = flate2::read::DeflateDecoder::new(compressed);
+            let mut filled = 0usize;
+            while filled < dst.len() {
+                let n = dec
+                    .read(&mut dst[filled..])
+                    .map_err(|e| StoreError::Qcow2(format!("qcow2 deflate cluster error: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled < dst.len() {
+                return Err(StoreError::Qcow2(format!(
+                    "qcow2 deflate cluster underrun ({filled} < {})",
+                    dst.len()
+                )));
+            }
+            Ok(())
+        }
+        1 => {
+            // Zstd compressed clusters may consist of one or more concatenated zstd frames.
+            let mut cursor = std::io::Cursor::new(compressed);
+            let mut filled = 0usize;
+            while filled < dst.len() {
+                let mut dec = ruzstd::decoding::StreamingDecoder::new(&mut cursor)
+                    .map_err(|e| StoreError::Qcow2(format!("qcow2 zstd cluster init error: {e}")))?;
+                loop {
+                    if filled >= dst.len() {
+                        break;
+                    }
+                    let n = dec
+                        .read(&mut dst[filled..])
+                        .map_err(|e| StoreError::Qcow2(format!("qcow2 zstd cluster error: {e}")))?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if cursor.position() as usize >= compressed.len() {
+                    break;
+                }
+            }
+            if filled < dst.len() {
+                return Err(StoreError::Qcow2(format!(
+                    "qcow2 zstd cluster underrun ({filled} < {})",
+                    dst.len()
+                )));
+            }
+            Ok(())
+        }
+        other => Err(StoreError::Qcow2(format!(
+            "unsupported qcow2 compression_type {other}"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -696,6 +794,59 @@ mod tests {
             if st.success() {
                 assert_eq!(flat_bytes, fs::read(&flat_qemu).unwrap());
             }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_qcow2_compressed_clusters_deflate_and_zstd_match_qemu_img() {
+        let Some(qemu_img) = find_qemu_img() else {
+            return;
+        };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".tmp")
+            .join(format!("qcow2-comp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_raw = dir.join("src.raw");
+        let mut raw_data = vec![0u8; 512 * 1024];
+        for (i, b) in raw_data[..192 * 1024].iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xFF) as u8;
+        }
+        for (i, b) in raw_data[256 * 1024..384 * 1024].iter_mut().enumerate() {
+            *b = ((i * 13 + 99) & 0xFF) as u8;
+        }
+        fs::write(&src_raw, &raw_data).unwrap();
+
+        for ctype in ["zlib", "zstd"] {
+            let qcow = dir.join(format!("comp-{ctype}.qcow2"));
+            let out_raw = dir.join(format!("flat-{ctype}.raw"));
+            let st = Command::new(&qemu_img)
+                .args([
+                    "convert",
+                    "-c",
+                    "-f",
+                    "raw",
+                    "-O",
+                    "qcow2",
+                    "-o",
+                    &format!("compression_type={ctype}"),
+                ])
+                .arg(&src_raw)
+                .arg(&qcow)
+                .status()
+                .unwrap();
+            if !st.success() {
+                continue;
+            }
+            convert_qcow2_to_raw_native(&qcow, &out_raw).unwrap();
+            assert_eq!(fs::read(&out_raw).unwrap(), raw_data, "mismatch for {ctype}");
         }
 
         let _ = fs::remove_dir_all(&dir);

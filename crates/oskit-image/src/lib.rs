@@ -12,11 +12,13 @@ pub mod registry;
 pub mod spec;
 
 pub use bootstrap::{
-    DEFAULT_MACOS_DISK_BYTES, DEFAULT_VIRTIO_WIN_ISO_URL, DEFAULT_WINDOWS_DISK_BYTES,
-    MacosAmd64BootstrapOpts, MacosAmd64BootstrapWorkspace, MacosArm64BootstrapOpts,
-    MacosArm64BootstrapWorkspace, WindowsBootstrapOpts, WindowsBootstrapWorkspace,
-    download_virtio_win_iso, generate_macos_agent_install_script,
-    generate_macos_esp_autorun_script, prepare_macos_amd64_bootstrap,
+    DEFAULT_LINUX_DISTRO_DISK_BYTES, DEFAULT_MACOS_DISK_BYTES, DEFAULT_VIRTIO_WIN_ISO_URL,
+    DEFAULT_WINDOWS_ADMIN_PASSWORD, DEFAULT_WINDOWS_DISK_BYTES, LinuxBootstrapMode,
+    LinuxBootstrapOpts, LinuxBootstrapWorkspace, MacosAmd64BootstrapOpts,
+    MacosAmd64BootstrapWorkspace, MacosArm64BootstrapOpts, MacosArm64BootstrapWorkspace,
+    MacosIpswMetadata, WindowsBootstrapOpts, WindowsBootstrapWorkspace, download_virtio_win_iso,
+    generate_macos_agent_install_script, generate_macos_esp_autorun_script,
+    inspect_macos_ipsw_metadata, prepare_linux_bootstrap, prepare_macos_amd64_bootstrap,
     prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
 };
 pub use chunker::{
@@ -33,7 +35,8 @@ pub use fat_seed::{
     Fat32DirEntryInfo, FatSeedOptions, FatSeedReport, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE,
     GPT_META_SECTORS, GPT_SIGNATURE, GptHeaderInfo, PartitionScheme, SECTOR_SIZE, SeedContent,
     SeedEntry, build_fat32_seed_image, build_iso9660_joliet_seed_image, crc32_ieee,
-    inspect_fat32_bpb, list_fat32_dir, read_fat32_file, read_gpt_header,
+    extract_iso9660_file_to_path, inspect_fat32_bpb, list_fat32_dir, locate_iso9660_file_extents,
+    read_fat32_file, read_gpt_header,
 };
 pub use imagedb::{
     ImageDb, ImageRecord, LocalImportRequest, PruneReport, RegistryConfig, RemoveReport,

@@ -37,48 +37,63 @@ if ([string]::IsNullOrWhiteSpace($AgentSource)) {
     }
 }
 
-# Install signed VirtIO drivers matching the guest architecture if present on attached ISO.
+# Install signed VirtIO drivers matching the guest OS and architecture if present on attached ISO.
 $drvArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "ARM64" } else { "amd64" }
+$osCaption = ""
+try { $osCaption = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue).Caption } catch {}
+$preferredOsTag = if ($osCaption -match "2025") { "2k25" } elseif ($osCaption -match "2022") { "2k22" } else { "w11" }
 foreach ($drive in @("C", "D", "E", "F", "G")) {
     $virtioRoot = "${drive}:\"
     if (Test-Path (Join-Path $virtioRoot "vioserial")) {
-        Write-OskitLog "Installing VirtIO ($drvArch) drivers from $virtioRoot ..."
-        $coreDirs = @("viostor", "vioserial", "NetKVM", "viorng", "viofs", "Balloon", "fwcfg", "qemufwcfg")
+        Write-OskitLog "Installing VirtIO ($preferredOsTag/$drvArch) drivers from $virtioRoot ..."
+        $coreDirs = @("viostor", "vioserial", "NetKVM", "viorng", "viofs", "Balloon", "vioscsi", "viosock", "fwcfg", "qemufwcfg")
         foreach ($sub in $coreDirs) {
             $subPath = Join-Path $virtioRoot $sub
             if (Test-Path $subPath) {
-                Get-ChildItem -Path $subPath -Recurse -Filter "*.inf" -ErrorAction SilentlyContinue |
-                    Where-Object { $_.FullName -match "(w11|w10|2k22|2k25)[\\/]$drvArch([\\/]|$)" } |
-                    ForEach-Object {
-                        & pnputil.exe /add-driver $_.FullName /install | Out-Null
-                        $global:LASTEXITCODE = 0
-                    }
+                $exact = Join-Path (Join-Path $subPath $preferredOsTag) $drvArch
+                $fallbackW11 = Join-Path (Join-Path $subPath "w11") $drvArch
+                $fallbackW10 = Join-Path (Join-Path $subPath "w10") $drvArch
+                $pickDir = if (Test-Path $exact) { $exact } elseif (Test-Path $fallbackW11) { $fallbackW11 } elseif (Test-Path $fallbackW10) { $fallbackW10 } else { "" }
+                if ($pickDir -ne "") {
+                    Get-ChildItem -Path $pickDir -Filter "*.inf" -ErrorAction SilentlyContinue |
+                        ForEach-Object {
+                            & pnputil.exe /add-driver $_.FullName /install | Out-Null
+                            $global:LASTEXITCODE = 0
+                        }
+                }
             }
         }
         break
     }
 }
 
-if (-not [string]::IsNullOrWhiteSpace($AgentSource) -and (Test-Path $AgentSource)) {
-    $agentDest = Join-Path $InstallDir "oskit-agent.exe"
-    Copy-Item -Force $AgentSource $agentDest
-    Write-OskitLog "Registering OSKitAgent Windows service -> $agentDest ..."
-    if (Get-Service -Name "OSKitAgent" -ErrorAction SilentlyContinue) {
-        Stop-Service -Name "OSKitAgent" -Force -ErrorAction SilentlyContinue
-        sc.exe delete OSKitAgent | Out-Null
-        Start-Sleep -Milliseconds 300
+$agentFatal = $false
+try {
+    if (-not [string]::IsNullOrWhiteSpace($AgentSource) -and (Test-Path $AgentSource)) {
+        $agentDest = Join-Path $InstallDir "oskit-agent.exe"
+        Copy-Item -Force $AgentSource $agentDest
+        Write-OskitLog "Registering OSKitAgent Windows service -> $agentDest ..."
+        if (Get-Service -Name "OSKitAgent" -ErrorAction SilentlyContinue) {
+            Stop-Service -Name "OSKitAgent" -Force -ErrorAction SilentlyContinue
+            sc.exe delete OSKitAgent | Out-Null
+            Start-Sleep -Milliseconds 300
+        }
+        $binCmd = '"' + $agentDest + '" --service'
+        New-Service -Name "OSKitAgent" -BinaryPathName $binCmd -DisplayName "OSKit Guest Control Agent" -StartupType Automatic | Out-Null
+        sc.exe failure OSKitAgent reset= 86400 actions= restart/1000/restart/1000/restart/5000 | Out-Null
+        Start-Service -Name "OSKitAgent"
+        $svcState = (Get-Service -Name "OSKitAgent").Status
+        Write-OskitLog "OSKitAgent service state: $svcState"
+        if ($svcState -ne "Running") {
+            $agentFatal = $true
+            Write-OskitLog "FATAL: OSKitAgent failed to reach Running state (got $svcState)"
+        }
+    } else {
+        Write-OskitLog "WARNING: oskit-agent.exe not found; skipping service registration."
     }
-    $binCmd = '"' + $agentDest + '" --service'
-    New-Service -Name "OSKitAgent" -BinaryPathName $binCmd -DisplayName "OSKit Guest Control Agent" -StartupType Automatic | Out-Null
-    sc.exe failure OSKitAgent reset= 86400 actions= restart/1000/restart/1000/restart/5000 | Out-Null
-    Start-Service -Name "OSKitAgent"
-    $svcState = (Get-Service -Name "OSKitAgent").Status
-    Write-OskitLog "OSKitAgent service state: $svcState"
-    if ($svcState -ne "Running") {
-        throw "OSKitAgent failed to reach Running state (got $svcState)"
-    }
-} else {
-    Write-OskitLog "WARNING: oskit-agent.exe not found; skipping service registration."
+} catch {
+    $agentFatal = $true
+    Write-OskitLog ("FATAL: OSKitAgent setup exception: " + $_.Exception.Message)
 }
 
 try {
@@ -109,6 +124,7 @@ try {
     net.exe user Administrator /active:yes | Out-Null
 
     Write-Host "[oskit] Disabling desktop visual animations and first-logon delays..."
+    New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" -Force -ErrorAction SilentlyContinue | Out-Null
     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" -Name "VisualFXSetting" -Type DWord -Value 2 -ErrorAction SilentlyContinue
     New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE" -Force -ErrorAction SilentlyContinue | Out-Null
     Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE" -Name "DisablePrivacyExperience" -Type DWord -Value 1 -ErrorAction SilentlyContinue

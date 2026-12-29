@@ -406,6 +406,21 @@ impl OskitEngine {
             .as_ref()
             .map(|d| d.join("opencore-esp.raw"))
             .filter(|p| p.is_file());
+        spec.apple_vz_auxiliary_storage = record
+            .boot_dir
+            .as_ref()
+            .map(|d| d.join("auxiliary.img"))
+            .filter(|p| p.is_file());
+        spec.apple_vz_hardware_model = record
+            .boot_dir
+            .as_ref()
+            .map(|d| d.join("hardware_model.bin"))
+            .filter(|p| p.is_file());
+        spec.apple_vz_machine_id = record
+            .boot_dir
+            .as_ref()
+            .map(|d| d.join("machine_id.bin"))
+            .filter(|p| p.is_file());
         spec.wait_for_agent = true;
         Ok(spec)
     }

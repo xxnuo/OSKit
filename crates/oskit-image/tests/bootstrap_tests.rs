@@ -439,6 +439,8 @@ async fn macrecovery_client_downloads_and_verifies_via_mock_http() {
         }
     });
 
+    assert!(find_recovery_preset("tahoe").is_some());
+    assert!(find_recovery_preset("26").is_some());
     assert!(find_recovery_preset("sequoia").is_some());
     assert!(find_recovery_preset("sonoma").is_some());
     assert!(find_recovery_preset("ventura").is_some());
@@ -522,6 +524,7 @@ fn windows_bootstrap_amd64_and_arm64_generate_valid_seed_disks() {
         assert!(xml.contains(&format!(r"E:\viostor\w11\{virtio_arch}")));
         assert!(xml.contains(&format!(r"E:\NetKVM\w11\{virtio_arch}")));
         assert!(xml.contains(&format!(r"E:\vioserial\w11\{virtio_arch}")));
+        assert!(xml.contains("Oskit@2026!"));
         assert!(xml.contains("-ShutdownWhenDone"));
 
         let ps1 =
@@ -601,6 +604,9 @@ fn macos_amd64_and_arm64_bootstrap_generate_opencore_esp_and_agent_seed() {
     .unwrap();
     assert_well_formed_xml_subset(&config_plist);
     assert!(config_plist.contains("Lilu.kext"));
+    assert!(config_plist.contains("-lilubetaall"));
+    assert!(config_plist.contains("-no_compat_check"));
+    assert!(config_plist.contains("MacPro7,1"));
     assert!(config_plist.contains("vmhState=enabled"));
     assert!(!config_plist.contains("npci=0x2000"));
     assert!(config_plist.contains("serial=3"));
@@ -756,4 +762,53 @@ fn udif_headless_recovery_dmg_extracts_and_patches_sequoia_without_mutating_dmg(
             .windows(b"/tmp/oskit/run.sh".len())
             .any(|w| w == b"/tmp/oskit/run.sh")
     );
+}
+
+#[test]
+fn linux_cloudimg_and_live_iso_bootstrap_and_iso9660_extractor_work() {
+    use oskit_image::{
+        LinuxBootstrapMode, LinuxBootstrapOpts, build_iso9660_joliet_seed_image,
+        extract_iso9660_file_to_path, prepare_linux_bootstrap,
+    };
+
+    let dir = TestTempDir::new("linux-bootstrap");
+    let fake_agent = dir.path().join("oskit-agent-linux-amd64");
+    fs::write(&fake_agent, b"\x7fELF-FAKE-LINUX-AGENT").unwrap();
+
+    // 1. Cloud-image NoCloud workspace
+    let mut cloud_opts = LinuxBootstrapOpts::new("amd64", dir.path().join("cloud"));
+    cloud_opts.agent_binary = Some(fake_agent.clone());
+    cloud_opts.disk_size_bytes = 8 * 1024 * 1024 * 1024;
+    let cloud_ws = prepare_linux_bootstrap(&cloud_opts).expect("prepare linux cloudimg");
+    assert_eq!(cloud_ws.mode, LinuxBootstrapMode::CloudImage);
+    assert!(cloud_ws.agent_binary_included);
+    assert!(cloud_ws.cidata_iso_path.is_file());
+    let extracted_ud = dir.path().join("extracted-user-data");
+    extract_iso9660_file_to_path(&cloud_ws.cidata_iso_path, "user-data", &extracted_ud)
+        .expect("extract user-data from cidata.iso");
+    let ud_str = fs::read_to_string(&extracted_ud).unwrap();
+    assert!(ud_str.contains("#cloud-config"));
+    assert!(ud_str.contains("oskit-agent.service"));
+    assert!(ud_str.contains("GRUB_RECORDFAIL_TIMEOUT=0"));
+    let extracted_ag = dir.path().join("extracted-agent");
+    extract_iso9660_file_to_path(&cloud_ws.cidata_iso_path, "oskit-agent", &extracted_ag)
+        .expect("extract oskit-agent from cidata.iso");
+    assert_eq!(fs::read(&extracted_ag).unwrap(), b"\x7fELF-FAKE-LINUX-AGENT");
+
+    // 2. Live ISO workspace (synthetic flat ISO check + autoinstall user-data)
+    let fake_iso = dir.path().join("ubuntu-live.iso");
+    build_iso9660_joliet_seed_image(
+        &fake_iso,
+        &[SeedEntry::bytes("README.TXT", b"ubuntu-iso".to_vec())],
+        "UBUNTU",
+    )
+    .unwrap();
+    let mut iso_opts = LinuxBootstrapOpts::new("arm64", dir.path().join("live-iso"));
+    iso_opts.install_iso = Some(fake_iso);
+    iso_opts.agent_binary = Some(fake_agent);
+    let iso_ws = prepare_linux_bootstrap(&iso_opts).expect("prepare linux live-iso");
+    assert_eq!(iso_ws.mode, LinuxBootstrapMode::LiveIso);
+    let auto_ud = fs::read_to_string(&iso_ws.user_data_path).unwrap();
+    assert!(auto_ud.contains("autoinstall:"));
+    assert!(auto_ud.contains("offline-install"));
 }

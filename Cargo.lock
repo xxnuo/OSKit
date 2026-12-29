@@ -1017,9 +1017,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "flate2",
  "hex",
  "libc",
  "oskit-proto",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2",

@@ -14,7 +14,8 @@ use crate::chunker::SparseWriter;
 use crate::error::{ImageError, Result};
 use crate::fat_seed::{
     DEFAULT_MIN_DISK_BYTES, FatSeedOptions, FatSeedReport, PartitionScheme, SeedEntry,
-    build_fat32_seed_image, build_iso9660_joliet_seed_image, write_bytes_atomic,
+    build_fat32_seed_image, build_iso9660_joliet_seed_image, extract_iso9660_file_to_path,
+    locate_iso9660_file_extents, write_bytes_atomic,
 };
 use crate::macrecovery::{
     ChunklistReport, OpenCoreOpts, discover_cached_opencore_x64_dir,
@@ -23,6 +24,10 @@ use crate::macrecovery::{
 };
 use crate::reference::normalize_arch;
 
+/// Default sparse base disk size for Linux distro / cloud-image / ISO guests (`16 GiB`).
+pub const DEFAULT_LINUX_DISTRO_DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Default Windows Administrator / local `oskit` password satisfying Windows 11 & Windows Server 2022/2025 complexity policies.
+pub const DEFAULT_WINDOWS_ADMIN_PASSWORD: &str = "Oskit@2026!";
 /// Official Fedora stable `virtio-win.iso` download URL.
 pub const DEFAULT_VIRTIO_WIN_ISO_URL: &str =
     "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso";
@@ -69,7 +74,7 @@ impl WindowsBootstrapOpts {
             disk_size_bytes: DEFAULT_WINDOWS_DISK_BYTES,
             volume_label: "OEMDRV".to_string(),
             shutdown_when_done: true,
-            admin_password: "oskit".to_string(),
+            admin_password: DEFAULT_WINDOWS_ADMIN_PASSWORD.to_string(),
         }
     }
 }
@@ -179,6 +184,15 @@ impl MacosArm64BootstrapOpts {
     }
 }
 
+/// Parsed `Restore.plist` metadata from an Apple Silicon `.ipsw` archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacosIpswMetadata {
+    pub product_version: String,
+    pub product_build_version: String,
+    pub supported_product_types: Vec<String>,
+    pub archive_entry_count: u64,
+}
+
 /// Generated macOS `arm64` bootstrap workspace (`AppleVzMacDriver`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MacosArm64BootstrapWorkspace {
@@ -190,8 +204,63 @@ pub struct MacosArm64BootstrapWorkspace {
     pub hardware_model_path: PathBuf,
     pub machine_id_path: PathBuf,
     pub ipsw_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipsw_metadata: Option<MacosIpswMetadata>,
     pub agent_seed_path: PathBuf,
     pub agent_seed_report: FatSeedReport,
+    pub agent_binary_included: bool,
+}
+
+/// Bootstrap mode for external Linux images (`cloudimg` vs Live Server `autoinstall` ISO).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxBootstrapMode {
+    CloudImage,
+    LiveIso,
+}
+
+/// Inputs for [`prepare_linux_bootstrap`].
+#[derive(Debug, Clone)]
+pub struct LinuxBootstrapOpts {
+    pub arch: String,
+    pub work_dir: PathBuf,
+    /// Optional path to a pre-flattened or to-be-used `base.raw` (for cloud images, caller may flatten qcow2 into `work_dir/base.raw` first).
+    pub existing_base_raw: Option<PathBuf>,
+    /// Optional Ubuntu / Subiquity Live Server `.iso` for unattended `autoinstall`.
+    pub install_iso: Option<PathBuf>,
+    /// Optional prebuilt `oskit-agent-linux-{amd64,arm64}` embedded into `cidata.iso`.
+    pub agent_binary: Option<PathBuf>,
+    /// Target virtual disk size (`0` uses [`DEFAULT_LINUX_DISTRO_DISK_BYTES`]).
+    pub disk_size_bytes: u64,
+}
+
+impl LinuxBootstrapOpts {
+    pub fn new(arch: impl Into<String>, work_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            arch: arch.into(),
+            work_dir: work_dir.into(),
+            existing_base_raw: None,
+            install_iso: None,
+            agent_binary: None,
+            disk_size_bytes: DEFAULT_LINUX_DISTRO_DISK_BYTES,
+        }
+    }
+}
+
+/// Generated Linux NoCloud / Subiquity `autoinstall` bootstrap workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinuxBootstrapWorkspace {
+    pub arch: String,
+    pub mode: LinuxBootstrapMode,
+    pub work_dir: PathBuf,
+    pub base_raw_path: PathBuf,
+    pub disk_size_bytes: u64,
+    pub install_iso: Option<PathBuf>,
+    pub cidata_iso_path: PathBuf,
+    pub user_data_path: PathBuf,
+    pub meta_data_path: PathBuf,
+    pub extracted_kernel_path: Option<PathBuf>,
+    pub extracted_initrd_path: Option<PathBuf>,
     pub agent_binary_included: bool,
 }
 
@@ -442,6 +511,16 @@ pub fn prepare_macos_arm64_bootstrap(
     let (agent_seed_report, agent_binary_included) =
         build_macos_agent_seed(&agent_seed_path, opts.agent_binary.as_deref())?;
 
+    let ipsw_metadata = match &opts.ipsw_path {
+        Some(p) => {
+            if !p.is_file() {
+                return Err(ImageError::ContextPathNotFound(p.clone()));
+            }
+            Some(inspect_macos_ipsw_metadata(p)?)
+        }
+        None => None,
+    };
+
     Ok(MacosArm64BootstrapWorkspace {
         work_dir: opts.work_dir.clone(),
         recovery_preset: preset,
@@ -451,10 +530,485 @@ pub fn prepare_macos_arm64_bootstrap(
         hardware_model_path,
         machine_id_path,
         ipsw_path: opts.ipsw_path.clone(),
+        ipsw_metadata,
         agent_seed_path,
         agent_seed_report,
         agent_binary_included,
     })
+}
+
+/// Prepares a Linux UEFI cloud-image (`cloud-init` NoCloud) or Live Server ISO (`autoinstall`) workspace.
+pub fn prepare_linux_bootstrap(opts: &LinuxBootstrapOpts) -> Result<LinuxBootstrapWorkspace> {
+    let arch = normalize_arch(&opts.arch);
+    if arch != "amd64" && arch != "arm64" {
+        return Err(ImageError::InvalidPlatform(format!(
+            "linux bootstrap supports amd64/arm64, got '{arch}'"
+        )));
+    }
+    fs::create_dir_all(&opts.work_dir)?;
+
+    let mode = if opts.install_iso.is_some() {
+        LinuxBootstrapMode::LiveIso
+    } else {
+        LinuxBootstrapMode::CloudImage
+    };
+
+    let base_raw_path = match &opts.existing_base_raw {
+        Some(p) => p.clone(),
+        None => opts.work_dir.join("base.raw"),
+    };
+    let req_bytes = if opts.disk_size_bytes == 0 {
+        DEFAULT_LINUX_DISTRO_DISK_BYTES
+    } else {
+        opts.disk_size_bytes
+    };
+    let disk_size_bytes = if base_raw_path.is_file() && mode == LinuxBootstrapMode::CloudImage {
+        let cur_len = fs::metadata(&base_raw_path)?.len();
+        if req_bytes > cur_len {
+            let f = fs::OpenOptions::new().write(true).open(&base_raw_path)?;
+            f.set_len(req_bytes)?;
+            f.sync_all()?;
+            req_bytes
+        } else {
+            cur_len
+        }
+    } else {
+        SparseWriter::create(&base_raw_path, req_bytes)?.sync_all()?;
+        req_bytes
+    };
+
+    let mut extracted_kernel_path = None;
+    let mut extracted_initrd_path = None;
+    if let Some(ref iso) = opts.install_iso {
+        if !iso.is_file() {
+            return Err(ImageError::ContextPathNotFound(iso.clone()));
+        }
+        let k_dst = opts.work_dir.join("casper-vmlinuz");
+        let i_dst = opts.work_dir.join("casper-initrd");
+        let k_ok = ["casper/vmlinuz", "casper/hwe-vmlinuz", "casper/vmlinuz.efi"]
+            .iter()
+            .any(|cand| extract_iso9660_file_to_path(iso, cand, &k_dst).is_ok());
+        let i_ok = [
+            "casper/initrd",
+            "casper/hwe-initrd",
+            "casper/initrd.lz",
+            "casper/initrd.gz",
+        ]
+        .iter()
+        .any(|cand| extract_iso9660_file_to_path(iso, cand, &i_dst).is_ok());
+        if k_ok && i_ok {
+            // Ubuntu 22.04 ARM64 (Linux 5.15, pre-EFI_ZBOOT) ships `casper/vmlinuz` as gzip-wrapped
+            // PE32+ `Image.gz` (`1f 8b`); gunzip so AAVMF `QemuKernelLoaderFsDxe` boots via EFI stub.
+            if let Ok(raw_k) = fs::read(&k_dst)
+                && raw_k.starts_with(&[0x1F, 0x8B])
+            {
+                use flate2::read::GzDecoder;
+                use std::io::Read;
+                let mut dec = GzDecoder::new(&raw_k[..]);
+                let mut uncomp = Vec::new();
+                if dec.read_to_end(&mut uncomp).is_ok() && uncomp.starts_with(b"MZ") {
+                    write_bytes_atomic(&k_dst, &uncomp)?;
+                }
+            }
+            extracted_kernel_path = Some(k_dst);
+            extracted_initrd_path = Some(i_dst);
+        }
+    }
+
+    let meta_data = "instance-id: oskit-bootstrap\nlocal-hostname: oskit\n";
+    let user_data = match mode {
+        LinuxBootstrapMode::CloudImage => render_linux_cloud_init_user_data(),
+        LinuxBootstrapMode::LiveIso => render_linux_subiquity_autoinstall_user_data(),
+    };
+
+    let meta_data_path = opts.work_dir.join("meta-data");
+    let user_data_path = opts.work_dir.join("user-data");
+    write_bytes_atomic(&meta_data_path, meta_data.as_bytes())?;
+    write_bytes_atomic(&user_data_path, user_data.as_bytes())?;
+
+    let mut seed_entries = vec![
+        SeedEntry::bytes("meta-data", meta_data.as_bytes().to_vec()),
+        SeedEntry::bytes("user-data", user_data.into_bytes()),
+    ];
+    let mut agent_binary_included = false;
+    if let Some(ref agent_path) = opts.agent_binary {
+        if !agent_path.exists() {
+            return Err(ImageError::ContextPathNotFound(agent_path.clone()));
+        }
+        seed_entries.push(SeedEntry::file("oskit-agent", agent_path.clone()));
+        agent_binary_included = true;
+    }
+
+    let cidata_iso_path = opts.work_dir.join("cidata.iso");
+    build_iso9660_joliet_seed_image(&cidata_iso_path, &seed_entries, "cidata")?;
+
+    Ok(LinuxBootstrapWorkspace {
+        arch,
+        mode,
+        work_dir: opts.work_dir.clone(),
+        base_raw_path,
+        disk_size_bytes,
+        install_iso: opts.install_iso.clone(),
+        cidata_iso_path,
+        user_data_path,
+        meta_data_path,
+        extracted_kernel_path,
+        extracted_initrd_path,
+        agent_binary_included,
+    })
+}
+
+/// Parses `Restore.plist` from a standard ZIP or ZIP64 `.ipsw` archive without extracting multi-GiB DMGs.
+pub fn inspect_macos_ipsw_metadata(ipsw_path: &Path) -> Result<MacosIpswMetadata> {
+    use flate2::read::DeflateDecoder;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f = File::open(ipsw_path)?;
+    let file_len = f.metadata()?.len();
+    if file_len < 22 {
+        return Err(ImageError::InvalidManifest(format!(
+            "IPSW archive too small: {}",
+            ipsw_path.display()
+        )));
+    }
+    let tail_len = file_len.min(65_557) as usize;
+    let mut tail = vec![0u8; tail_len];
+    f.seek(SeekFrom::Start(file_len - tail_len as u64))?;
+    f.read_exact(&mut tail)?;
+
+    let eocd_pos = tail
+        .windows(4)
+        .rposition(|w| w == [0x50, 0x4B, 0x05, 0x06])
+        .ok_or_else(|| {
+            ImageError::InvalidManifest(format!(
+                "missing ZIP EOCD signature in '{}'",
+                ipsw_path.display()
+            ))
+        })?;
+    let eocd = &tail[eocd_pos..];
+    if eocd.len() < 22 {
+        return Err(ImageError::InvalidManifest("truncated ZIP EOCD".to_string()));
+    }
+    let mut cd_entries = u16::from_le_bytes([eocd[10], eocd[11]]) as u64;
+    let mut cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
+    let mut cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
+
+    // ZIP64 EOCD Locator sits 20 bytes immediately before standard EOCD (`0x07064b50`).
+    if (cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF || cd_entries == 0xFFFF)
+        && eocd_pos >= 20
+        && tail[eocd_pos - 20..eocd_pos - 16] == [0x50, 0x4B, 0x06, 0x07]
+    {
+        let loc = &tail[eocd_pos - 20..eocd_pos];
+        let z64_off = u64::from_le_bytes(loc[8..16].try_into().unwrap());
+        let mut z64 = [0u8; 56];
+        f.seek(SeekFrom::Start(z64_off))?;
+        f.read_exact(&mut z64)?;
+        if z64[0..4] != [0x50, 0x4B, 0x06, 0x06] {
+            return Err(ImageError::InvalidManifest(
+                "invalid ZIP64 EOCD header".to_string(),
+            ));
+        }
+        cd_entries = u64::from_le_bytes(z64[32..40].try_into().unwrap());
+        cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap());
+        cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap());
+    }
+
+    if cd_size > 64 * 1024 * 1024 || cd_offset.saturating_add(cd_size) > file_len {
+        return Err(ImageError::InvalidManifest(
+            "ZIP central directory out of bounds".to_string(),
+        ));
+    }
+    let mut cd = vec![0u8; cd_size as usize];
+    f.seek(SeekFrom::Start(cd_offset))?;
+    f.read_exact(&mut cd)?;
+
+    let mut pos = 0usize;
+    let mut restore_entry: Option<(u16, u64, u64, u64)> = None;
+    while pos + 46 <= cd.len() {
+        if cd[pos..pos + 4] != [0x50, 0x4B, 0x01, 0x02] {
+            break;
+        }
+        let method = u16::from_le_bytes([cd[pos + 10], cd[pos + 11]]);
+        let mut comp_sz = u32::from_le_bytes(cd[pos + 20..pos + 24].try_into().unwrap()) as u64;
+        let mut uncomp_sz = u32::from_le_bytes(cd[pos + 24..pos + 28].try_into().unwrap()) as u64;
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let mut lhdr_off = u32::from_le_bytes(cd[pos + 42..pos + 46].try_into().unwrap()) as u64;
+
+        if pos + 46 + name_len + extra_len > cd.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]);
+        let extra = &cd[pos + 46 + name_len..pos + 46 + name_len + extra_len];
+        if uncomp_sz == 0xFFFF_FFFF || comp_sz == 0xFFFF_FFFF || lhdr_off == 0xFFFF_FFFF {
+            let mut ep = 0usize;
+            while ep + 4 <= extra.len() {
+                let tag = u16::from_le_bytes([extra[ep], extra[ep + 1]]);
+                let sz = u16::from_le_bytes([extra[ep + 2], extra[ep + 3]]) as usize;
+                if ep + 4 + sz > extra.len() {
+                    break;
+                }
+                if tag == 0x0001 {
+                    let mut zf = &extra[ep + 4..ep + 4 + sz];
+                    if uncomp_sz == 0xFFFF_FFFF && zf.len() >= 8 {
+                        uncomp_sz = u64::from_le_bytes(zf[..8].try_into().unwrap());
+                        zf = &zf[8..];
+                    }
+                    if comp_sz == 0xFFFF_FFFF && zf.len() >= 8 {
+                        comp_sz = u64::from_le_bytes(zf[..8].try_into().unwrap());
+                        zf = &zf[8..];
+                    }
+                    if lhdr_off == 0xFFFF_FFFF && zf.len() >= 8 {
+                        lhdr_off = u64::from_le_bytes(zf[..8].try_into().unwrap());
+                    }
+                    break;
+                }
+                ep += 4 + sz;
+            }
+        }
+        if name == "Restore.plist"
+            || (restore_entry.is_none() && name.ends_with("/Restore.plist"))
+        {
+            restore_entry = Some((method, comp_sz, uncomp_sz, lhdr_off));
+            if name == "Restore.plist" {
+                break;
+            }
+        }
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+
+    let (method, comp_sz, uncomp_sz, lhdr_off) = restore_entry.ok_or_else(|| {
+        ImageError::InvalidManifest(format!(
+            "Restore.plist not found in IPSW '{}'",
+            ipsw_path.display()
+        ))
+    })?;
+    if comp_sz > 16 * 1024 * 1024 || uncomp_sz > 32 * 1024 * 1024 {
+        return Err(ImageError::InvalidManifest(
+            "Restore.plist unexpectedly large".to_string(),
+        ));
+    }
+    let mut lhdr = [0u8; 30];
+    f.seek(SeekFrom::Start(lhdr_off))?;
+    f.read_exact(&mut lhdr)?;
+    if lhdr[0..4] != [0x50, 0x4B, 0x03, 0x04] {
+        return Err(ImageError::InvalidManifest(
+            "invalid ZIP local file header".to_string(),
+        ));
+    }
+    let lname_len = u16::from_le_bytes([lhdr[26], lhdr[27]]) as u64;
+    let lextra_len = u16::from_le_bytes([lhdr[28], lhdr[29]]) as u64;
+    f.seek(SeekFrom::Start(lhdr_off + 30 + lname_len + lextra_len))?;
+    let mut raw_comp = vec![0u8; comp_sz as usize];
+    f.read_exact(&mut raw_comp)?;
+
+    let plist_bytes = match method {
+        0 => raw_comp,
+        8 => {
+            let mut dec = DeflateDecoder::new(&raw_comp[..]);
+            let mut out = Vec::with_capacity(uncomp_sz as usize);
+            dec.read_to_end(&mut out)?;
+            out
+        }
+        other => {
+            return Err(ImageError::InvalidManifest(format!(
+                "unsupported ZIP compression method {other} for Restore.plist"
+            )));
+        }
+    };
+    let xml = String::from_utf8_lossy(&plist_bytes);
+    let product_version = extract_plist_string_key(&xml, "ProductVersion").unwrap_or_default();
+    let product_build_version =
+        extract_plist_string_key(&xml, "ProductBuildVersion").unwrap_or_default();
+    let supported_product_types = extract_plist_string_array_key(&xml, "SupportedProductTypes");
+    if product_version.is_empty() && product_build_version.is_empty() {
+        return Err(ImageError::InvalidManifest(
+            "Restore.plist missing ProductVersion/ProductBuildVersion".to_string(),
+        ));
+    }
+
+    Ok(MacosIpswMetadata {
+        product_version,
+        product_build_version,
+        supported_product_types,
+        archive_entry_count: cd_entries,
+    })
+}
+
+fn extract_plist_string_key(xml: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let pos = xml.find(&needle)?;
+    let rest = &xml[pos + needle.len()..];
+    let s_open = rest.find("<string>")?;
+    let after = &rest[s_open + 8..];
+    let s_close = after.find("</string>")?;
+    Some(after[..s_close].trim().to_string())
+}
+
+fn extract_plist_string_array_key(xml: &str, key: &str) -> Vec<String> {
+    let needle = format!("<key>{key}</key>");
+    let Some(pos) = xml.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &xml[pos + needle.len()..];
+    let Some(a_open) = rest.find("<array>") else {
+        return Vec::new();
+    };
+    let after = &rest[a_open + 7..];
+    let Some(a_close) = after.find("</array>") else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let mut cur = &after[..a_close];
+    while let Some(so) = cur.find("<string>") {
+        let rem = &cur[so + 8..];
+        let Some(sc) = rem.find("</string>") else {
+            break;
+        };
+        items.push(rem[..sc].trim().to_string());
+        cur = &rem[sc + 9..];
+    }
+    items
+}
+
+fn render_linux_cloud_init_user_data() -> String {
+    r#"#cloud-config
+bootcmd:
+  - systemctl mask --now systemd-networkd-wait-online.service NetworkManager-wait-online.service 2>/dev/null || true
+users:
+  - name: oskit
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: false
+    plain_text_passwd: Oskit@2026!
+chpasswd:
+  expire: false
+runcmd:
+  - |
+    set -eux
+    exec >/dev/console 2>&1 || true
+    echo "[oskit-linux-bootstrap] starting cloud-init agent seal..."
+    mkdir -p /mnt/cidata /usr/local/bin /etc/modules-load.d /etc/systemd/system /etc/cloud
+    DEV=$(blkid -L cidata || blkid -L CIDATA || true)
+    if [ -n "$DEV" ]; then mount -o ro "$DEV" /mnt/cidata || true; fi
+    SRC=""
+    for p in /mnt/cidata/oskit-agent /mnt/cidata/OSKIT_AGENT /var/lib/cloud/seed/nocloud/oskit-agent; do
+      if [ -f "$p" ]; then SRC="$p"; break; fi
+    done
+    if [ -z "$SRC" ]; then
+      echo "[oskit-linux-bootstrap] FATAL: oskit-agent binary missing from cidata"
+      poweroff -f
+      exit 1
+    fi
+    cp -f "$SRC" /usr/local/bin/oskit-agent
+    chmod 0755 /usr/local/bin/oskit-agent
+    umount /mnt/cidata 2>/dev/null || true
+    printf '%s\n' virtio_console vmw_vsock_virtio_transport fuse virtiofs > /etc/modules-load.d/oskit.conf
+    printf '%s\n' \
+      '[Unit]' \
+      'Description=OSKit Guest Control Agent' \
+      'DefaultDependencies=no' \
+      'After=local-fs.target systemd-modules-load.service systemd-udevd.service' \
+      'Before=sysinit.target multi-user.target' \
+      '' \
+      '[Service]' \
+      'Type=simple' \
+      'ExecStartPre=-/sbin/modprobe -a virtio_console vmw_vsock_virtio_transport fuse virtiofs' \
+      'ExecStart=/usr/local/bin/oskit-agent' \
+      'Restart=always' \
+      'RestartSec=0.2' \
+      '' \
+      '[Install]' \
+      'WantedBy=sysinit.target multi-user.target' \
+      > /etc/systemd/system/oskit-agent.service
+    systemctl daemon-reload
+    systemctl enable oskit-agent.service
+    touch /etc/cloud/cloud-init.disabled
+    systemctl disable --now systemd-networkd-wait-online.service NetworkManager-wait-online.service 2>/dev/null || true
+    systemctl mask systemd-networkd-wait-online.service 2>/dev/null || true
+    rm -f /etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service
+    if [ -f /etc/default/grub ]; then
+      sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/' /etc/default/grub
+      grep -q '^GRUB_RECORDFAIL_TIMEOUT=' /etc/default/grub && sed -i 's/^GRUB_RECORDFAIL_TIMEOUT=.*/GRUB_RECORDFAIL_TIMEOUT=0/' /etc/default/grub || echo 'GRUB_RECORDFAIL_TIMEOUT=0' >> /etc/default/grub
+      update-grub 2>/dev/null || true
+    fi
+    fstrim -av 2>/dev/null || true
+    sync
+    echo "[oskit-linux-bootstrap] cloud-init seal complete; powering off..."
+    poweroff -f
+"#
+    .to_string()
+}
+
+fn render_linux_subiquity_autoinstall_user_data() -> String {
+    r#"#cloud-config
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  apt:
+    fallback: offline-install
+    geoip: false
+  source:
+    search_drivers: false
+  identity:
+    hostname: oskit-ubuntu
+    username: oskit
+    password: "$6$oskit$N6Y9V2L3X8C0M7B5W1Q4E6R8T0Y2U4I6O8P0A2S4D6F8G0H2J4K6L8Z0X2C4V6B8N0M2Q4W6E8R0T2Y4U6I8O/"
+  ssh:
+    install-server: false
+  storage:
+    layout:
+      name: direct
+  late-commands:
+    - |
+      /bin/sh -euxc '
+        mkdir -p /mnt/cidata /target/usr/local/bin /target/etc/modules-load.d /target/etc/systemd/system /target/etc/cloud
+        DEV=$(blkid -L cidata || blkid -L CIDATA || true)
+        if [ -n "$DEV" ]; then mount -o ro "$DEV" /mnt/cidata || true; fi
+        SRC=""
+        for p in /mnt/cidata/oskit-agent /mnt/cidata/OSKIT_AGENT /var/lib/cloud/seed/nocloud/oskit-agent /cdrom/oskit-agent; do
+          if [ -f "$p" ]; then SRC="$p"; break; fi
+        done
+        test -n "$SRC"
+        cp -f "$SRC" /target/usr/local/bin/oskit-agent
+        chmod 0755 /target/usr/local/bin/oskit-agent
+        umount /mnt/cidata 2>/dev/null || true
+        printf "%s\n" virtio_console vmw_vsock_virtio_transport fuse virtiofs > /target/etc/modules-load.d/oskit.conf
+        printf "%s\n" \
+          "[Unit]" \
+          "Description=OSKit Guest Control Agent" \
+          "DefaultDependencies=no" \
+          "After=local-fs.target systemd-modules-load.service systemd-udevd.service" \
+          "Before=sysinit.target multi-user.target" \
+          "" \
+          "[Service]" \
+          "Type=simple" \
+          "ExecStartPre=-/sbin/modprobe -a virtio_console vmw_vsock_virtio_transport fuse virtiofs" \
+          "ExecStart=/usr/local/bin/oskit-agent" \
+          "Restart=always" \
+          "RestartSec=0.2" \
+          "" \
+          "[Install]" \
+          "WantedBy=sysinit.target multi-user.target" \
+          > /target/etc/systemd/system/oskit-agent.service
+        mkdir -p /target/etc/systemd/system/multi-user.target.wants /target/etc/systemd/system/sysinit.target.wants
+        ln -sf /etc/systemd/system/oskit-agent.service /target/etc/systemd/system/multi-user.target.wants/oskit-agent.service
+        ln -sf /etc/systemd/system/oskit-agent.service /target/etc/systemd/system/sysinit.target.wants/oskit-agent.service
+        touch /target/etc/cloud/cloud-init.disabled
+        rm -f /target/etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service
+        ln -sf /dev/null /target/etc/systemd/system/systemd-networkd-wait-online.service
+        if [ -f /target/etc/default/grub ]; then
+          sed -i "s/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/" /target/etc/default/grub
+          echo "GRUB_RECORDFAIL_TIMEOUT=0" >> /target/etc/default/grub
+          curtin in-target --target=/target -- update-grub || true
+        fi
+      '
+  shutdown: poweroff
+"#
+    .to_string()
 }
 
 /// Generates the headless recovery auto-launch script (`EFI/OSKIT/run.sh` & `oskit/run.sh`) embedded in `opencore-esp.raw`.
@@ -687,7 +1241,7 @@ fn rel_to_posix(rel: &Path, prepend_efi: bool) -> String {
 }
 
 fn load_or_render_autounattend(arch: &str, opts: &WindowsBootstrapOpts) -> Result<String> {
-    let mut xml = if opts.admin_password == "oskit"
+    let mut xml = if opts.admin_password == DEFAULT_WINDOWS_ADMIN_PASSWORD
         && opts.shutdown_when_done
         && let Some(tpl_dir) = &opts.template_dir
     {
@@ -705,14 +1259,32 @@ fn load_or_render_autounattend(arch: &str, opts: &WindowsBootstrapOpts) -> Resul
     };
 
     // When an installation ISO is provided, inspect its embedded `install.wim` XML manifest so
-    // non-en-US ISOs (e.g. `en-GB` EnglishInternational, `zh-CN`) and multi-edition retail ISOs
-    // (where Index 1 is Home and Pro is Index 6) install unattended without prompting.
+    // non-en-US ISOs (e.g. `en-GB` EnglishInternational, `zh-CN`), multi-edition retail ISOs, and
+    // Windows Server 2022/2025 ISOs select the exact single matching VirtIO driver subdirectory
+    // (avoiding ConX WinPE `0x80070103 - 0x40031` duplicate `.inf` conflicts).
     if let Some(ref iso_path) = opts.install_iso
         && iso_path.is_file()
-        && let Some((ui_lang, image_index)) = inspect_windows_iso_wim_metadata(iso_path)
+        && let Some((ui_lang, image_index, drv_os_tag, is_eval)) =
+            inspect_windows_iso_wim_metadata(iso_path)
     {
         if !ui_lang.is_empty() && !ui_lang.eq_ignore_ascii_case("en-US") {
             xml = xml.replace(">en-US<", &format!(">{ui_lang}<"));
+        }
+        if drv_os_tag != "w11" {
+            xml = xml.replace(r"\w11\", &format!(r"\{drv_os_tag}\"));
+        }
+        if is_eval {
+            // Microsoft Evaluation ISOs (`sources/EI.CFG` `[Channel] Eval`) carry only Evaluation
+            // EULAs; an empty `<Key></Key>` overrides `EI.CFG` and triggers "Windows cannot find
+            // the Microsoft Software License Terms". Removing `<ProductKey>` preserves `Eval`.
+            while let Some(pk_start) = xml.find("<ProductKey>") {
+                if let Some(pk_rel_end) = xml[pk_start..].find("</ProductKey>") {
+                    let pk_end = pk_start + pk_rel_end + "</ProductKey>".len();
+                    xml.replace_range(pk_start..pk_end, "");
+                } else {
+                    break;
+                }
+            }
         }
         if image_index > 1 {
             xml = xml.replace(
@@ -728,7 +1300,7 @@ fn load_or_render_autounattend(arch: &str, opts: &WindowsBootstrapOpts) -> Resul
     Ok(xml)
 }
 
-fn parse_wim_xml_language_and_edition(xml: &str) -> Option<(String, u32)> {
+fn parse_wim_xml_language_and_edition(xml: &str) -> Option<(String, u32, &'static str, bool)> {
     if !xml.contains("<WINDOWS>") && !xml.contains("<INSTALLATIONTYPE>") {
         return None;
     }
@@ -739,7 +1311,14 @@ fn parse_wim_xml_language_and_edition(xml: &str) -> Option<(String, u32)> {
         ui_lang = xml[d_start + 9..d_start + 9 + d_end].trim().to_string();
     }
 
-    let mut editions: Vec<(u32, String)> = Vec::new();
+    struct WimImageEntry {
+        idx: u32,
+        name: String,
+        display: String,
+        edition_id: String,
+    }
+
+    let mut editions: Vec<WimImageEntry> = Vec::new();
     let mut rest = xml;
     while let Some(img_pos) = rest.find("<IMAGE INDEX=\"") {
         let after_attr = &rest[img_pos + 14..];
@@ -757,47 +1336,150 @@ fn parse_wim_xml_language_and_edition(xml: &str) -> Option<(String, u32)> {
             let name = img_block[n_start + 6..n_start + 6 + n_end]
                 .trim()
                 .to_string();
-            editions.push((idx_num, name));
+            let display = img_block
+                .find("<DISPLAYNAME>")
+                .and_then(|ds| {
+                    img_block[ds + 13..]
+                        .find("</DISPLAYNAME>")
+                        .map(|de| img_block[ds + 13..ds + 13 + de].trim().to_string())
+                })
+                .unwrap_or_default();
+            let edition_id = img_block
+                .find("<EDITIONID>")
+                .and_then(|es| {
+                    img_block[es + 11..]
+                        .find("</EDITIONID>")
+                        .map(|ee| img_block[es + 11..es + 11 + ee].trim().to_string())
+                })
+                .unwrap_or_default();
+            editions.push(WimImageEntry {
+                idx: idx_num,
+                name,
+                display,
+                edition_id,
+            });
         }
         rest = &body_rest[end_img..];
     }
 
     if editions.is_empty()
-        || editions.iter().any(|(_, n)| {
-            n.contains("Windows PE")
-                || n.contains("Windows Setup")
-                || n.contains("Recovery Environment")
-                || n.contains("Boot Resource")
+        || editions.iter().any(|e| {
+            e.name.contains("Windows PE")
+                || e.name.contains("Windows Setup")
+                || e.name.contains("Recovery Environment")
+                || e.name.contains("Boot Resource")
         })
     {
         return None;
     }
 
-    // Prefer non-N Pro -> Enterprise -> Server Datacenter -> Server Standard -> Index 1.
-    let pick = editions
+    let is_server_core = |e: &WimImageEntry| e.name.to_ascii_uppercase().ends_with("CORE");
+    let has_datacenter = |e: &WimImageEntry| {
+        e.name.to_ascii_uppercase().contains("DATACENTER")
+            || e.display.to_ascii_uppercase().contains("DATACENTER")
+    };
+    let has_standard = |e: &WimImageEntry| {
+        e.name.to_ascii_uppercase().contains("STANDARD")
+            || e.display.to_ascii_uppercase().contains("STANDARD")
+    };
+
+    // Prefer non-N Pro -> Enterprise -> Server Datacenter (Desktop) -> Server Standard (Desktop)
+    // -> Server Datacenter (Core) -> Server Standard (Core) -> Index 1.
+    let picked_entry = editions
         .iter()
-        .find(|(_, n)| n.ends_with(" Pro"))
-        .or_else(|| editions.iter().find(|(_, n)| n.ends_with(" Enterprise")))
-        .or_else(|| {
-            editions
-                .iter()
-                .find(|(_, n)| n.contains("Datacenter") && n.contains("Desktop"))
-        })
-        .or_else(|| editions.iter().find(|(_, n)| n.contains("Datacenter")))
-        .or_else(|| editions.iter().find(|(_, n)| n.contains("Standard")))
-        .map(|(idx, _)| *idx)
-        .unwrap_or(1);
-    Some((ui_lang, pick))
+        .find(|e| e.name.ends_with(" Pro") || e.name == "Windows 11 Pro" || e.name == "Windows 10 Pro")
+        .or_else(|| editions.iter().find(|e| e.name.contains(" Pro ") && !e.name.ends_with(" N")))
+        .or_else(|| editions.iter().find(|e| e.name.ends_with(" Enterprise")))
+        .or_else(|| editions.iter().find(|e| has_datacenter(e) && !is_server_core(e)))
+        .or_else(|| editions.iter().find(|e| has_standard(e) && !is_server_core(e)))
+        .or_else(|| editions.iter().find(|e| has_datacenter(e)))
+        .or_else(|| editions.iter().find(|e| has_standard(e)))
+        .or_else(|| editions.first());
+    let (pick, drv_tag, is_eval) = match picked_entry {
+        Some(e) => {
+            let combined = format!("{} {}", e.name, e.display);
+            let tag = if combined.contains("2025") {
+                "2k25"
+            } else if combined.contains("2022") {
+                "2k22"
+            } else if combined.contains("Windows 10") {
+                "w10"
+            } else {
+                "w11"
+            };
+            let eval = e.edition_id.to_ascii_lowercase().ends_with("eval")
+                || e.display.to_ascii_lowercase().contains("evaluation")
+                || e.name.to_ascii_lowercase().contains("evaluation");
+            (e.idx, tag, eval)
+        }
+        None => (1, "w11", false),
+    };
+    Some((ui_lang, pick, drv_tag, is_eval))
 }
 
-fn inspect_windows_iso_wim_metadata(iso_path: &Path) -> Option<(String, u32)> {
+fn read_wim_xml_at_offset(
+    f: &mut File,
+    file_len: u64,
+    wim_off: u64,
+) -> Option<(String, u32, &'static str, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut hdr = [0u8; 208];
+    if f.seek(SeekFrom::Start(wim_off)).is_err() || f.read_exact(&mut hdr).is_err() {
+        return None;
+    }
+    if &hdr[0..8] != b"MSWIM\0\0\0"
+        || u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) != 208
+    {
+        return None;
+    }
+    let raw_size = u64::from_le_bytes([
+        hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], 0,
+    ]);
+    let xml_rel = u64::from_le_bytes([
+        hdr[80], hdr[81], hdr[82], hdr[83], hdr[84], hdr[85], hdr[86], hdr[87],
+    ]);
+    if !(64..=4 * 1024 * 1024).contains(&raw_size) {
+        return None;
+    }
+    let xml_pos = wim_off.checked_add(xml_rel)?;
+    if xml_pos.saturating_add(raw_size) > file_len {
+        return None;
+    }
+    let mut raw_xml = vec![0u8; raw_size as usize];
+    f.seek(SeekFrom::Start(xml_pos)).ok()?;
+    f.read_exact(&mut raw_xml).ok()?;
+    let u16s: Vec<u16> = raw_xml
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let slice = if u16s.first() == Some(&0xFEFF) {
+        &u16s[1..]
+    } else {
+        &u16s[..]
+    };
+    let xml = String::from_utf16_lossy(slice);
+    parse_wim_xml_language_and_edition(&xml)
+}
+
+fn inspect_windows_iso_wim_metadata(iso_path: &Path) -> Option<(String, u32, &'static str, bool)> {
     use std::io::{Read, Seek, SeekFrom};
 
     const WIM_MAGIC: &[u8; 8] = b"MSWIM\0\0\0";
-    const CHUNK: usize = 4 * 1024 * 1024;
+    const CHUNK: usize = 8 * 1024 * 1024;
 
     let mut f = File::open(iso_path).ok()?;
     let file_len = f.metadata().ok()?.len();
+
+    // Fast path (<1 ms): jump directly to `sources/install.wim` via ISO9660 / Joliet directory.
+    if let Ok(extents) = locate_iso9660_file_extents(iso_path, "sources/install.wim")
+        && let Some(&(wim_off, _)) = extents.first()
+        && let Some(found) = read_wim_xml_at_offset(&mut f, file_len, wim_off)
+    {
+        return Some(found);
+    }
+
+    // Fallback for UDF-only ISOs where ISO9660 bridge hides >4 GiB `install.wim`.
     let mut buf = vec![0u8; CHUNK + 8];
     let mut offset = 0u64;
 
@@ -826,40 +1508,8 @@ fn inspect_windows_iso_wim_metadata(iso_path: &Path) -> Option<(String, u32)> {
             let hit = pos + rel;
             pos = hit + 8;
             let wim_off = offset + hit as u64;
-            let mut hdr = [0u8; 208];
-            if f.seek(SeekFrom::Start(wim_off)).is_ok()
-                && f.read_exact(&mut hdr).is_ok()
-                && u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) == 208
-            {
-                let raw_size = u64::from_le_bytes([
-                    hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], 0,
-                ]);
-                let xml_rel = u64::from_le_bytes([
-                    hdr[80], hdr[81], hdr[82], hdr[83], hdr[84], hdr[85], hdr[86], hdr[87],
-                ]);
-                if (64..=4 * 1024 * 1024).contains(&raw_size)
-                    && let Some(xml_pos) = wim_off.checked_add(xml_rel)
-                    && xml_pos.saturating_add(raw_size) <= file_len
-                {
-                    let mut raw_xml = vec![0u8; raw_size as usize];
-                    if f.seek(SeekFrom::Start(xml_pos)).is_ok()
-                        && f.read_exact(&mut raw_xml).is_ok()
-                    {
-                        let u16s: Vec<u16> = raw_xml
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        let slice = if u16s.first() == Some(&0xFEFF) {
-                            &u16s[1..]
-                        } else {
-                            &u16s[..]
-                        };
-                        let xml = String::from_utf16_lossy(slice);
-                        if let Some(found) = parse_wim_xml_language_and_edition(&xml) {
-                            return Some(found);
-                        }
-                    }
-                }
+            if let Some(found) = read_wim_xml_at_offset(&mut f, file_len, wim_off) {
+                return Some(found);
             }
         }
         offset = offset.saturating_add(CHUNK as u64);
@@ -914,19 +1564,23 @@ fn render_windows_autounattend_xml(
         <PathAndCredentials wcm:action="add" wcm:keyValue="2"><Path>E:\viostor\w11\{virtio_arch}</Path></PathAndCredentials>
         <PathAndCredentials wcm:action="add" wcm:keyValue="3"><Path>F:\viostor\w11\{virtio_arch}</Path></PathAndCredentials>
         <PathAndCredentials wcm:action="add" wcm:keyValue="4"><Path>G:\viostor\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="5"><Path>D:\viostor\w10\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="6"><Path>E:\viostor\w10\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="7"><Path>D:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="8"><Path>E:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="9"><Path>F:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="10"><Path>D:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="11"><Path>E:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="12"><Path>F:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="13"><Path>E:\Balloon\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="14"><Path>D:\viorng\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="15"><Path>E:\viorng\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="16"><Path>E:\viofs\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="17"><Path>F:\virtio\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="5"><Path>D:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="6"><Path>E:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="7"><Path>F:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="8"><Path>G:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="9"><Path>D:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="10"><Path>E:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="11"><Path>F:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="12"><Path>G:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="13"><Path>D:\Balloon\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="14"><Path>E:\Balloon\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="15"><Path>F:\Balloon\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="16"><Path>D:\viorng\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="17"><Path>E:\viorng\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="18"><Path>F:\viorng\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="19"><Path>D:\viofs\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="20"><Path>E:\viofs\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="21"><Path>F:\viofs\w11\{virtio_arch}</Path></PathAndCredentials>
       </DriverPaths>
     </component>
     <component name="Microsoft-Windows-Setup" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
@@ -1049,31 +1703,65 @@ if ([string]::IsNullOrWhiteSpace($AgentSource)) {
 }
 
 $drvArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "ARM64" } else { "amd64" }
+function Write-OskitLog([string]$msg) {
+    Write-Host "[oskit-setup] $msg"
+    try {
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes("[oskit-setup] $msg`r`n")
+        $port = New-Object System.IO.Ports.SerialPort("COM1", 115200)
+        $port.Open()
+        $port.Write($bytes, 0, $bytes.Length)
+        $port.Close()
+    } catch {}
+}
+$osCaption = ""
+try { $osCaption = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue).Caption } catch {}
+$preferredOsTag = if ($osCaption -match "2025") { "2k25" } elseif ($osCaption -match "2022") { "2k22" } else { "w11" }
 foreach ($drive in @("C", "D", "E", "F", "G")) {
     $virtioRoot = "${drive}:\"
     if (Test-Path (Join-Path $virtioRoot "vioserial")) {
-        Get-ChildItem -Path $virtioRoot -Recurse -Filter "*.inf" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "(w11|w10|2k22|2k25)[\\/]$drvArch([\\/]|$)" } |
-            ForEach-Object {
-                & pnputil.exe /add-driver $_.FullName /install | Out-Null
-                $global:LASTEXITCODE = 0
+        Write-OskitLog "Installing VirtIO ($preferredOsTag/$drvArch) drivers from $virtioRoot ..."
+        $coreDirs = @("viostor", "vioserial", "NetKVM", "viorng", "viofs", "Balloon", "vioscsi", "viosock", "fwcfg", "qemufwcfg")
+        foreach ($sub in $coreDirs) {
+            $subPath = Join-Path $virtioRoot $sub
+            if (Test-Path $subPath) {
+                $exact = Join-Path (Join-Path $subPath $preferredOsTag) $drvArch
+                $fallbackW11 = Join-Path (Join-Path $subPath "w11") $drvArch
+                $fallbackW10 = Join-Path (Join-Path $subPath "w10") $drvArch
+                $pickDir = if (Test-Path $exact) { $exact } elseif (Test-Path $fallbackW11) { $fallbackW11 } elseif (Test-Path $fallbackW10) { $fallbackW10 } else { "" }
+                if ($pickDir -ne "") {
+                    Get-ChildItem -Path $pickDir -Filter "*.inf" -ErrorAction SilentlyContinue |
+                        ForEach-Object {
+                            & pnputil.exe /add-driver $_.FullName /install | Out-Null
+                            $global:LASTEXITCODE = 0
+                        }
+                }
             }
+        }
         break
     }
 }
 
-if (-not [string]::IsNullOrWhiteSpace($AgentSource) -and (Test-Path $AgentSource)) {
-    $agentDest = Join-Path $InstallDir "oskit-agent.exe"
-    Copy-Item -Force $AgentSource $agentDest
-    if (Get-Service -Name "OSKitAgent" -ErrorAction SilentlyContinue) {
-        Stop-Service -Name "OSKitAgent" -Force -ErrorAction SilentlyContinue
-        sc.exe delete OSKitAgent | Out-Null
-        Start-Sleep -Milliseconds 300
+try {
+    if (-not [string]::IsNullOrWhiteSpace($AgentSource) -and (Test-Path $AgentSource)) {
+        $agentDest = Join-Path $InstallDir "oskit-agent.exe"
+        Copy-Item -Force $AgentSource $agentDest
+        if (Get-Service -Name "OSKitAgent" -ErrorAction SilentlyContinue) {
+            Stop-Service -Name "OSKitAgent" -Force -ErrorAction SilentlyContinue
+            sc.exe delete OSKitAgent | Out-Null
+            Start-Sleep -Milliseconds 300
+        }
+        $binCmd = '"' + $agentDest + '" --service'
+        New-Service -Name "OSKitAgent" -BinaryPathName $binCmd -DisplayName "OSKit Guest Control Agent" -StartupType Automatic | Out-Null
+        sc.exe failure OSKitAgent reset= 86400 actions= restart/1000/restart/1000/restart/5000 | Out-Null
+        Start-Service -Name "OSKitAgent"
+        $svcState = (Get-Service -Name "OSKitAgent").Status
+        Write-OskitLog "OSKitAgent service state: $svcState"
+        if ($svcState -ne "Running") {
+            Write-OskitLog "FATAL: OSKitAgent failed to reach Running state (got $svcState)"
+        }
     }
-    $binCmd = '"' + $agentDest + '" --service'
-    New-Service -Name "OSKitAgent" -BinaryPathName $binCmd -DisplayName "OSKit Guest Control Agent" -StartupType Automatic | Out-Null
-    sc.exe failure OSKitAgent reset= 86400 actions= restart/1000/restart/1000/restart/5000 | Out-Null
-    Start-Service -Name "OSKitAgent"
+} catch {
+    Write-OskitLog ("FATAL: OSKitAgent setup exception: " + $_.Exception.Message)
 }
 
 try {
@@ -1131,7 +1819,18 @@ mod tests {
         </WIM>"#;
         assert_eq!(
             parse_wim_xml_language_and_edition(sample),
-            Some(("en-GB".to_string(), 6))
+            Some(("en-GB".to_string(), 6, "w11", false))
+        );
+
+        let server_2025 = r#"<WIM>
+          <IMAGE INDEX="1"><NAME>Windows Server 2025 SERVERSTANDARDCORE</NAME><DISPLAYNAME>Windows Server 2025 Standard Evaluation</DISPLAYNAME><EDITIONID>ServerStandardEval</EDITIONID><WINDOWS><LANGUAGES><DEFAULT>en-US</DEFAULT></LANGUAGES></WINDOWS></IMAGE>
+          <IMAGE INDEX="2"><NAME>Windows Server 2025 SERVERSTANDARD</NAME><DISPLAYNAME>Windows Server 2025 Standard Evaluation (Desktop Experience)</DISPLAYNAME><EDITIONID>ServerStandardEval</EDITIONID><WINDOWS><LANGUAGES><DEFAULT>en-US</DEFAULT></LANGUAGES></WINDOWS></IMAGE>
+          <IMAGE INDEX="3"><NAME>Windows Server 2025 SERVERDATACENTERCORE</NAME><DISPLAYNAME>Windows Server 2025 Datacenter Evaluation</DISPLAYNAME><EDITIONID>ServerDatacenterEval</EDITIONID><WINDOWS><LANGUAGES><DEFAULT>en-US</DEFAULT></LANGUAGES></WINDOWS></IMAGE>
+          <IMAGE INDEX="4"><NAME>Windows Server 2025 SERVERDATACENTER</NAME><DISPLAYNAME>Windows Server 2025 Datacenter Evaluation (Desktop Experience)</DISPLAYNAME><EDITIONID>ServerDatacenterEval</EDITIONID><WINDOWS><LANGUAGES><DEFAULT>en-US</DEFAULT></LANGUAGES></WINDOWS></IMAGE>
+        </WIM>"#;
+        assert_eq!(
+            parse_wim_xml_language_and_edition(server_2025),
+            Some(("en-US".to_string(), 4, "2k25", true))
         );
     }
 }

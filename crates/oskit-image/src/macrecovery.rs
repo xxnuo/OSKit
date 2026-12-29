@@ -44,8 +44,15 @@ pub struct MacOsRecoveryPreset {
     pub os_type: &'static str,
 }
 
-/// Built-in official macOS recovery presets (`sequoia`, `sonoma`, `ventura`).
+/// Built-in official macOS recovery presets (`tahoe`, `sequoia`, `sonoma`, `ventura`).
 pub const MACOS_RECOVERY_PRESETS: &[MacOsRecoveryPreset] = &[
+    MacOsRecoveryPreset {
+        name: "tahoe",
+        version: "26",
+        board_id: "Mac-27AD2F918AE68F61",
+        mlb: "00000000000000000",
+        os_type: "default",
+    },
     MacOsRecoveryPreset {
         name: "sequoia",
         version: "15",
@@ -495,7 +502,7 @@ impl Default for OpenCoreOpts {
             serial_console: true,
             extra_boot_args: None,
             resolution: String::new(),
-            smbios_model: "iMacPro1,1".to_string(),
+            smbios_model: "MacPro7,1".to_string(),
             serial_number: None,
             mlb: None,
             system_uuid: None,
@@ -531,8 +538,9 @@ pub fn generate_opencore_config_plist(opts: &OpenCoreOpts) -> String {
     let mut boot_args_parts = vec![
         "amfi_get_out_of_my_way=1",
         "keepsyms=1",
-        "-lilubeta",
+        "-lilubetaall",
         "-wegbeta",
+        "-no_compat_check",
         "vmhState=enabled",
     ];
     if opts.verbose {
