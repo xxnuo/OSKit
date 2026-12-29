@@ -63,13 +63,19 @@ impl AgentState {
 }
 
 pub struct FrameWriter {
-    inner: Mutex<Box<dyn Write + Send>>,
+    inner: Mutex<Option<Box<dyn Write + Send>>>,
 }
 
 impl FrameWriter {
     pub fn new(writer: Box<dyn Write + Send>) -> Self {
         Self {
-            inner: Mutex::new(writer),
+            inner: Mutex::new(Some(writer)),
+        }
+    }
+
+    pub fn close(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = None;
         }
     }
 
@@ -78,9 +84,15 @@ impl FrameWriter {
             .inner
             .lock()
             .map_err(|_| io::Error::other("writer mutex poisoned"))?;
-        write_frame_sync(&mut *guard, header, payload)
+        let Some(ref mut writer) = *guard else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection writer closed",
+            ));
+        };
+        write_frame_sync(writer, header, payload)
             .map_err(|e| io::Error::other(e.to_string()))?;
-        guard.flush()
+        writer.flush()
     }
 
     pub fn send_response(&self, op: Opcode, stream_id: u64, payload: &[u8]) -> io::Result<()> {
@@ -277,7 +289,11 @@ pub fn serve_connection(
             {
                 break;
             }
-            Err(e) => return Err(io::Error::other(e.to_string())),
+            Err(e) => {
+                host_rpc.fail_all();
+                writer.close();
+                return Err(io::Error::other(e.to_string()));
+            }
         };
 
         if hdr.is_response() {
@@ -521,6 +537,7 @@ pub fn serve_connection(
     }
 
     host_rpc.fail_all();
+    writer.close();
     #[cfg(target_os = "linux")]
     if let Ok(mut guard) = active_fuse_mounts.lock() {
         guard.clear();

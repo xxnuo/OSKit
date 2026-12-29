@@ -687,24 +687,184 @@ fn rel_to_posix(rel: &Path, prepend_efi: bool) -> String {
 }
 
 fn load_or_render_autounattend(arch: &str, opts: &WindowsBootstrapOpts) -> Result<String> {
-    if opts.admin_password == "oskit"
+    let mut xml = if opts.admin_password == "oskit"
         && opts.shutdown_when_done
         && let Some(tpl_dir) = &opts.template_dir
     {
         let arch_file = tpl_dir.join(format!("autounattend.{arch}.xml"));
         let generic_file = tpl_dir.join("autounattend.xml");
         if arch_file.is_file() {
-            return Ok(fs::read_to_string(arch_file)?);
+            fs::read_to_string(arch_file)?
+        } else if generic_file.is_file() {
+            fs::read_to_string(generic_file)?
+        } else {
+            render_windows_autounattend_xml(arch, &opts.admin_password, opts.shutdown_when_done)
         }
-        if generic_file.is_file() {
-            return Ok(fs::read_to_string(generic_file)?);
+    } else {
+        render_windows_autounattend_xml(arch, &opts.admin_password, opts.shutdown_when_done)
+    };
+
+    // When an installation ISO is provided, inspect its embedded `install.wim` XML manifest so
+    // non-en-US ISOs (e.g. `en-GB` EnglishInternational, `zh-CN`) and multi-edition retail ISOs
+    // (where Index 1 is Home and Pro is Index 6) install unattended without prompting.
+    if let Some(ref iso_path) = opts.install_iso
+        && iso_path.is_file()
+        && let Some((ui_lang, image_index)) = inspect_windows_iso_wim_metadata(iso_path)
+    {
+        if !ui_lang.is_empty() && !ui_lang.eq_ignore_ascii_case("en-US") {
+            xml = xml.replace(">en-US<", &format!(">{ui_lang}<"));
+        }
+        if image_index > 1 {
+            xml = xml.replace(
+                "<Key>/IMAGE/INDEX</Key>\n              <Value>1</Value>",
+                &format!("<Key>/IMAGE/INDEX</Key>\n              <Value>{image_index}</Value>"),
+            );
+            xml = xml.replace(
+                "<Key>/IMAGE/INDEX</Key><Value>1</Value>",
+                &format!("<Key>/IMAGE/INDEX</Key><Value>{image_index}</Value>"),
+            );
         }
     }
-    Ok(render_windows_autounattend_xml(
-        arch,
-        &opts.admin_password,
-        opts.shutdown_when_done,
-    ))
+    Ok(xml)
+}
+
+fn parse_wim_xml_language_and_edition(xml: &str) -> Option<(String, u32)> {
+    if !xml.contains("<WINDOWS>") && !xml.contains("<INSTALLATIONTYPE>") {
+        return None;
+    }
+    let mut ui_lang = String::new();
+    if let Some(d_start) = xml.find("<DEFAULT>")
+        && let Some(d_end) = xml[d_start + 9..].find("</DEFAULT>")
+    {
+        ui_lang = xml[d_start + 9..d_start + 9 + d_end].trim().to_string();
+    }
+
+    let mut editions: Vec<(u32, String)> = Vec::new();
+    let mut rest = xml;
+    while let Some(img_pos) = rest.find("<IMAGE INDEX=\"") {
+        let after_attr = &rest[img_pos + 14..];
+        let Some(q_end) = after_attr.find('"') else {
+            break;
+        };
+        let idx_num = after_attr[..q_end].parse::<u32>().unwrap_or(0);
+        let body_rest = &after_attr[q_end + 1..];
+        let end_img = body_rest.find("</IMAGE>").unwrap_or(body_rest.len());
+        let img_block = &body_rest[..end_img];
+        if idx_num > 0
+            && let Some(n_start) = img_block.find("<NAME>")
+            && let Some(n_end) = img_block[n_start + 6..].find("</NAME>")
+        {
+            let name = img_block[n_start + 6..n_start + 6 + n_end]
+                .trim()
+                .to_string();
+            editions.push((idx_num, name));
+        }
+        rest = &body_rest[end_img..];
+    }
+
+    if editions.is_empty()
+        || editions.iter().any(|(_, n)| {
+            n.contains("Windows PE")
+                || n.contains("Windows Setup")
+                || n.contains("Recovery Environment")
+                || n.contains("Boot Resource")
+        })
+    {
+        return None;
+    }
+
+    // Prefer non-N Pro -> Enterprise -> Server Datacenter -> Server Standard -> Index 1.
+    let pick = editions
+        .iter()
+        .find(|(_, n)| n.ends_with(" Pro"))
+        .or_else(|| editions.iter().find(|(_, n)| n.ends_with(" Enterprise")))
+        .or_else(|| {
+            editions
+                .iter()
+                .find(|(_, n)| n.contains("Datacenter") && n.contains("Desktop"))
+        })
+        .or_else(|| editions.iter().find(|(_, n)| n.contains("Datacenter")))
+        .or_else(|| editions.iter().find(|(_, n)| n.contains("Standard")))
+        .map(|(idx, _)| *idx)
+        .unwrap_or(1);
+    Some((ui_lang, pick))
+}
+
+fn inspect_windows_iso_wim_metadata(iso_path: &Path) -> Option<(String, u32)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const WIM_MAGIC: &[u8; 8] = b"MSWIM\0\0\0";
+    const CHUNK: usize = 4 * 1024 * 1024;
+
+    let mut f = File::open(iso_path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let mut buf = vec![0u8; CHUNK + 8];
+    let mut offset = 0u64;
+
+    while offset < file_len {
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match f.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return None,
+            }
+        }
+        if filled < 16 {
+            break;
+        }
+        let scan_limit = filled.saturating_sub(8);
+        let mut pos = 0usize;
+        while pos <= scan_limit {
+            let Some(rel) = buf[pos..filled]
+                .windows(8)
+                .position(|w| w == WIM_MAGIC)
+            else {
+                break;
+            };
+            let hit = pos + rel;
+            pos = hit + 8;
+            let wim_off = offset + hit as u64;
+            let mut hdr = [0u8; 208];
+            if f.seek(SeekFrom::Start(wim_off)).is_ok()
+                && f.read_exact(&mut hdr).is_ok()
+                && u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) == 208
+            {
+                let raw_size = u64::from_le_bytes([
+                    hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], 0,
+                ]);
+                let xml_rel = u64::from_le_bytes([
+                    hdr[80], hdr[81], hdr[82], hdr[83], hdr[84], hdr[85], hdr[86], hdr[87],
+                ]);
+                if (64..=4 * 1024 * 1024).contains(&raw_size)
+                    && let Some(xml_pos) = wim_off.checked_add(xml_rel)
+                    && xml_pos.saturating_add(raw_size) <= file_len
+                {
+                    let mut raw_xml = vec![0u8; raw_size as usize];
+                    if f.seek(SeekFrom::Start(xml_pos)).is_ok()
+                        && f.read_exact(&mut raw_xml).is_ok()
+                    {
+                        let u16s: Vec<u16> = raw_xml
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        let slice = if u16s.first() == Some(&0xFEFF) {
+                            &u16s[1..]
+                        } else {
+                            &u16s[..]
+                        };
+                        let xml = String::from_utf16_lossy(slice);
+                        if let Some(found) = parse_wim_xml_language_and_edition(&xml) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+        }
+        offset = offset.saturating_add(CHUNK as u64);
+    }
+    None
 }
 
 fn load_or_render_windows_setup_script(opts: &WindowsBootstrapOpts) -> Result<String> {
@@ -763,16 +923,21 @@ fn render_windows_autounattend_xml(
         <PathAndCredentials wcm:action="add" wcm:keyValue="11"><Path>E:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
         <PathAndCredentials wcm:action="add" wcm:keyValue="12"><Path>F:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
         <PathAndCredentials wcm:action="add" wcm:keyValue="13"><Path>E:\Balloon\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="14"><Path>F:\virtio\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="14"><Path>D:\viorng\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="15"><Path>E:\viorng\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="16"><Path>E:\viofs\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="17"><Path>F:\virtio\{virtio_arch}</Path></PathAndCredentials>
       </DriverPaths>
     </component>
     <component name="Microsoft-Windows-Setup" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <DynamicUpdate><Enable>false</Enable><WillShowUI>Never</WillShowUI></DynamicUpdate>
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add"><Order>1</Order><Description>Bypass TPM check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add"><Order>2</Order><Description>Bypass SecureBoot check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add"><Order>3</Order><Description>Bypass RAM check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add"><Order>4</Order><Description>Bypass CPU check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassCPUCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add"><Order>5</Order><Description>Bypass Storage check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>6</Order><Description>Bypass Disk check</Description><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassDiskCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
       </RunSynchronous>
       <DiskConfiguration>
         <Disk wcm:action="add">
@@ -796,6 +961,7 @@ fn render_windows_autounattend_xml(
         </OSImage>
       </ImageInstall>
       <UserData>
+        <ProductKey><Key></Key><WillShowUI>Never</WillShowUI></ProductKey>
         <AcceptEula>true</AcceptEula>
         <Organization>OSKit</Organization>
       </UserData>
@@ -809,10 +975,18 @@ fn render_windows_autounattend_xml(
     <component name="Microsoft-Windows-Deployment" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add"><Order>1</Order><Description>Allow offline local account creation</Description><Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>2</Order><Description>Disable UAC prompt</Description><Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v EnableLUA /t REG_DWORD /d 0 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>3</Order><Description>Suppress network location wizard</Description><Path>reg add HKLM\SYSTEM\CurrentControlSet\Control\Network\NewNetworkWindowOff /f</Path></RunSynchronousCommand>
       </RunSynchronous>
     </component>
   </settings>
   <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-International-Core" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <InputLocale>en-US</InputLocale>
+      <SystemLocale>en-US</SystemLocale>
+      <UILanguage>en-US</UILanguage>
+      <UserLocale>en-US</UserLocale>
+    </component>
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
       <OOBE>
         <HideEULAPage>true</HideEULAPage>
@@ -823,11 +997,19 @@ fn render_windows_autounattend_xml(
       </OOBE>
       <UserAccounts>
         <AdministratorPassword><Value>{pw}</Value><PlainText>true</PlainText></AdministratorPassword>
+        <LocalAccounts>
+          <LocalAccount wcm:action="add">
+            <Name>oskit</Name>
+            <DisplayName>OSKit Admin</DisplayName>
+            <Group>Administrators</Group>
+            <Password><Value>{pw}</Value><PlainText>true</PlainText></Password>
+          </LocalAccount>
+        </LocalAccounts>
       </UserAccounts>
       <AutoLogon>
         <Enabled>true</Enabled>
         <LogonCount>1</LogonCount>
-        <Username>Administrator</Username>
+        <Username>oskit</Username>
         <Password><Value>{pw}</Value><PlainText>true</PlainText></Password>
       </AutoLogon>
       <FirstLogonCommands>
@@ -884,40 +1066,72 @@ if (-not [string]::IsNullOrWhiteSpace($AgentSource) -and (Test-Path $AgentSource
     $agentDest = Join-Path $InstallDir "oskit-agent.exe"
     Copy-Item -Force $AgentSource $agentDest
     if (Get-Service -Name "OSKitAgent" -ErrorAction SilentlyContinue) {
-        sc.exe stop OSKitAgent | Out-Null
+        Stop-Service -Name "OSKitAgent" -Force -ErrorAction SilentlyContinue
         sc.exe delete OSKitAgent | Out-Null
+        Start-Sleep -Milliseconds 300
     }
-    sc.exe create OSKitAgent binPath= "`"$agentDest`" --service" start= auto DisplayName= "OSKit Guest Control Agent" | Out-Null
+    $binCmd = '"' + $agentDest + '" --service'
+    New-Service -Name "OSKitAgent" -BinaryPathName $binCmd -DisplayName "OSKit Guest Control Agent" -StartupType Automatic | Out-Null
     sc.exe failure OSKitAgent reset= 86400 actions= restart/1000/restart/1000/restart/5000 | Out-Null
-    sc.exe start OSKitAgent | Out-Null
+    Start-Service -Name "OSKitAgent"
 }
 
-$defenderPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender"
-New-Item -Path $defenderPolicy -Force | Out-Null
-Set-ItemProperty -Path $defenderPolicy -Name "DisableAntiSpyware" -Type DWord -Value 1
-$rtPolicy = Join-Path $defenderPolicy "Real-Time Protection"
-New-Item -Path $rtPolicy -Force | Out-Null
-Set-ItemProperty -Path $rtPolicy -Name "DisableRealtimeMonitoring" -Type DWord -Value 1
-Set-ItemProperty -Path $rtPolicy -Name "DisableBehaviorMonitoring" -Type DWord -Value 1
-Set-ItemProperty -Path $rtPolicy -Name "DisableOnAccessProtection" -Type DWord -Value 1
-Set-ItemProperty -Path $rtPolicy -Name "DisableScanOnRealtimeEnable" -Type DWord -Value 1
+try {
+    $defenderPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender"
+    New-Item -Path $defenderPolicy -Force -ErrorAction SilentlyContinue | Out-Null
+    Set-ItemProperty -Path $defenderPolicy -Name "DisableAntiSpyware" -Type DWord -Value 1 -ErrorAction SilentlyContinue
+    $rtPolicy = Join-Path $defenderPolicy "Real-Time Protection"
+    New-Item -Path $rtPolicy -Force -ErrorAction SilentlyContinue | Out-Null
+    Set-ItemProperty -Path $rtPolicy -Name "DisableRealtimeMonitoring" -Type DWord -Value 1 -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $rtPolicy -Name "DisableBehaviorMonitoring" -Type DWord -Value 1 -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $rtPolicy -Name "DisableOnAccessProtection" -Type DWord -Value 1 -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path $rtPolicy -Name "DisableScanOnRealtimeEnable" -Type DWord -Value 1 -ErrorAction SilentlyContinue
 
-foreach ($svc in @("SysMain", "WSearch", "DiagTrack", "dmwappushservice", "wuauserv")) {
-    if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {
-        Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
-        Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+    foreach ($svc in @("SysMain", "WSearch", "DiagTrack", "dmwappushservice", "wuauserv")) {
+        if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {
+            Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+            Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+        }
     }
-}
-powercfg.exe /hibernate off | Out-Null
-powercfg.exe /setactive SCHEME_MIN | Out-Null
-Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" -Name "RealTimeIsUniversal" -Type DWord -Value 1
-fsutil.exe behavior set disablelastaccess 1 | Out-Null
-bcdedit.exe /set "{current}" bootstatuspolicy ignoreallfailures | Out-Null
-bcdedit.exe /timeout 0 | Out-Null
-
-if ($ShutdownWhenDone) {
-    shutdown /s /t 5
+    powercfg.exe /hibernate off | Out-Null
+    powercfg.exe /setactive SCHEME_MIN | Out-Null
+    New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power" -Force -ErrorAction SilentlyContinue | Out-Null
+    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power" -Name "HiberbootEnabled" -Type DWord -Value 0 -ErrorAction SilentlyContinue
+    netsh.exe advfirewall set allprofiles state off | Out-Null
+    net.exe user Administrator /active:yes | Out-Null
+    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" -Name "RealTimeIsUniversal" -Type DWord -Value 1 -ErrorAction SilentlyContinue
+    fsutil.exe behavior set disablelastaccess 1 | Out-Null
+    bcdedit.exe /set "{current}" bootstatuspolicy ignoreallfailures | Out-Null
+    bcdedit.exe /timeout 0 | Out-Null
+} catch {} finally {
+    if ($ShutdownWhenDone) {
+        shutdown /s /t 5 /f
+    }
 }
 "#
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_wim_xml_language_and_edition;
+
+    #[test]
+    fn wim_xml_extracts_default_language_and_pro_index() {
+        let boot_wim = r#"<WIM>
+          <IMAGE INDEX="1"><NAME>Microsoft Windows PE (amd64)</NAME><WINDOWS><LANGUAGES><DEFAULT>en-GB</DEFAULT></LANGUAGES></WINDOWS></IMAGE>
+          <IMAGE INDEX="2"><NAME>Microsoft Windows Setup (amd64)</NAME><WINDOWS><LANGUAGES><DEFAULT>en-GB</DEFAULT></LANGUAGES></WINDOWS></IMAGE>
+        </WIM>"#;
+        assert_eq!(parse_wim_xml_language_and_edition(boot_wim), None);
+
+        let sample = r#"<WIM>
+          <IMAGE INDEX="1"><NAME>Windows 11 Home</NAME><WINDOWS><LANGUAGES><LANGUAGE>en-GB</LANGUAGE><DEFAULT>en-GB</DEFAULT></LANGUAGES></WINDOWS></IMAGE>
+          <IMAGE INDEX="6"><NAME>Windows 11 Pro</NAME><WINDOWS><LANGUAGES><LANGUAGE>en-GB</LANGUAGE><DEFAULT>en-GB</DEFAULT></LANGUAGES></WINDOWS></IMAGE>
+          <IMAGE INDEX="7"><NAME>Windows 11 Pro N</NAME><WINDOWS><LANGUAGES><LANGUAGE>en-GB</LANGUAGE><DEFAULT>en-GB</DEFAULT></LANGUAGES></WINDOWS></IMAGE>
+        </WIM>"#;
+        assert_eq!(
+            parse_wim_xml_language_and_edition(sample),
+            Some(("en-GB".to_string(), 6))
+        );
+    }
 }

@@ -1857,7 +1857,7 @@ impl OskitEngine {
                 if (!vm.is_ephemeral() || needs_guest_sync)
                     && let Some(ag) = rt.agent.as_ref()
                 {
-                    let _ = tokio::time::timeout(Duration::from_millis(2500), ag.sync_fs()).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(8000), ag.sync_fs()).await;
                 }
                 let _ = vm.kill().await;
             }

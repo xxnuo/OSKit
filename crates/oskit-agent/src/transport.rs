@@ -536,12 +536,18 @@ mod windows {
                     return Ok(read as usize);
                 }
                 let err2 = unsafe { GetLastError() };
-                if err2 == ERROR_BROKEN_PIPE || err2 == ERROR_PIPE_NOT_CONNECTED {
+                if matches!(
+                    err2,
+                    ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | 232 | 995 | 1167
+                ) {
                     return Ok(0);
                 }
                 return Err(io::Error::from_raw_os_error(err2 as i32));
             }
-            if err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED {
+            if matches!(
+                err,
+                ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | 232 | 995 | 1167
+            ) {
                 return Ok(0);
             }
             Err(io::Error::from_raw_os_error(err as i32))
@@ -682,16 +688,27 @@ mod windows {
             let is_com = explicit.to_ascii_uppercase().contains("COM");
             return open_win_handle(explicit, is_com);
         }
-        let default_path = format!(r"\\.\Global\{VIRTIO_SERIAL_NAME}");
-        match open_win_handle(&default_path, false) {
-            Ok(t) => Ok(t),
-            Err(primary_err) => {
-                // Fallback to driverless `isa-serial` COM2 when `vioser.sys` is not installed.
-                if let Ok(com) = open_win_handle(r"\\.\COM2", true) {
-                    return Ok(com);
+        let candidates = [
+            format!(r"\\.\Global\{VIRTIO_SERIAL_NAME}"),
+            format!(r"\\.\{VIRTIO_SERIAL_NAME}"),
+            r"\\.\Global\vport0p1".to_string(),
+            r"\\.\vport0p1".to_string(),
+        ];
+        let mut last_err = None;
+        for cand in &candidates {
+            match open_win_handle(cand, false) {
+                Ok(t) => return Ok(t),
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
                 }
-                Err(primary_err)
             }
         }
+        // Fallback to driverless `isa-serial` COM2 when `vioser.sys` is not installed.
+        if let Ok(com) = open_win_handle(r"\\.\COM2", true) {
+            return Ok(com);
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no agent transport")))
     }
 }

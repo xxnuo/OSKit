@@ -1471,8 +1471,10 @@ async fn run_windows_qemu_bootstrap(
     let boot = prepare_uefi_boot(&runtime, arch, &ws.work_dir)?;
     let vnc = resolve_bootstrap_vnc(raw_vnc)?;
     let vnc_uri = vnc.as_ref().and_then(|v| v.to_uri().ok());
-    let cpus = 4u32;
-    let memory_mib = 4096u64;
+    let cpus = std::thread::available_parallelism()
+        .map(|n| (n.get() as u32).clamp(4, 8))
+        .unwrap_or(4);
+    let memory_mib = 6144u64;
 
     let root_att =
         bootstrap_disk_attachment(ws.base_raw_path.clone(), ROOT_IOTHREAD_ID, ROOT_DISK_SERIAL, false, cpus)?;
@@ -1491,13 +1493,15 @@ async fn run_windows_qemu_bootstrap(
         extra.extend([
             "-device".to_string(),
             "qemu-xhci,id=instxhci".to_string(),
+            "-device".to_string(),
+            "usb-kbd,bus=instxhci.0".to_string(),
             "-drive".to_string(),
             format!(
                 "if=none,id=cd0,media=cdrom,readonly=on,file={}",
                 escape_qemu_path(install_iso)
             ),
             "-device".to_string(),
-            "usb-storage,bus=instxhci.0,drive=cd0,removable=on,bootindex=0".to_string(),
+            "usb-storage,id=instcd0,bus=instxhci.0,drive=cd0,removable=on,bootindex=0".to_string(),
             "-drive".to_string(),
             format!(
                 "if=none,id=cdseed,media=cdrom,readonly=on,file={}",
@@ -1520,6 +1524,14 @@ async fn run_windows_qemu_bootstrap(
     } else {
         // Attach directly to `q35`'s built-in ICH9 AHCI controller (`00:1f.2`, buses `ide.0..ide.5`)
         // so both OVMF BDS and WinPE `storahci.sys` + `cdfs.sys` enumerate all CD-ROMs natively.
+        if vnc.is_none() {
+            extra.extend([
+                "-device".to_string(),
+                "qemu-xhci,id=instxhci".to_string(),
+                "-device".to_string(),
+                "usb-kbd,bus=instxhci.0".to_string(),
+            ]);
+        }
         extra.extend([
             "-drive".to_string(),
             format!(
@@ -1527,7 +1539,7 @@ async fn run_windows_qemu_bootstrap(
                 escape_qemu_path(install_iso)
             ),
             "-device".to_string(),
-            "ide-cd,bus=ide.0,drive=cd0,bootindex=0".to_string(),
+            "ide-cd,id=instcd0,bus=ide.0,drive=cd0,bootindex=0".to_string(),
             "-drive".to_string(),
             format!(
                 "if=none,id=cdseed,media=cdrom,readonly=on,file={}",
@@ -1549,32 +1561,189 @@ async fn run_windows_qemu_bootstrap(
         }
     }
 
+    let qmp_ep = bootstrap_qmp_endpoint(&ws.work_dir)?;
     let serial_log = ws.work_dir.join("serial.log");
     let stderr_log = ws.work_dir.join("stderr.log");
     let agent_ep = bootstrap_agent_endpoint(&ws.work_dir)?;
     let args = QemuCommandBuilder::new(plan, cpus, memory_mib)
+        .no_reboot(false)
         .memory_mode(MemoryBackendMode::ColdRam)
         .storage(StorageLayout::Direct {
             root: Some(root_att),
             volumes: Vec::new(),
         })
         .boot(boot)
+        .qmp(qmp_ep.clone())
         .agent_serial(agent_ep)
-        .serial_console(SerialConsole::File(serial_log))
+        .serial_console(SerialConsole::File(serial_log.clone()))
         .share_dir(runtime.share_dir.clone())
         .vnc(vnc)
         .extra_args(extra)
         .build()
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
-    run_qemu_bootstrap_until_exit(
+    run_windows_qemu_with_qmp_supervisor(
         &qemu_bin,
         &args,
+        &qmp_ep,
+        &ws.base_raw_path,
+        &serial_log,
         &stderr_log,
         &format!("windows-{target_arch} unattended install"),
         vnc_uri.as_deref(),
     )
     .await
+}
+
+fn bootstrap_qmp_endpoint(work_dir: &Path) -> Result<oskit_vmm::QmpEndpoint> {
+    #[cfg(unix)]
+    {
+        let sock = work_dir.join("qmp.sock");
+        if sock.as_os_str().len() < 100 {
+            let _ = std::fs::remove_file(&sock);
+            return Ok(oskit_vmm::QmpEndpoint::Unix(sock));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = work_dir;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = listener.local_addr()?;
+    drop(listener);
+    Ok(oskit_vmm::QmpEndpoint::Tcp(addr))
+}
+
+fn disk_has_gpt_header(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut sig = [0u8; 8];
+    f.seek(SeekFrom::Start(512)).is_ok()
+        && f.read_exact(&mut sig).is_ok()
+        && &sig == b"EFI PART"
+}
+
+async fn run_windows_qemu_with_qmp_supervisor(
+    qemu_bin: &Path,
+    args: &[String],
+    qmp_ep: &oskit_vmm::QmpEndpoint,
+    base_raw_path: &Path,
+    serial_log: &Path,
+    stderr_log: &Path,
+    label: &str,
+    vnc_uri: Option<&str>,
+) -> Result<()> {
+    if let Some(uri) = vnc_uri {
+        eprintln!("[bootstrap] {label} VNC display: {uri}");
+    }
+    eprintln!("[bootstrap] launching {} ({label})", qemu_bin.display());
+    let _ = std::fs::write(serial_log, b"");
+    let stderr_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(stderr_log)
+        .with_context(|| format!("open {}", stderr_log.display()))?;
+    let mut child = tokio::process::Command::new(qemu_bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file))
+        .spawn()
+        .with_context(|| format!("spawn {}", qemu_bin.display()))?;
+
+    let qmp_ep_bg = qmp_ep.clone();
+    let base_bg = base_raw_path.to_path_buf();
+    let screen_ppm = base_raw_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("screen.ppm");
+    let serial_bg = serial_log.to_path_buf();
+    let sup_task = tokio::spawn(async move {
+        let Ok(qmp) =
+            oskit_vmm::QmpClient::connect_endpoint(&qmp_ep_bg, Duration::from_secs(15)).await
+        else {
+            return;
+        };
+        let mut events = qmp.subscribe_events();
+        let mut cd_ejected = false;
+        let mut key_ticks = 0u32;
+        let mut loop_ticks = 0u32;
+        let mut serial_pos = 0usize;
+        let mut tick = tokio::time::interval(Duration::from_millis(800));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    loop_ticks = loop_ticks.wrapping_add(1);
+                    if loop_ticks % 20 == 0 {
+                        let _ = qmp
+                            .execute(
+                                "screendump",
+                                Some(serde_json::json!({
+                                    "filename": screen_ppm.to_string_lossy()
+                                })),
+                            )
+                            .await;
+                    }
+                    if let Ok(bytes) = std::fs::read(&serial_bg)
+                        && bytes.len() > serial_pos
+                    {
+                        let chunk = String::from_utf8_lossy(&bytes[serial_pos..]);
+                        serial_pos = bytes.len();
+                        for line in chunk.lines() {
+                            let t = line.trim();
+                            if !t.is_empty() {
+                                eprintln!("[bootstrap:serial] {t}");
+                            }
+                        }
+                    }
+                    // Answer retail `cdboot.efi` ("Press any key to boot from CD or DVD...")
+                    // with harmless `.` keystrokes only while `base.raw` is still unpartitioned.
+                    if !cd_ejected && key_ticks < 20 && !disk_has_gpt_header(&base_bg) {
+                        key_ticks += 1;
+                        let _ = qmp
+                            .execute(
+                                "send-key",
+                                Some(serde_json::json!({
+                                    "keys": [{ "type": "qcode", "data": "dot" }]
+                                })),
+                            )
+                            .await;
+                    }
+                }
+                ev = events.recv() => {
+                    match ev {
+                        Ok(oskit_vmm::QmpEvent::Other { ref event, .. }) if event == "RESET" => {
+                            if !cd_ejected && disk_has_gpt_header(&base_bg) {
+                                let _ = qmp
+                                    .execute(
+                                        "eject",
+                                        Some(serde_json::json!({ "id": "instcd0", "force": true })),
+                                    )
+                                    .await;
+                                cd_ejected = true;
+                                eprintln!("[bootstrap] WinPE install complete; ejected install ISO for first boot");
+                            }
+                        }
+                        Ok(oskit_vmm::QmpEvent::Shutdown { .. }) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    let status = tokio::time::timeout(Duration::from_secs(7200), child.wait())
+        .await
+        .map_err(|_| anyhow::anyhow!("{label} timed out after 2 hours"))??;
+    sup_task.abort();
+    if !status.success() {
+        let tail = std::fs::read_to_string(stderr_log).unwrap_or_default();
+        bail!("{label} exited with {status}: {}", tail.trim());
+    }
+    Ok(())
 }
 
 async fn run_macos_amd64_qemu_bootstrap(

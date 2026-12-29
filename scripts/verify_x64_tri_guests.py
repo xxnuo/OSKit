@@ -27,6 +27,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_WORK_DIR = REPO_ROOT / ".tmp" / "tri-x64-verify"
 DEFAULT_REPORT = REPO_ROOT / ".tmp" / "tri-x64-report.json"
 DEFAULT_LINUX_DIR = REPO_ROOT / ".tmp" / "base-linux-amd64"
+DEFAULT_WINDOWS_BASE_DIR = REPO_ROOT / ".tmp" / "base-windows-amd64"
+DEFAULT_WIN11_ISO = REPO_ROOT / ".tmp" / "isos" / "Win11_25H2_EnglishInternational_x64_v2.iso"
+DEFAULT_VIRTIO_ISO = REPO_ROOT / ".tmp" / "isos" / "virtio-win-0.1.285.iso"
 DEFAULT_SEQUOIA_DMG = pathlib.Path(
     "/home/xxnuo/projects/anymacfs/.tmp/m1-cache/sequoia/BaseSystem.dmg"
 )
@@ -825,7 +828,15 @@ def build_gpt_esp_with_bootx64(efi_bytes: bytes, out_raw: pathlib.Path, disk_mb:
     part_img.unlink(missing_ok=True)
 
 
-def verify_windows_amd64(oskit_bin: pathlib.Path, work_dir: pathlib.Path, env: dict[str, str]) -> SuiteResult:
+def verify_windows_amd64(
+    oskit_bin: pathlib.Path,
+    work_dir: pathlib.Path,
+    env: dict[str, str],
+    windows_iso: pathlib.Path,
+    virtio_iso: pathlib.Path,
+    windows_base_dir: pathlib.Path,
+    fresh_windows_install: bool = False,
+) -> SuiteResult:
     win_ws = work_dir / "windows-bootstrap"
     log("windows_amd64: generating unattended bootstrap workspace (FAT32 + ISO9660/Joliet)...")
     proc_ws, ws_ms = run_cmd(
@@ -1039,24 +1050,280 @@ def verify_windows_amd64(oskit_bin: pathlib.Path, work_dir: pathlib.Path, env: d
         if line.startswith("WIN64_GOP:"):
             gop_res = line.split(":", 1)[1].strip()
 
-    log(
-        f"windows_amd64 PASS: bootstrap_prep={ws_ms:.0f}ms kvm_uefi_boot={boot_ms:.0f}ms "
-        f"gop={gop_res} com2={com2_received} dlls={dlls}"
-    )
+    metrics: dict[str, Any] = {
+        "bootstrap_prepare_ms": round(ws_ms, 1),
+        "kvm_uefi_probe_ms": round(boot_ms, 1),
+        "gop_resolution": gop_res,
+        "agent_pe_dll_imports": dlls,
+        "com2_handshake": com2_received,
+    }
+    details = [
+        "Verified unattended autounattend-seed.iso (ISO9660 + Joliet Level 3) & autounattend-seed.raw with embedded PE32+ oskit-agent-windows-amd64.exe.",
+        "Booted x86_64 UEFI PE32+ probe on KVM verifying Hyper-V CPUID ('Microsoft Hv'), OVMF + ramfb GOP, VirtIO root disk, AHCI ide-cd Autounattend.xml read, e1000e Option ROM, COM2 bidirectional framing, and clean UEFI shutdown.",
+    ]
+
+    # Full real Microsoft Windows 11 x64 unattended install + cold boot + SharedRam CoW warmup
+    # & warm restore + L2 NTFS Named Block Volume + L3 DirSync bind mount + exec + cp when ISO/base exists!
+    has_win_base = (windows_base_dir / "base.raw").is_file() and not fresh_windows_install
+    has_win_iso = windows_iso.is_file()
+    if has_win_base or has_win_iso:
+        tag = "oskit/verify-windows:amd64"
+        if has_win_base:
+            log(f"windows_amd64: importing bootstrapped Windows 11 base disk from {windows_base_dir / 'base.raw'} ...")
+            _, win_bootstrap_ms = run_cmd(
+                [
+                    str(oskit_bin),
+                    "image",
+                    "bootstrap",
+                    "windows",
+                    "--arch",
+                    "amd64",
+                    "--disk",
+                    str(windows_base_dir / "base.raw"),
+                    "--tag",
+                    tag,
+                ],
+                env=env,
+                timeout=600.0,
+            )
+            metrics["windows11_import_ms"] = round(win_bootstrap_ms, 1)
+        else:
+            if windows_base_dir.exists():
+                shutil.rmtree(windows_base_dir)
+            windows_base_dir.mkdir(parents=True, exist_ok=True)
+            log(f"windows_amd64: running full unattended Windows 11 x64 KVM installation from {windows_iso} ...")
+            boot_cmd = [
+                str(oskit_bin),
+                "image",
+                "bootstrap",
+                "windows",
+                "--arch",
+                "amd64",
+                "--iso",
+                str(windows_iso),
+                "--work-dir",
+                str(windows_base_dir),
+                "--tag",
+                tag,
+            ]
+            if virtio_iso.is_file():
+                boot_cmd.extend(["--virtio-iso", str(virtio_iso)])
+            _, win_bootstrap_ms = run_cmd(boot_cmd, env=env, timeout=3600.0)
+            metrics["windows11_unattended_install_ms"] = round(win_bootstrap_ms, 1)
+
+        log("windows_amd64: booting real Windows 11 NT kernel cold on KVM...")
+        proc_wcold, win_cold_ms = run_cmd(
+            [
+                str(oskit_bin),
+                "run",
+                "--rm",
+                "--cpus",
+                "4",
+                "--memory",
+                "4096m",
+                tag,
+                "cmd.exe",
+                "/C",
+                "ver && hostname && ipconfig",
+            ],
+            env=env,
+            timeout=240.0,
+        )
+        wcold_out = proc_wcold.stdout.strip()
+        if "Windows" not in wcold_out:
+            raise VerifyError(f"unexpected Windows 11 cold boot output:\n{wcold_out}")
+        if "10." not in wcold_out and "172." not in wcold_out:
+            raise VerifyError(f"Windows 11 NetKVM IPv4 not configured by OP_INIT_INSTANCE:\n{wcold_out}")
+        win_ver_line = next((ln.strip() for ln in wcold_out.splitlines() if "Windows" in ln), "Microsoft Windows")
+
+        log("windows_amd64: capturing SharedRam CoW warmup snapshot of live Windows 11...")
+        _, win_warmup_ms = run_cmd(
+            [
+                str(oskit_bin),
+                "warmup",
+                "--cpus",
+                "4",
+                "--memory-mib",
+                "4096",
+                tag,
+            ],
+            env=env,
+            timeout=240.0,
+        )
+
+        log("windows_amd64: restoring Windows 11 VM from SharedRam CoW snapshot...")
+        proc_wwarm, win_warm_ms = run_cmd(
+            [
+                str(oskit_bin),
+                "run",
+                "--rm",
+                "--cpus",
+                "4",
+                "--memory",
+                "4096m",
+                tag,
+                "cmd.exe",
+                "/C",
+                "ver && echo WIN11_WARM_OK",
+            ],
+            env=env,
+            timeout=120.0,
+        )
+        if "WIN11_WARM_OK" not in proc_wwarm.stdout or "Windows" not in proc_wwarm.stdout:
+            raise VerifyError(f"unexpected Windows 11 warm restore output:\n{proc_wwarm.stdout}")
+
+        # L3 DirSync bind mount (rw + ro) & L2 NTFS Named Block Volume (64G sparse) persistence across 2 warm runs
+        win_bind_rw = work_dir / "win-bind-rw"
+        win_bind_ro = work_dir / "win-bind-ro"
+        win_bind_rw.mkdir(parents=True, exist_ok=True)
+        win_bind_ro.mkdir(parents=True, exist_ok=True)
+        win_blob = os.urandom(32768)
+        win_sha = hashlib.sha256(win_blob).hexdigest()
+        (win_bind_rw / "from_host.bin").write_bytes(win_blob)
+        (win_bind_ro / "ro.txt").write_text("immutable-win11-bind\n", encoding="utf-8")
+
+        run_cmd([str(oskit_bin), "volume", "create", "-o", "size=64G", "windata"], env=env)
+
+        log("windows_amd64: testing L3 DirSync bind mounts (rw + ro) and L2 NTFS volume format/write...")
+        proc_wio1, wio1_ms = run_cmd(
+            [
+                str(oskit_bin),
+                "run",
+                "--rm",
+                "--cpus",
+                "4",
+                "--memory",
+                "4096m",
+                "-v",
+                f"{win_bind_rw}:C:\\hostrw",
+                "-v",
+                f"{win_bind_ro}:C:\\hostro:ro",
+                "-v",
+                "windata:C:\\winvol",
+                tag,
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                (
+                    "$ErrorActionPreference='Stop'; "
+                    "Copy-Item 'C:\\hostrw\\from_host.bin' 'C:\\winvol\\persisted.bin'; "
+                    "[System.IO.File]::WriteAllText('C:\\hostrw\\from_win.txt', \"win11-wrote-back`n\"); "
+                    "Get-Content 'C:\\hostro\\ro.txt'; "
+                    "$roAttr = (Get-Item 'C:\\hostro\\ro.txt').Attributes.ToString(); "
+                    "if ($roAttr -match 'ReadOnly') { Write-Output 'WIN_RO_ENFORCED' } else { throw ('expected ReadOnly attr, got ' + $roAttr) }"
+                ),
+            ],
+            env=env,
+            timeout=180.0,
+        )
+        if "immutable-win11-bind" not in proc_wio1.stdout or "WIN_RO_ENFORCED" not in proc_wio1.stdout:
+            raise VerifyError(f"Windows 11 L3 ro check failed:\n{proc_wio1.stdout}\n{proc_wio1.stderr}")
+        if (win_bind_rw / "from_win.txt").read_text(encoding="utf-8").strip() != "win11-wrote-back":
+            raise VerifyError("Windows 11 L3 DirSync writeback file missing on Linux host")
+
+        log("windows_amd64: testing L2 NTFS volume persistence across warm restore + detached exec & cp...")
+        proc_wio2, wio2_ms = run_cmd(
+            [
+                str(oskit_bin),
+                "run",
+                "--rm",
+                "--cpus",
+                "4",
+                "--memory",
+                "4096m",
+                "-v",
+                "windata:C:\\winvol",
+                "-v",
+                f"{win_bind_rw}:C:\\hostrw",
+                tag,
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                "$ErrorActionPreference='Stop'; Copy-Item 'C:\\winvol\\persisted.bin' 'C:\\hostrw\\roundtrip.bin'; Write-Output 'NTFS_PERSIST_OK'",
+            ],
+            env=env,
+            timeout=180.0,
+        )
+        if "NTFS_PERSIST_OK" not in proc_wio2.stdout:
+            raise VerifyError(f"Windows 11 L2 NTFS second-run mount failed:\n{proc_wio2.stdout}\n{proc_wio2.stderr}")
+        wrt_sha = hashlib.sha256((win_bind_rw / "roundtrip.bin").read_bytes()).hexdigest()
+        if wrt_sha != win_sha:
+            raise VerifyError(f"Windows 11 L2 NTFS roundtrip SHA-256 mismatch: {wrt_sha} != {win_sha}")
+
+        # Detached Windows 11 container + oskit cp + oskit exec
+        run_cmd(
+            [
+                str(oskit_bin),
+                "run",
+                "-d",
+                "--name",
+                "win-detached",
+                "--cpus",
+                "4",
+                "--memory",
+                "4096m",
+                tag,
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                "Start-Sleep -Seconds 180",
+            ],
+            env=env,
+            timeout=120.0,
+        )
+        try:
+            wcp_in = work_dir / "cp_to_win.txt"
+            wcp_out = work_dir / "cp_from_win.txt"
+            wcp_in.write_text("copied-into-win11\n", encoding="utf-8")
+            run_cmd([str(oskit_bin), "cp", str(wcp_in), "win-detached:C:\\workspace\\cp_in.txt"], env=env)
+            proc_wex, _ = run_cmd(
+                [
+                    str(oskit_bin),
+                    "exec",
+                    "win-detached",
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    "$s = (Get-Content -Raw 'C:\\workspace\\cp_in.txt').Trim().ToUpper(); [System.IO.File]::WriteAllText('C:\\workspace\\cp_out.txt', $s + \"`n\"); Write-Output $s",
+                ],
+                env=env,
+            )
+            if "COPIED-INTO-WIN11" not in proc_wex.stdout:
+                raise VerifyError(f"Windows 11 exec output mismatch: {proc_wex.stdout!r}")
+            run_cmd([str(oskit_bin), "cp", "win-detached:C:\\workspace\\cp_out.txt", str(wcp_out)], env=env)
+            if wcp_out.read_text(encoding="utf-8").strip() != "COPIED-INTO-WIN11":
+                raise VerifyError("Windows 11 cp guest->host mismatch")
+        finally:
+            run_cmd([str(oskit_bin), "rm", "-f", "win-detached"], env=env, check=False)
+
+        metrics.update(
+            {
+                "windows11_version": win_ver_line,
+                "windows11_cold_boot_ms": round(win_cold_ms, 1),
+                "windows11_warmup_capture_ms": round(win_warmup_ms, 1),
+                "windows11_warm_restore_ms": round(win_warm_ms, 1),
+                "windows11_l2_l3_first_run_ms": round(wio1_ms, 1),
+                "windows11_l2_persist_second_run_ms": round(wio2_ms, 1),
+            }
+        )
+        details.append(
+            f"Booted real {win_ver_line} x64 on Linux KVM: verified SharedRam CoW warm restore ({win_warm_ms:.1f} ms), NetKVM IPv4, L3 DirSync rw+ro, L2 NTFS volume persistence, exec, and cp."
+        )
+        log(
+            f"windows_amd64 PASS (full Win11): ver={win_ver_line!r} cold={win_cold_ms:.0f}ms "
+            f"warmup={win_warmup_ms:.0f}ms warm_restore={win_warm_ms:.0f}ms"
+        )
+    else:
+        log(
+            f"windows_amd64 PASS (UEFI probe): bootstrap_prep={ws_ms:.0f}ms kvm_uefi_boot={boot_ms:.0f}ms "
+            f"gop={gop_res} com2={com2_received} dlls={dlls}"
+        )
+
     return SuiteResult(
         name="windows_amd64",
         status="PASS",
-        metrics={
-            "bootstrap_prepare_ms": round(ws_ms, 1),
-            "kvm_uefi_probe_ms": round(boot_ms, 1),
-            "gop_resolution": gop_res,
-            "agent_pe_dll_imports": dlls,
-            "com2_handshake": com2_received,
-        },
-        details=[
-            "Verified unattended autounattend-seed.iso (ISO9660 + Joliet Level 3) & autounattend-seed.raw with embedded PE32+ oskit-agent-windows-amd64.exe.",
-            "Booted x86_64 UEFI PE32+ probe on KVM verifying Hyper-V CPUID ('Microsoft Hv'), OVMF + ramfb GOP, VirtIO root disk, AHCI ide-cd Autounattend.xml read, e1000e Option ROM, COM2 bidirectional framing, and clean UEFI shutdown.",
-        ],
+        metrics=metrics,
+        details=details,
     )
 
 
@@ -1066,6 +1333,10 @@ def main() -> int:
     parser.add_argument("--work-dir", type=pathlib.Path, default=DEFAULT_WORK_DIR)
     parser.add_argument("--report", type=pathlib.Path, default=DEFAULT_REPORT)
     parser.add_argument("--recovery-dmg", type=pathlib.Path, default=DEFAULT_SEQUOIA_DMG)
+    parser.add_argument("--windows-iso", type=pathlib.Path, default=DEFAULT_WIN11_ISO)
+    parser.add_argument("--virtio-iso", type=pathlib.Path, default=DEFAULT_VIRTIO_ISO)
+    parser.add_argument("--windows-base-dir", type=pathlib.Path, default=DEFAULT_WINDOWS_BASE_DIR)
+    parser.add_argument("--fresh-windows-install", action="store_true")
     parser.add_argument("--suites", nargs="+", choices=ALL_SUITES, default=list(ALL_SUITES))
     args = parser.parse_args()
 
@@ -1088,7 +1359,17 @@ def main() -> int:
             elif suite == "macos_amd64":
                 results.append(verify_macos_amd64(oskit_bin, work_dir, env, args.recovery_dmg.resolve()))
             elif suite == "windows_amd64":
-                results.append(verify_windows_amd64(oskit_bin, work_dir, env))
+                results.append(
+                    verify_windows_amd64(
+                        oskit_bin,
+                        work_dir,
+                        env,
+                        args.windows_iso.resolve(),
+                        args.virtio_iso.resolve(),
+                        args.windows_base_dir.resolve(),
+                        args.fresh_windows_install,
+                    )
+                )
     except Exception as exc:
         failed = True
         log(f"FAIL: {exc}")

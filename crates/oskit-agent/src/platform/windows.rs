@@ -19,8 +19,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, GetDriveTypeW, GetLogicalDrives, ReadFile,
-    SetVolumeMountPointW, WriteFile, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers,
+    GetDriveTypeW, GetLogicalDrives, ReadFile, SetVolumeMountPointW, WriteFile, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
@@ -40,7 +41,7 @@ use windows_sys::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
     SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
     SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
-    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
     SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::SystemInformation::{
@@ -60,6 +61,7 @@ use crate::{run_agent_loop, Config};
 
 const SERVICE_NAME: &str = "OSKitAgent";
 const DRIVE_FIXED: u32 = 3;
+static WIN_L2_VOLUMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 struct HandleGuard(HANDLE);
 
@@ -644,11 +646,14 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
             .map_err(|e| format!("mkdir {} failed: {e}", norm_dir))?;
     }
 
-    // Bring disk online, reconcile readonly flag, initialize RAW blank disks when writable.
+    // Refresh partition manager cache (`IOCTL_DISK_UPDATE_PROPERTIES`), bring disk online,
+    // reconcile readonly flag, and initialize RAW blank disks when writable.
     let init_script = format!(
-        "$disk = Get-Disk -Number {disk_num} -ErrorAction Stop; \
+        "Update-Disk -Number {disk_num} -ErrorAction SilentlyContinue; \
+         $disk = Get-Disk -Number {disk_num} -ErrorAction Stop; \
          if ($disk.IsOffline) {{ Set-Disk -Number {disk_num} -IsOffline $false -ErrorAction Stop }}; \
          if (-not {ro_bool} -and $disk.IsReadOnly) {{ Set-Disk -Number {disk_num} -IsReadOnly $false -ErrorAction Stop }}; \
+         Update-Disk -Number {disk_num} -ErrorAction SilentlyContinue; \
          $disk = Get-Disk -Number {disk_num} -ErrorAction Stop; \
          if ($disk.PartitionStyle -eq 'RAW') {{ \
            if ({ro_bool}) {{ throw 'cannot mount uninitialized RAW disk read-only' }}; \
@@ -663,7 +668,8 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
          if (-not $part) {{ throw 'no usable partition on disk' }}; \
          if ({ro_bool}) {{ Set-Disk -Number {disk_num} -IsReadOnly $true -ErrorAction Stop }}; \
          $vol = Get-Volume -Partition $part -ErrorAction SilentlyContinue; \
-         Write-Output ($part.PartitionNumber.ToString() + '|' + $(if ($vol) {{ $vol.Path }} else {{ '' }}))",
+         $vpath = if ($vol -and $vol.Path) {{ $vol.Path }} else {{ ($part.AccessPaths | Where-Object {{ $_ -like '\\\\?\\Volume*' }} | Select-Object -First 1) }}; \
+         Write-Output ($part.PartitionNumber.ToString() + '|' + $(if ($vpath) {{ $vpath }} else {{ '' }}))",
         disk_num = disk_num,
         ro_bool = ro_bool,
         fs = ps_quote(fs_name),
@@ -685,6 +691,12 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
              }}"
         );
         run_powershell(&assign_script)?;
+        let dev_path = format!("\\\\.\\{letter}:");
+        if let Ok(mut list) = WIN_L2_VOLUMES.lock()
+            && !list.iter().any(|p| p.eq_ignore_ascii_case(&dev_path))
+        {
+            list.push(dev_path);
+        }
     } else {
         let mount_path = if norm_dir.ends_with('\\') {
             norm_dir.clone()
@@ -692,8 +704,12 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
             format!("{norm_dir}\\")
         };
         let access_script = format!(
-            "Add-PartitionAccessPath -DiskNumber {disk_num} -PartitionNumber {part_num} -AccessPath {mp} -ErrorAction Stop",
-            mp = ps_quote(&norm_dir)
+            "$existing = (Get-Partition -DiskNumber {disk_num} -PartitionNumber {part_num} -ErrorAction SilentlyContinue).AccessPaths; \
+             if (-not ($existing -and ($existing -contains {mp_slash} -or $existing -contains {mp}))) {{ \
+               Add-PartitionAccessPath -DiskNumber {disk_num} -PartitionNumber {part_num} -AccessPath {mp} -ErrorAction Stop \
+             }}",
+            mp = ps_quote(&norm_dir),
+            mp_slash = ps_quote(&mount_path),
         );
         if let Err(ps_err) = run_powershell(&access_script) {
             if !vol_guid.is_empty() {
@@ -708,6 +724,13 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
             } else {
                 return Err(ps_err);
             }
+        }
+        let vol_dev = vol_guid.trim_end_matches('\\');
+        if !vol_dev.is_empty()
+            && let Ok(mut list) = WIN_L2_VOLUMES.lock()
+            && !list.iter().any(|p| p.eq_ignore_ascii_case(vol_dev))
+        {
+            list.push(vol_dev.to_string());
         }
     }
 
@@ -923,8 +946,20 @@ pub(super) fn impl_spawn_exec(
     let cwd_w = req
         .workdir
         .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(to_wide);
+        .and_then(|raw| {
+            let mut norm = raw.replace('/', "\\");
+            if norm.starts_with('\\') && !norm.starts_with("\\\\") {
+                let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+                norm = format!("{}{norm}", sys.trim_end_matches('\\'));
+            }
+            if std::path::Path::new(&norm).is_dir() {
+                Some(to_wide(&norm))
+            } else {
+                None
+            }
+        });
     let cwd_ptr = cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr());
 
     if req.tty {
@@ -1110,11 +1145,59 @@ fn fixed_drive_letters() -> Vec<char> {
     letters
 }
 
+fn fixed_volume_guid_devices() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut buf = [0u16; 260];
+    let h = unsafe { FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32) };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return out;
+    }
+    loop {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len > 0 && unsafe { GetDriveTypeW(buf.as_ptr()) } == DRIVE_FIXED {
+            let s = String::from_utf16_lossy(&buf[..len]);
+            let dev = s.trim_end_matches('\\').to_string();
+            if !dev.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&dev)) {
+                out.push(dev);
+            }
+        }
+        buf.fill(0);
+        if unsafe { FindNextVolumeW(h, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+            break;
+        }
+    }
+    unsafe {
+        let _ = FindVolumeClose(h);
+    }
+    out
+}
+
 fn flush_fixed_volumes() -> (usize, Vec<String>) {
+    let mut targets: Vec<String> = Vec::new();
+    // Flush attached L2 Named Block Volumes (including folder-mounted `\\?\Volume{GUID}` without
+    // drive letters) FIRST so persistent volume writes always commit before container teardown.
+    if let Ok(guard) = WIN_L2_VOLUMES.lock() {
+        for v in guard.iter() {
+            if !targets.iter().any(|t| t.eq_ignore_ascii_case(v)) {
+                targets.push(v.clone());
+            }
+        }
+    }
+    for guid_dev in fixed_volume_guid_devices() {
+        if !targets.iter().any(|t| t.eq_ignore_ascii_case(&guid_dev)) {
+            targets.push(guid_dev);
+        }
+    }
+    for letter in fixed_drive_letters() {
+        let drv = format!("\\\\.\\{letter}:");
+        if !targets.iter().any(|t| t.eq_ignore_ascii_case(&drv)) {
+            targets.push(drv);
+        }
+    }
+
     let mut flushed = 0usize;
     let mut notes = Vec::new();
-    for letter in fixed_drive_letters() {
-        let vol_path = format!("\\\\.\\{letter}:");
+    for vol_path in targets {
         let wide = to_wide(&vol_path);
         let mut handle = unsafe {
             CreateFileW(
@@ -1141,17 +1224,17 @@ fn flush_fixed_volumes() -> (usize, Vec<String>) {
             };
         }
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            notes.push(format!("{letter}: open failed ({})", io::Error::last_os_error()));
+            notes.push(format!("{vol_path}: open failed ({})", io::Error::last_os_error()));
             continue;
         }
         let ok = unsafe { FlushFileBuffers(handle) };
         unsafe { CloseHandle(handle) };
         if ok != 0 {
             flushed += 1;
-            notes.push(format!("{letter}: flushed"));
+            notes.push(format!("{vol_path}: flushed"));
         } else {
             notes.push(format!(
-                "{letter}: FlushFileBuffers failed ({})",
+                "{vol_path}: FlushFileBuffers failed ({})",
                 io::Error::last_os_error()
             ));
         }
@@ -1276,11 +1359,11 @@ unsafe extern "system" fn service_ctrl_handler(
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-            set_service_state(SERVICE_STOP_PENDING, NO_ERROR);
             if let Some(stop) = SERVICE_STOP.get() {
                 stop.store(true, Ordering::SeqCst);
             }
-            NO_ERROR
+            set_service_state(SERVICE_STOPPED, NO_ERROR);
+            std::process::exit(0);
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
         _ => NO_ERROR,

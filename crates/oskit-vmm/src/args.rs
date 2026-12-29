@@ -493,6 +493,7 @@ pub struct QemuCommandBuilder {
     share_dir: Option<PathBuf>,
     shared_ram_path: Option<PathBuf>,
     start_paused: bool,
+    no_reboot: bool,
     enable_ramfb: bool,
     vnc: Option<VncConfig>,
     extra_args: Vec<String>,
@@ -525,6 +526,7 @@ impl QemuCommandBuilder {
             share_dir: None,
             shared_ram_path: None,
             start_paused: false,
+            no_reboot: true,
             enable_ramfb,
             vnc: None,
             extra_args: Vec::new(),
@@ -621,6 +623,11 @@ impl QemuCommandBuilder {
         self
     }
 
+    pub fn no_reboot(mut self, no_reboot: bool) -> Self {
+        self.no_reboot = no_reboot;
+        self
+    }
+
     pub fn enable_ramfb(mut self, enable: bool) -> Self {
         self.enable_ramfb = enable;
         self
@@ -678,10 +685,11 @@ impl QemuCommandBuilder {
         self.append_memory_backend(&mut args);
 
         // 4. Headless & Guest-Specific System Devices
+        args.extend(["-display".to_string(), "none".to_string()]);
+        if self.no_reboot {
+            args.push("-no-reboot".to_string());
+        }
         args.extend([
-            "-display".to_string(),
-            "none".to_string(),
-            "-no-reboot".to_string(),
             "-rtc".to_string(),
             "base=utc".to_string(),
             "-device".to_string(),

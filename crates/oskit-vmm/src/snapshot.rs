@@ -505,7 +505,15 @@ impl SnapshotManager {
                     "guest OP_PREPARE_SNAPSHOT completed"
                 );
                 drop(agent);
-                tokio::time::sleep(Duration::from_millis(4)).await;
+                let settle_ms = if matches!(
+                    req.plan.effective_guest,
+                    GuestPlatform::LinuxAmd64 | GuestPlatform::LinuxArm64
+                ) {
+                    4
+                } else {
+                    60
+                };
+                tokio::time::sleep(Duration::from_millis(settle_ms)).await;
             }
 
             // Pause vCPUs and swap `slot0` back to `slot0-null` so no temporary host paths

@@ -527,7 +527,7 @@ fn windows_bootstrap_amd64_and_arm64_generate_valid_seed_disks() {
         let ps1 =
             String::from_utf8(read_fat32_file(&ws.seed_image_path, "setup-oskit-agent.ps1").unwrap())
                 .unwrap();
-        assert!(ps1.contains("sc.exe create OSKitAgent"));
+        assert!(ps1.contains("New-Service -Name \"OSKitAgent\""));
         assert!(ps1.contains("shutdown /s /t 5"));
 
         assert_eq!(
