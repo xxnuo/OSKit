@@ -93,7 +93,7 @@ pub fn run_agent_loop(cfg: &Config, stop: &Arc<AtomicBool>) -> Result<(), String
 
     let mut backoff_ms = 2u64;
     while !stop.load(Ordering::Relaxed) {
-        match transport::connect(cfg) {
+        match transport::connect_with_stop(cfg, stop) {
             Ok(conn) => {
                 backoff_ms = 2;
                 let res = server::serve_connection(conn, Arc::clone(&state), stop);

@@ -86,12 +86,14 @@ collect_firmware() {
     bzip2 -dc "$QEMU_SRC/pc-bios/edk2-x86_64-code.fd.bz2" > "$share_dir/OVMF_CODE.fd"
     if [[ -f /usr/share/edk2/x64/OVMF_VARS.4m.fd ]]; then
         cp /usr/share/edk2/x64/OVMF_VARS.4m.fd "$share_dir/OVMF_VARS.fd"
+    elif [[ -f "$QEMU_SRC/pc-bios/edk2-i386-vars.fd.bz2" ]]; then
+        bzip2 -dc "$QEMU_SRC/pc-bios/edk2-i386-vars.fd.bz2" > "$share_dir/OVMF_VARS.fd"
     elif [[ ! -f "$share_dir/OVMF_VARS.fd" ]]; then
         dd if=/dev/zero bs=1024 count=528 of="$share_dir/OVMF_VARS.fd" status=none
     fi
     bzip2 -dc "$QEMU_SRC/pc-bios/edk2-aarch64-code.fd.bz2" > "$share_dir/AAVMF_CODE.fd"
     bzip2 -dc "$QEMU_SRC/pc-bios/edk2-aarch64-vars.fd.bz2" > "$share_dir/AAVMF_VARS.fd"
-    for blob in efi-virtio.rom qboot.rom kvmvapic.bin linuxboot_dma.bin bios-256k.bin vgabios-ramfb.bin; do
+    for blob in efi-virtio.rom efi-e1000e.rom qboot.rom kvmvapic.bin linuxboot_dma.bin bios-256k.bin vgabios-ramfb.bin; do
         if [[ -f "$QEMU_SRC/pc-bios/$blob" ]]; then
             cp "$QEMU_SRC/pc-bios/$blob" "$share_dir/$blob"
         fi

@@ -20,10 +20,11 @@ pub mod vz_macos;
 
 pub use agent_client::{AgentClient, AgentError, ExecHandle, ExecOutput};
 pub use args::{
-    AgentSerialEndpoint, ArmGicVersion, BootConfig, IncomingSource, MemoryBackendMode,
-    PREATTACHED_SLOT_COUNT, PreattachedSlotSpec, QemuCommandBuilder, QmpEndpoint, SerialConsole,
-    StorageLayout, VncConfig, decode_applesmc_osk, escape_qemu_path, slot_device_id,
-    slot_init_node_name, slot_iothread_id, slot_node_name, slot_null_node_name, slot_serial,
+    AgentSerialEndpoint, AgentTransportKind, ArmGicVersion, BootConfig, ColdDiskBus,
+    IncomingSource, MemoryBackendMode, NicModel, PREATTACHED_SLOT_COUNT, PreattachedSlotSpec,
+    QemuCommandBuilder, QmpEndpoint, SerialConsole, StorageLayout, VncConfig, decode_applesmc_osk,
+    escape_qemu_path, slot_device_id, slot_init_node_name, slot_iothread_id, slot_node_name,
+    slot_null_node_name, slot_serial,
 };
 pub use binary::{
     HostCapabilitiesReport, QemuBinarySource, QemuRuntimePaths, ResolvedQemuBinary,
@@ -33,7 +34,7 @@ pub use error::{VmmError, VmmResult};
 pub use platform::{
     AccelBackend, AccelPlan, Arch, DEFAULT_MTTCG_TB_SIZE_MIB, GuestOs, GuestPlatform,
     HYPERV_ENLIGHTENMENTS, HostOs, HostPlatform, MACOS_AMD64_CPU_FEATURES, MTTCG_AMD64_CPU_MODEL,
-    MTTCG_ARM64_CPU_MODEL, MacosArm64Policy, PlatformError,
+    MTTCG_ARM64_CPU_MODEL, MacosArm64Policy, PlatformError, format_macos_smp_arg,
 };
 pub use qmp::{QmpClient, QmpError, QmpEvent, QmpStatus, QmpVersion};
 pub use snapshot::{

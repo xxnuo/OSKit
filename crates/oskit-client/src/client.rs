@@ -376,6 +376,43 @@ impl OskitClient {
         self.post_empty(&url).await
     }
 
+    /// `HEAD /containers/{id}/archive` — check whether `guest_path` exists and whether it is a directory.
+    ///
+    /// Returns `Ok(Some(true))` for an existing directory, `Ok(Some(false))` for an existing file,
+    /// and `Ok(None)` when `guest_path` does not exist (`404`).
+    pub async fn stat_archive_is_dir(&self, id: &str, guest_path: &str) -> Result<Option<bool>> {
+        use base64::Engine as _;
+        let params = [("path", guest_path.to_string())];
+        let url = build_url(
+            &self.vpath(&format!("/containers/{}/archive", percent_encode(id))),
+            &params,
+        );
+        let resp = self.transport.request("HEAD", &url, &[], None).await?;
+        let status = resp.status;
+        if status == 404 {
+            let _ = resp.read_all_bytes().await;
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(resp.into_api_error().await);
+        }
+        let stat_hdr = resp
+            .headers
+            .get("x-docker-container-path-stat")
+            .map(str::to_string);
+        let _ = resp.read_all_bytes().await;
+        if let Some(b64) = stat_hdr
+            && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+            && let Some(mode) = val.get("mode").and_then(|v| v.as_u64())
+        {
+            // Go `os.ModeDir = 1 << 31` (`2147483648`) or POSIX `S_IFDIR = 0o040000`.
+            let is_dir = (mode & (1u64 << 31)) != 0 || ((mode & 0o170_000) == 0o040_000);
+            return Ok(Some(is_dir));
+        }
+        Ok(Some(false))
+    }
+
     /// `PUT /containers/{id}/archive` — upload tar bytes or a host file/directory path into `dst_path`.
     pub async fn put_archive(
         &self,

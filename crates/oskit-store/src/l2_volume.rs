@@ -1123,6 +1123,21 @@ fn sanitize_filename_token(raw: &str) -> String {
     out
 }
 
+fn volume_disk_serial(vol_name: &str) -> String {
+    let direct = format!("oskit-vol-{vol_name}");
+    if direct.len() <= 20 {
+        return direct;
+    }
+    // QEMU virtio-blk/nvme truncates serial strings at 20 bytes; hash long volume names
+    // into a deterministic 20-byte ASCII identifier so guest serial lookup never mismatches.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in vol_name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("oskit-v-{:012x}", h & 0xffff_ffff_ffff)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_volume_attachment(
     vol_name: &str,
@@ -1148,7 +1163,7 @@ fn build_volume_attachment(
         cache_policy,
         cache_config,
         readonly,
-        serial: format!("oskit-vol-{vol_name}"),
+        serial: volume_disk_serial(vol_name),
         write_cache: !readonly,
         reflink_used,
     }

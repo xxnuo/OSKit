@@ -393,14 +393,26 @@ pub fn apply_instruction_to_config(cfg: &mut VmImageConfig, inst: &Instruction) 
         Instruction::Entrypoint(cmd) => {
             cfg.runtime.entrypoint = match cmd {
                 ShellOrExec::Exec(v) => v.clone(),
-                ShellOrExec::Shell(s) => vec!["/bin/sh".to_string(), "-c".to_string(), s.clone()],
+                ShellOrExec::Shell(s) => {
+                    if cfg.os == "windows" {
+                        vec!["cmd.exe".to_string(), "/C".to_string(), s.clone()]
+                    } else {
+                        vec!["/bin/sh".to_string(), "-c".to_string(), s.clone()]
+                    }
+                }
             };
             cfg.history.push(history_entry("ENTRYPOINT", true));
         }
         Instruction::Cmd(cmd) => {
             cfg.runtime.cmd = match cmd {
                 ShellOrExec::Exec(v) => v.clone(),
-                ShellOrExec::Shell(s) => vec!["/bin/sh".to_string(), "-c".to_string(), s.clone()],
+                ShellOrExec::Shell(s) => {
+                    if cfg.os == "windows" {
+                        vec!["cmd.exe".to_string(), "/C".to_string(), s.clone()]
+                    } else {
+                        vec!["/bin/sh".to_string(), "-c".to_string(), s.clone()]
+                    }
+                }
             };
             cfg.history.push(history_entry("CMD", true));
         }

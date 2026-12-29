@@ -121,6 +121,8 @@ pub struct FatSeedOptions {
     pub volume_id: u32,
     /// Optional explicit sectors-per-cluster override (must be a power of two in 1..=128).
     pub sectors_per_cluster: Option<u8>,
+    /// Optional raw payload written as GPT Partition 2 (`Basic Data`, 1 MiB-aligned, e.g. USTAR tar).
+    pub extra_gpt_partition: Option<Vec<u8>>,
 }
 
 impl Default for FatSeedOptions {
@@ -133,6 +135,7 @@ impl Default for FatSeedOptions {
             partition_guid: None,
             volume_id: 0x4F53_4B54,
             sectors_per_cluster: None,
+            extra_gpt_partition: None,
         }
     }
 }
@@ -365,18 +368,40 @@ pub fn build_fat32_seed_image(
             let pmbr = build_protective_mbr(layout.total_sectors);
             writer.write_sparse_at(0, &pmbr)?;
 
-            let entries_buf = build_gpt_entries_array(
+            let mut entries_buf = build_gpt_entries_array(
                 &EFI_SYSTEM_PARTITION_GUID_LE,
                 &part_guid,
                 layout.partition_lba_start,
                 layout.partition_lba_start + layout.partition_sectors - 1,
                 "EFI System Partition",
             );
+            let backup_lba = layout.total_sectors - 1;
+            let backup_entries_lba = layout.total_sectors - GPT_META_SECTORS;
+            if let Some(ref raw_p2) = opts.extra_gpt_partition
+                && !raw_p2.is_empty()
+            {
+                let p2_start = layout.partition_lba_start + layout.partition_sectors;
+                let p2_end = backup_entries_lba - 1;
+                // Basic Data Partition GUID `EBD0A0A2-B9E5-4433-87C0-68B6B72699C7` (mixed-endian).
+                const BASIC_DATA_GUID_LE: [u8; 16] = [
+                    0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7,
+                    0x26, 0x99, 0xC7,
+                ];
+                let p2_guid = Uuid::new_v4().to_bytes_le();
+                let e2 = &mut entries_buf[128..256];
+                e2[0..16].copy_from_slice(&BASIC_DATA_GUID_LE);
+                e2[16..32].copy_from_slice(&p2_guid);
+                e2[32..40].copy_from_slice(&p2_start.to_le_bytes());
+                e2[40..48].copy_from_slice(&p2_end.to_le_bytes());
+                for (i, u) in "OSKit Agent Tar".encode_utf16().take(36).enumerate() {
+                    let off = 56 + i * 2;
+                    e2[off..off + 2].copy_from_slice(&u.to_le_bytes());
+                }
+                writer.write_sparse_at(p2_start * SECTOR_SIZE, raw_p2)?;
+            }
             let entries_crc = crc32_ieee(&entries_buf);
 
             let primary_lba = 1u64;
-            let backup_lba = layout.total_sectors - 1;
-            let backup_entries_lba = layout.total_sectors - GPT_META_SECTORS;
 
             let primary_hdr = build_gpt_header(
                 primary_lba,
@@ -763,9 +788,16 @@ fn entry_slot_count(name: &str) -> usize {
 
 fn compute_layout(root: &DirNode, opts: &FatSeedOptions) -> Result<FsLayout> {
     let partition_lba_start = DEFAULT_PARTITION_LBA_START;
+    let extra_p2_sectors = match (&opts.scheme, &opts.extra_gpt_partition) {
+        (PartitionScheme::GptEsp, Some(p2)) if !p2.is_empty() => {
+            let aligned_bytes = (p2.len() as u64).div_ceil(ONE_MIB) * ONE_MIB;
+            aligned_bytes / SECTOR_SIZE
+        }
+        _ => 0u64,
+    };
     let trailing_sectors = match opts.scheme {
         PartitionScheme::SuperfloppyOrMbr => 0u64,
-        PartitionScheme::GptEsp => GPT_META_SECTORS,
+        PartitionScheme::GptEsp => GPT_META_SECTORS + extra_p2_sectors,
     };
 
     let mut total_bytes = opts.min_size_bytes.max(DEFAULT_MIN_DISK_BYTES);
@@ -1572,4 +1604,246 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Synthesizes a flat ISO9660 + Joliet Level 3 (`%/E` UCS-2BE) read-only CD-ROM seed image
+/// without external tools (`xorriso`/`mkisofs`). Used by Windows unattended Setup (`ide-cd` /
+/// `scsi-cd`) so WinPE reads `Autounattend.xml` natively via `cdfs.sys` without claiming `DiskID 0`.
+pub fn build_iso9660_joliet_seed_image(
+    output_path: &Path,
+    entries: &[SeedEntry],
+    volume_label: &str,
+) -> Result<u64> {
+    const ISO_SECTOR: usize = 2048;
+
+    fn put_both_u16(dst: &mut [u8], val: u16) {
+        dst[0..2].copy_from_slice(&val.to_le_bytes());
+        dst[2..4].copy_from_slice(&val.to_be_bytes());
+    }
+    fn put_both_u32(dst: &mut [u8], val: u32) {
+        dst[0..4].copy_from_slice(&val.to_le_bytes());
+        dst[4..8].copy_from_slice(&val.to_be_bytes());
+    }
+    fn encode_dir_record(extent_lba: u32, data_len: u32, is_dir: bool, ident: &[u8]) -> Vec<u8> {
+        let rec_len = (33 + ident.len()) + ((33 + ident.len()) % 2);
+        let mut rec = vec![0u8; rec_len];
+        rec[0] = rec_len as u8;
+        put_both_u32(&mut rec[2..10], extent_lba);
+        put_both_u32(&mut rec[10..18], data_len);
+        rec[18..25].copy_from_slice(&[126, 1, 1, 0, 0, 0, 0]);
+        rec[25] = if is_dir { 0x02 } else { 0x00 };
+        put_both_u16(&mut rec[28..32], 1);
+        rec[32] = ident.len() as u8;
+        rec[33..33 + ident.len()].copy_from_slice(ident);
+        rec
+    }
+    fn pack_dir_sectors(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut buf = vec![0u8; ISO_SECTOR];
+        let mut off = 0usize;
+        for r in records {
+            if (off % ISO_SECTOR) + r.len() > ISO_SECTOR {
+                let next_sec = (off / ISO_SECTOR + 1) * ISO_SECTOR;
+                buf.resize(next_sec + ISO_SECTOR, 0);
+                off = next_sec;
+            } else if off + r.len() > buf.len() {
+                buf.resize(buf.len() + ISO_SECTOR, 0);
+            }
+            buf[off..off + r.len()].copy_from_slice(r);
+            off += r.len();
+        }
+        buf
+    }
+
+    struct PreparedFile {
+        flat_name: String,
+        iso_ident: Vec<u8>,
+        joliet_ident: Vec<u8>,
+        bytes: Vec<u8>,
+        lba: u32,
+    }
+
+    let mut files = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let flat_name = entry
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&entry.path)
+            .trim()
+            .to_string();
+        if flat_name.is_empty() {
+            continue;
+        }
+        let bytes = match &entry.data {
+            SeedContent::Bytes(b) => b.clone(),
+            SeedContent::File(p) => fs::read(p)?,
+        };
+        let up: String = flat_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .take(28)
+            .collect();
+        let iso_name = if up.is_empty() {
+            format!("FILE{idx:02};1")
+        } else {
+            format!("{up};1")
+        };
+        let joliet_str = format!("{flat_name};1");
+        let mut joliet_ident = Vec::with_capacity(joliet_str.len() * 2);
+        for u in joliet_str.encode_utf16().take(100) {
+            joliet_ident.extend_from_slice(&u.to_be_bytes());
+        }
+        files.push(PreparedFile {
+            flat_name,
+            iso_ident: iso_name.into_bytes(),
+            joliet_ident,
+            bytes,
+            lba: 0,
+        });
+    }
+    files.sort_by(|a, b| a.flat_name.to_ascii_uppercase().cmp(&b.flat_name.to_ascii_uppercase()));
+
+    // Reserve LBAs: 0..16 system, 16 PVD, 17 Joliet SVD, 18 Terminator,
+    // 19 PVD L-path, 20 PVD M-path, 21 Joliet L-path, 22 Joliet M-path, 23.. PVD root dir.
+    let pvd_dir_lba = 23u32;
+    let dummy_pvd_recs: Vec<Vec<u8>> = std::iter::once(encode_dir_record(pvd_dir_lba, ISO_SECTOR as u32, true, &[0]))
+        .chain(std::iter::once(encode_dir_record(pvd_dir_lba, ISO_SECTOR as u32, true, &[1])))
+        .chain(files.iter().map(|f| encode_dir_record(0, f.bytes.len() as u32, false, &f.iso_ident)))
+        .collect();
+    let pvd_dir_sectors = (pack_dir_sectors(&dummy_pvd_recs).len() / ISO_SECTOR) as u32;
+
+    let jvd_dir_lba = pvd_dir_lba + pvd_dir_sectors;
+    let dummy_jvd_recs: Vec<Vec<u8>> = std::iter::once(encode_dir_record(jvd_dir_lba, ISO_SECTOR as u32, true, &[0]))
+        .chain(std::iter::once(encode_dir_record(jvd_dir_lba, ISO_SECTOR as u32, true, &[1])))
+        .chain(files.iter().map(|f| encode_dir_record(0, f.bytes.len() as u32, false, &f.joliet_ident)))
+        .collect();
+    let jvd_dir_sectors = (pack_dir_sectors(&dummy_jvd_recs).len() / ISO_SECTOR) as u32;
+
+    let mut cur_lba = jvd_dir_lba + jvd_dir_sectors;
+    for f in &mut files {
+        f.lba = cur_lba;
+        let secs = f.bytes.len().div_ceil(ISO_SECTOR).max(1) as u32;
+        cur_lba += secs;
+    }
+    let total_blocks = cur_lba;
+
+    let pvd_dir_bytes = pvd_dir_sectors * (ISO_SECTOR as u32);
+    let mut pvd_recs = Vec::with_capacity(files.len() + 2);
+    pvd_recs.push(encode_dir_record(pvd_dir_lba, pvd_dir_bytes, true, &[0]));
+    pvd_recs.push(encode_dir_record(pvd_dir_lba, pvd_dir_bytes, true, &[1]));
+    for f in &files {
+        pvd_recs.push(encode_dir_record(f.lba, f.bytes.len() as u32, false, &f.iso_ident));
+    }
+    let pvd_dir_buf = pack_dir_sectors(&pvd_recs);
+
+    let jvd_dir_bytes = jvd_dir_sectors * (ISO_SECTOR as u32);
+    let mut jvd_recs = Vec::with_capacity(files.len() + 2);
+    jvd_recs.push(encode_dir_record(jvd_dir_lba, jvd_dir_bytes, true, &[0]));
+    jvd_recs.push(encode_dir_record(jvd_dir_lba, jvd_dir_bytes, true, &[1]));
+    for f in &files {
+        jvd_recs.push(encode_dir_record(f.lba, f.bytes.len() as u32, false, &f.joliet_ident));
+    }
+    let jvd_dir_buf = pack_dir_sectors(&jvd_recs);
+
+    let mut img = vec![0u8; (total_blocks as usize) * ISO_SECTOR];
+
+    // Primary Volume Descriptor (LBA 16)
+    {
+        let vd = &mut img[16 * ISO_SECTOR..17 * ISO_SECTOR];
+        vd[0] = 1;
+        vd[1..6].copy_from_slice(b"CD001");
+        vd[6] = 1;
+        vd[8..40].fill(b' ');
+        vd[8..13].copy_from_slice(b"OSKIT");
+        vd[40..72].fill(b' ');
+        let lbl: Vec<u8> = volume_label
+            .bytes()
+            .map(|b| if b.is_ascii_alphanumeric() || b == b'_' { b.to_ascii_uppercase() } else { b'_' })
+            .take(32)
+            .collect();
+        vd[40..40 + lbl.len()].copy_from_slice(&lbl);
+        put_both_u32(&mut vd[80..88], total_blocks);
+        put_both_u16(&mut vd[120..124], 1);
+        put_both_u16(&mut vd[124..128], 1);
+        put_both_u16(&mut vd[128..132], ISO_SECTOR as u16);
+        put_both_u32(&mut vd[132..140], 10);
+        vd[140..144].copy_from_slice(&19u32.to_le_bytes());
+        vd[148..152].copy_from_slice(&20u32.to_be_bytes());
+        let root_rec = encode_dir_record(pvd_dir_lba, pvd_dir_bytes, true, &[0]);
+        vd[156..156 + root_rec.len()].copy_from_slice(&root_rec);
+        vd[881] = 1;
+    }
+
+    // Joliet Supplementary Volume Descriptor (LBA 17, UCS-2BE `%/E`)
+    {
+        let vd = &mut img[17 * ISO_SECTOR..18 * ISO_SECTOR];
+        vd[0] = 2;
+        vd[1..6].copy_from_slice(b"CD001");
+        vd[6] = 1;
+        for chunk in vd[8..72].chunks_exact_mut(2) {
+            chunk.copy_from_slice(&0x0020u16.to_be_bytes());
+        }
+        for (i, u) in volume_label.encode_utf16().take(16).enumerate() {
+            vd[40 + i * 2..42 + i * 2].copy_from_slice(&u.to_be_bytes());
+        }
+        put_both_u32(&mut vd[80..88], total_blocks);
+        vd[88..91].copy_from_slice(b"%/E");
+        put_both_u16(&mut vd[120..124], 1);
+        put_both_u16(&mut vd[124..128], 1);
+        put_both_u16(&mut vd[128..132], ISO_SECTOR as u16);
+        put_both_u32(&mut vd[132..140], 10);
+        vd[140..144].copy_from_slice(&21u32.to_le_bytes());
+        vd[148..152].copy_from_slice(&22u32.to_be_bytes());
+        let root_rec = encode_dir_record(jvd_dir_lba, jvd_dir_bytes, true, &[0]);
+        vd[156..156 + root_rec.len()].copy_from_slice(&root_rec);
+        vd[881] = 1;
+    }
+
+    // Volume Descriptor Set Terminator (LBA 18)
+    {
+        let term = &mut img[18 * ISO_SECTOR..19 * ISO_SECTOR];
+        term[0] = 255;
+        term[1..6].copy_from_slice(b"CD001");
+        term[6] = 1;
+    }
+
+    // Path tables (LBA 19..=22)
+    for (lba, dir_lba, big_endian) in [
+        (19usize, pvd_dir_lba, false),
+        (20usize, pvd_dir_lba, true),
+        (21usize, jvd_dir_lba, false),
+        (22usize, jvd_dir_lba, true),
+    ] {
+        let pt = &mut img[lba * ISO_SECTOR..lba * ISO_SECTOR + 10];
+        pt[0] = 1;
+        pt[1] = 0;
+        if big_endian {
+            pt[2..6].copy_from_slice(&dir_lba.to_be_bytes());
+            pt[6..8].copy_from_slice(&1u16.to_be_bytes());
+        } else {
+            pt[2..6].copy_from_slice(&dir_lba.to_le_bytes());
+            pt[6..8].copy_from_slice(&1u16.to_le_bytes());
+        }
+    }
+
+    // Root directory extents & file payloads
+    let pvd_off = (pvd_dir_lba as usize) * ISO_SECTOR;
+    img[pvd_off..pvd_off + pvd_dir_buf.len()].copy_from_slice(&pvd_dir_buf);
+
+    let jvd_off = (jvd_dir_lba as usize) * ISO_SECTOR;
+    img[jvd_off..jvd_off + jvd_dir_buf.len()].copy_from_slice(&jvd_dir_buf);
+
+    for f in &files {
+        let start = (f.lba as usize) * ISO_SECTOR;
+        img[start..start + f.bytes.len()].copy_from_slice(&f.bytes);
+    }
+
+    write_bytes_atomic(output_path, &img)?;
+    Ok(img.len() as u64)
 }

@@ -11,7 +11,65 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::{VmmError, VmmResult};
-use crate::platform::{AccelBackend, AccelPlan, Arch, GuestPlatform, HostPlatform};
+use crate::platform::{
+    AccelBackend, AccelPlan, Arch, GuestPlatform, HostPlatform, format_macos_smp_arg,
+};
+
+/// Cold-boot block controller override for guests without VirtIO storage drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColdDiskBus {
+    #[default]
+    VirtioBlk,
+    Nvme,
+    Ahci,
+}
+
+impl ColdDiskBus {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "nvme" => Self::Nvme,
+            "ahci" | "sata" | "ide" => Self::Ahci,
+            _ => Self::VirtioBlk,
+        }
+    }
+}
+
+/// NIC device model (`virtio-net-pci` high-throughput default or driverless `e1000e` fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NicModel {
+    #[default]
+    VirtioNet,
+    E1000e,
+}
+
+impl NicModel {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "e1000e" | "e1000" | "intel" => Self::E1000e,
+            _ => Self::VirtioNet,
+        }
+    }
+}
+
+/// Guest agent serial device binding (`virtio-serial-pci` default or driverless `isa-serial` COM2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTransportKind {
+    #[default]
+    VirtioSerial,
+    IsaSerial,
+}
+
+impl AgentTransportKind {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "isa-serial" | "isa_serial" | "com2" | "uart" => Self::IsaSerial,
+            _ => Self::VirtioSerial,
+        }
+    }
+}
 
 /// Number of pre-attached `virtio-blk-pci` hot-swap slots (`slot0..slot15`).
 pub const PREATTACHED_SLOT_COUNT: usize = 16;
@@ -421,11 +479,15 @@ pub struct QemuCommandBuilder {
     memory_mode: MemoryBackendMode,
     gic_version: ArmGicVersion,
     storage: StorageLayout,
+    cold_disk_bus: ColdDiskBus,
     boot: BootConfig,
+    opencore_esp: Option<PathBuf>,
     qmp: Option<QmpEndpoint>,
     agent_serial: Option<AgentSerialEndpoint>,
+    agent_transport: AgentTransportKind,
     vsock_cid: Option<u32>,
     networks: Vec<NetBackendAttachment>,
+    nic_model: NicModel,
     vhost_user_fs: Vec<VhostUserFsDescriptor>,
     serial_console: SerialConsole,
     share_dir: Option<PathBuf>,
@@ -438,7 +500,10 @@ pub struct QemuCommandBuilder {
 
 impl QemuCommandBuilder {
     pub fn new(plan: AccelPlan, cpus: u32, memory_mib: u64) -> Self {
-        let enable_ramfb = plan.effective_guest == GuestPlatform::WindowsArm64;
+        let enable_ramfb = matches!(
+            plan.effective_guest,
+            GuestPlatform::WindowsAmd64 | GuestPlatform::WindowsArm64 | GuestPlatform::MacosAmd64
+        );
         Self {
             plan,
             cpus: cpus.max(1),
@@ -446,11 +511,15 @@ impl QemuCommandBuilder {
             memory_mode: MemoryBackendMode::ColdRam,
             gic_version: ArmGicVersion::V3,
             storage: StorageLayout::default(),
+            cold_disk_bus: ColdDiskBus::VirtioBlk,
             boot: BootConfig::None,
+            opencore_esp: None,
             qmp: None,
             agent_serial: None,
+            agent_transport: AgentTransportKind::VirtioSerial,
             vsock_cid: None,
             networks: Vec::new(),
+            nic_model: NicModel::VirtioNet,
             vhost_user_fs: Vec::new(),
             serial_console: SerialConsole::Null,
             share_dir: None,
@@ -460,6 +529,26 @@ impl QemuCommandBuilder {
             vnc: None,
             extra_args: Vec::new(),
         }
+    }
+
+    pub fn cold_disk_bus(mut self, bus: ColdDiskBus) -> Self {
+        self.cold_disk_bus = bus;
+        self
+    }
+
+    pub fn opencore_esp(mut self, esp: Option<PathBuf>) -> Self {
+        self.opencore_esp = esp;
+        self
+    }
+
+    pub fn agent_transport(mut self, kind: AgentTransportKind) -> Self {
+        self.agent_transport = kind;
+        self
+    }
+
+    pub fn nic_model(mut self, model: NicModel) -> Self {
+        self.nic_model = model;
+        self
     }
 
     pub fn memory_mode(mut self, mode: MemoryBackendMode) -> Self {
@@ -579,7 +668,11 @@ impl QemuCommandBuilder {
         args.push("-cpu".to_string());
         args.push(self.plan.cpu_arg.clone());
         args.push("-smp".to_string());
-        args.push(self.cpus.to_string());
+        if self.plan.effective_guest == GuestPlatform::MacosAmd64 {
+            args.push(format_macos_smp_arg(self.cpus));
+        } else {
+            args.push(self.cpus.to_string());
+        }
 
         // 3. Guest RAM & MemoryBackend (ColdRam / WarmupCapture / WarmRestore CoW)
         self.append_memory_backend(&mut args);
@@ -601,6 +694,8 @@ impl QemuCommandBuilder {
                 "ICH9-LPC.disable_s3=1".to_string(),
                 "-global".to_string(),
                 "ICH9-LPC.disable_s4=1".to_string(),
+                "-global".to_string(),
+                "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off".to_string(),
                 "-smbios".to_string(),
                 "type=2".to_string(),
                 "-device".to_string(),
@@ -609,7 +704,12 @@ impl QemuCommandBuilder {
         }
 
         let need_ramfb = self.enable_ramfb
-            || self.plan.effective_guest == GuestPlatform::WindowsArm64
+            || matches!(
+                self.plan.effective_guest,
+                GuestPlatform::WindowsAmd64
+                    | GuestPlatform::WindowsArm64
+                    | GuestPlatform::MacosAmd64
+            )
             || self.vnc.is_some();
         if need_ramfb {
             args.push("-device".to_string());
@@ -653,34 +753,19 @@ impl QemuCommandBuilder {
             args.push("none".to_string());
         } else {
             for (idx, net) in self.networks.iter().enumerate() {
-                args.extend(net.qemu_args(&format!("net{idx}")));
+                let mut net_args = net.qemu_args(&format!("net{idx}"));
+                if self.nic_model == NicModel::E1000e && net_args.len() >= 4 {
+                    let mac_str = oskit_net::format_mac(net.mac());
+                    net_args[3] = format!("e1000e,netdev=net{idx},mac={mac_str}");
+                }
+                args.extend(net_args);
             }
         }
 
-        // 9. Control-Plane Channels: ALWAYS `virtio-serial-pci` + `virtserialport` when endpoint
-        //    is configured, plus optional Linux `vhost-vsock-pci`.
-        if let Some(ref serial_ep) = self.agent_serial {
-            args.push("-chardev".to_string());
-            args.push(serial_ep.to_chardev_arg("agent0"));
-            args.push("-device".to_string());
-            args.push("virtio-serial-pci,id=vser0".to_string());
-            args.push("-device".to_string());
-            args.push(format!(
-                "virtserialport,bus=vser0.0,chardev=agent0,name={VIRTIO_SERIAL_NAME}"
-            ));
-        }
-
-        if let Some(cid) = self.vsock_cid {
-            if cid <= 2 {
-                return Err(VmmError::InvalidConfig(format!(
-                    "vhost-vsock guest-cid must be >= 3 (got {cid})"
-                )));
-            }
-            args.push("-device".to_string());
-            args.push(format!("vhost-vsock-pci,id=vsock0,guest-cid={cid}"));
-        }
-
-        // 10. Serial Console & QMP
+        // 9. Control-Plane Channels: `virtio-serial-pci` (or driverless `isa-serial` COM2),
+        //    plus optional Linux `vhost-vsock-pci`.
+        //    Note: SerialConsole (`serial0`, COM1 `0x3f8`) MUST be emitted before any second
+        //    `isa-serial` so the agent UART always lands deterministically on COM2 (`0x2f8` / `/dev/cu.serial2`).
         match &self.serial_console {
             SerialConsole::Null => {
                 args.push("-serial".to_string());
@@ -703,6 +788,42 @@ impl QemuCommandBuilder {
             }
         }
 
+        let skip_virtio_serial_for_macos_vsock = self.plan.effective_guest
+            == GuestPlatform::MacosAmd64
+            && self.vsock_cid.is_some()
+            && self.agent_transport == AgentTransportKind::VirtioSerial;
+        if let Some(ref serial_ep) = self.agent_serial
+            && !skip_virtio_serial_for_macos_vsock
+        {
+            args.push("-chardev".to_string());
+            args.push(serial_ep.to_chardev_arg("agent0"));
+            match self.agent_transport {
+                AgentTransportKind::VirtioSerial => {
+                    args.push("-device".to_string());
+                    args.push("virtio-serial-pci,id=vser0".to_string());
+                    args.push("-device".to_string());
+                    args.push(format!(
+                        "virtserialport,bus=vser0.0,chardev=agent0,name={VIRTIO_SERIAL_NAME}"
+                    ));
+                }
+                AgentTransportKind::IsaSerial => {
+                    args.push("-device".to_string());
+                    args.push("isa-serial,chardev=agent0".to_string());
+                }
+            }
+        }
+
+        if let Some(cid) = self.vsock_cid {
+            if cid <= 2 {
+                return Err(VmmError::InvalidConfig(format!(
+                    "vhost-vsock guest-cid must be >= 3 (got {cid})"
+                )));
+            }
+            args.push("-device".to_string());
+            args.push(format!("vhost-vsock-pci,id=vsock0,guest-cid={cid}"));
+        }
+
+        // 10. QMP
         if let Some(ref qmp) = self.qmp {
             args.push("-qmp".to_string());
             args.push(qmp.to_qemu_arg());
@@ -748,7 +869,13 @@ impl QemuCommandBuilder {
                 if let Some(acc) = inline_accel {
                     machine.push_str(&format!(",accel={acc}"));
                 }
-                machine.push_str(",kernel-irqchip=split");
+                if self.plan.effective_guest == GuestPlatform::MacosAmd64
+                    && self.plan.backend == AccelBackend::Kvm
+                {
+                    machine.push_str(",kernel-irqchip=on");
+                } else {
+                    machine.push_str(",kernel-irqchip=split");
+                }
                 if matches!(self.plan.backend, AccelBackend::Whpx { .. }) {
                     machine.push_str(",pic=off,smm=off");
                 }
@@ -894,8 +1021,43 @@ impl QemuCommandBuilder {
         args.push("-object".to_string());
         args.push(format!("iothread,id={VOLUME_IOTHREAD_ID}"));
 
+        // Optional read-only OpenCore GPT+ESP boot image (`bootindex=0`) for `macos/amd64`.
+        if let Some(ref esp_path) = self.opencore_esp {
+            args.push("-drive".to_string());
+            args.push(format!(
+                "id=opencore,if=none,format=raw,readonly=on,file={}",
+                escape_qemu_path(esp_path)
+            ));
+            args.push("-device".to_string());
+            args.push("virtio-blk-pci,id=vblk-opencore,drive=opencore,bootindex=0".to_string());
+        }
+
         match &self.storage {
             StorageLayout::Direct { root, volumes } => {
+                if self.cold_disk_bus == ColdDiskBus::Ahci && (root.is_some() || !volumes.is_empty())
+                {
+                    args.push("-device".to_string());
+                    args.push("ich9-ahci,id=ahci0".to_string());
+                }
+                let mut ahci_port = 0usize;
+                let emit_direct_dev = |disk: &DiskAttachment,
+                                       node: &str,
+                                       boot: bool,
+                                       port: &mut usize|
+                 -> String {
+                    let boot_sfx = if boot { ",bootindex=1" } else { "" };
+                    match self.cold_disk_bus {
+                        ColdDiskBus::VirtioBlk => format!("{}{boot_sfx}", disk.qemu_device_arg(node)),
+                        ColdDiskBus::Nvme => {
+                            format!("nvme,drive={node},serial={}{boot_sfx}", disk.serial)
+                        }
+                        ColdDiskBus::Ahci => {
+                            let p = *port;
+                            *port += 1;
+                            format!("ide-hd,bus=ahci0.{p},drive={node}{boot_sfx}")
+                        }
+                    }
+                };
                 if let Some(root_disk) = root {
                     let node = "drive-root";
                     let blockdev_str = serde_json::to_string(&root_disk.qemu_blockdev_json(node))
@@ -903,7 +1065,7 @@ impl QemuCommandBuilder {
                     args.push("-blockdev".to_string());
                     args.push(blockdev_str);
                     args.push("-device".to_string());
-                    args.push(format!("{},bootindex=1", root_disk.qemu_device_arg(node)));
+                    args.push(emit_direct_dev(root_disk, node, true, &mut ahci_port));
                 }
                 for (idx, vol) in volumes.iter().enumerate() {
                     let node = format!("drive-vol{idx}");
@@ -912,7 +1074,7 @@ impl QemuCommandBuilder {
                     args.push("-blockdev".to_string());
                     args.push(blockdev_str);
                     args.push("-device".to_string());
-                    args.push(vol.qemu_device_arg(&node));
+                    args.push(emit_direct_dev(vol, &node, false, &mut ahci_port));
                 }
             }
             StorageLayout::PreattachedSlots { slots } => {

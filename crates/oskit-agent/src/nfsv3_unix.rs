@@ -1767,7 +1767,10 @@ fn mount_single_macos(
     if target.is_empty() || !target.starts_with('/') {
         return Err(format!("invalid guest bind mount target: {target}"));
     }
-    let _ = std::process::Command::new("umount")
+    let _ = std::process::Command::new("/sbin/ifconfig")
+        .args(["lo0", "127.0.0.1", "up"])
+        .status();
+    let _ = std::process::Command::new("/sbin/umount")
         .args(["-f", target])
         .status();
     std::fs::create_dir_all(target).map_err(|e| format!("mkdir {target} failed: {e}"))?;
@@ -1775,25 +1778,38 @@ fn mount_single_macos(
     let mut server = NfsLoopbackServer::start(spec.vol_id, spec.read_only, rpc)
         .map_err(|e| format!("start loopback NFSv3 server failed: {e}"))?;
     let port = server.port();
-    let mut opts = format!(
-        "vers=3,tcp,port={port},mountport={port},nolocks,locallocks,noac,rsize=65536,wsize=65536"
-    );
-    if spec.read_only {
-        opts.push_str(",rdonly");
+    let ro_suffix = if spec.read_only { ",rdonly" } else { "" };
+    let candidates = [
+        format!(
+            "vers=3,tcp,port={port},mountport={port},nolocks,locallocks,actimeo=0,rsize=65536,wsize=65536{ro_suffix}"
+        ),
+        format!("vers=3,tcp,port={port},mountport={port},nolocks{ro_suffix}"),
+    ];
+    let mut last_err = String::new();
+    for opts in &candidates {
+        match std::process::Command::new("/sbin/mount_nfs")
+            .args(["-o", opts, "127.0.0.1:/", target])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                return Ok(NfsLoopbackMount {
+                    target: target.to_string(),
+                    server,
+                });
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                last_err = format!(
+                    "/sbin/mount_nfs ({opts}) exited {:?}: {stderr}",
+                    out.status.code()
+                );
+            }
+            Err(e) => {
+                server.stop();
+                return Err(format!("spawn /sbin/mount_nfs failed: {e}"));
+            }
+        }
     }
-    let status = std::process::Command::new("/sbin/mount_nfs")
-        .args(["-o", &opts, "127.0.0.1:/", target])
-        .status()
-        .map_err(|e| {
-            server.stop();
-            format!("spawn /sbin/mount_nfs failed: {e}")
-        })?;
-    if !status.success() {
-        server.stop();
-        return Err(format!("/sbin/mount_nfs exited with {:?}", status.code()));
-    }
-    Ok(NfsLoopbackMount {
-        target: target.to_string(),
-        server,
-    })
+    server.stop();
+    Err(last_err)
 }

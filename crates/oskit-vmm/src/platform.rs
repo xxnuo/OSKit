@@ -22,9 +22,8 @@ pub const HYPERV_ENLIGHTENMENTS: &[&str] = &[
     "hv_frequencies",
 ];
 
-/// OpenCore-validated CPU feature baseline for `macos/amd64` guests.
-pub const MACOS_AMD64_CPU_FEATURES: &str =
-    "Haswell-noTSX,+avx,+avx2,+aes,+bmi1,+bmi2,+fma,+movbe,+xsave";
+/// OpenCore & XNU Sequoia-validated migratable CPU baseline for `macos/amd64` guests.
+pub const MACOS_AMD64_CPU_FEATURES: &str = "Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,-pdpe1gb,-hle,-rtm,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+pclmulqdq,+fma,+bmi1,+bmi2,+movbe,+rdrand,+xsave,+xsaveopt,+xgetbv1";
 
 /// Reduced-overhead MTTCG CPU flags when emulating `amd64`.
 pub const MTTCG_AMD64_CPU_MODEL: &str = "max,l3-cache=off,-avx512f";
@@ -470,15 +469,96 @@ impl AccelPlan {
     }
 }
 
+/// Normalizes vCPU core counts into an XNU-compatible SMP topology string
+/// (`"{cores},sockets={sockets},dies=1,cores={per_socket},threads=1"`).
+pub fn format_macos_smp_arg(requested: u32) -> String {
+    let cores = match requested {
+        0 => 2,
+        1 => 1,
+        n if n <= 64 && n % 2 == 1 => n - 1,
+        other => other.min(64),
+    };
+    let (sockets, per_socket) = match cores {
+        1 | 2 | 4 | 8 | 16 | 24 | 32 | 64 => (1, cores),
+        n => {
+            let ps = 1u32 << n.trailing_zeros();
+            (n / ps, ps)
+        }
+    };
+    format!("{cores},sockets={sockets},dies=1,cores={per_socket},threads=1")
+}
+
+#[cfg(target_os = "linux")]
+fn macos_kvm_host_cpu_adjustments() -> String {
+    let Ok(raw) = std::fs::read_to_string("/proc/cpuinfo") else {
+        return String::new();
+    };
+    let mut is_amd = false;
+    let mut flags = std::collections::HashSet::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim() {
+                "vendor_id" if v.trim() == "AuthenticAMD" => is_amd = true,
+                "flags" => {
+                    for f in v.split_whitespace() {
+                        flags.insert(f);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    if flags.is_empty() || (!is_amd && flags.contains("tsc_deadline_timer")) {
+        return String::new();
+    }
+    let mut extra = Vec::new();
+    if !(flags.contains("spec_ctrl") || flags.contains("ibrs")) {
+        extra.push("-spec-ctrl");
+    }
+    for (qemu_flag, linux_flag) in [
+        ("pcid", "pcid"),
+        ("invpcid", "invpcid"),
+        ("tsc-deadline", "tsc_deadline_timer"),
+        ("xsavec", "xsavec"),
+        ("xsaves", "xsaves"),
+    ] {
+        if !flags.contains(linux_flag) {
+            extra.push(match qemu_flag {
+                "pcid" => "-pcid",
+                "invpcid" => "-invpcid",
+                "tsc-deadline" => "-tsc-deadline",
+                "xsavec" => "-xsavec",
+                _ => "-xsaves",
+            });
+        }
+    }
+    if extra.is_empty() {
+        String::new()
+    } else {
+        format!(",{}", extra.join(","))
+    }
+}
+
 fn build_cpu_arg(backend: AccelBackend, guest: GuestPlatform) -> String {
     let hv_suffix = HYPERV_ENLIGHTENMENTS.join(",");
     match (backend, guest) {
-        // macOS amd64 guest always requires OpenCore/XNU-compatible Haswell-noTSX feature set.
+        // macOS amd64 guest always requires OpenCore/XNU-compatible Skylake-Client-v4 feature set.
         (AccelBackend::Hvf, GuestPlatform::MacosAmd64) => {
             format!("{MACOS_AMD64_CPU_FEATURES},-invtsc")
         }
         (AccelBackend::Mttcg { .. }, GuestPlatform::MacosAmd64) => {
             format!("{MACOS_AMD64_CPU_FEATURES},l3-cache=off,-avx512f")
+        }
+        (AccelBackend::Kvm, GuestPlatform::MacosAmd64) => {
+            #[cfg(target_os = "linux")]
+            {
+                format!("{MACOS_AMD64_CPU_FEATURES}{}", macos_kvm_host_cpu_adjustments())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                MACOS_AMD64_CPU_FEATURES.to_string()
+            }
         }
         (_, GuestPlatform::MacosAmd64) => MACOS_AMD64_CPU_FEATURES.to_string(),
 

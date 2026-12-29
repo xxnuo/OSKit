@@ -282,7 +282,13 @@ async fn execute_build_inner(
                     let (dst_dir, tar_bytes) =
                         build_copy_tar(context_dir, spec, &current_cfg.runtime.workdir)?;
                     // Ensure target directory exists inside guest before extracting archive.
-                    let _ = run_guest_quiet(&agent, &["mkdir", "-p", &dst_dir]).await;
+                    if current_cfg.os == "windows" {
+                        let win_dir = dst_dir.replace('/', "\\");
+                        let cmd_line = format!("if not exist \"{win_dir}\" mkdir \"{win_dir}\"");
+                        let _ = run_guest_quiet(&agent, &["cmd.exe", "/C", &cmd_line]).await;
+                    } else {
+                        let _ = run_guest_quiet(&agent, &["mkdir", "-p", &dst_dir]).await;
+                    }
                     if let Err(e) = agent
                         .put_archive(&dst_dir, ArchiveCompression::None, &tar_bytes[..])
                         .await
@@ -565,16 +571,25 @@ fn unpack_context_tar(tar_path: &Path, dst_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn is_windows_abs_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || p.starts_with("\\\\")
+}
+
 fn resolve_guest_path(dest: &str, workdir: &Option<String>) -> String {
-    if dest.starts_with('/') {
-        dest.to_string()
+    if dest.starts_with('/') || is_windows_abs_path(dest) {
+        dest.replace('\\', "/")
     } else {
-        let base = workdir.as_deref().unwrap_or("/");
+        let base = workdir.as_deref().unwrap_or("/").replace('\\', "/");
         let trimmed_base = base.trim_end_matches('/');
+        let rel = dest
+            .trim_start_matches("./")
+            .trim_start_matches(".\\")
+            .replace('\\', "/");
         if trimmed_base.is_empty() {
-            format!("/{}", dest.trim_start_matches("./"))
+            format!("/{rel}")
         } else {
-            format!("{trimmed_base}/{}", dest.trim_start_matches("./"))
+            format!("{trimmed_base}/{rel}")
         }
     }
 }

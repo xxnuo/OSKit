@@ -18,7 +18,7 @@ pub use unix::cidr_to_ip_and_netmask;
 #[cfg(windows)]
 pub(crate) use windows::*;
 #[cfg(windows)]
-pub use windows::run_windows_service;
+pub use windows::{run_windows_service, try_run_windows_service_auto};
 
 pub trait PtyControl: Send + Sync {
     fn resize(&self, cols: u16, rows: u16) -> io::Result<()>;

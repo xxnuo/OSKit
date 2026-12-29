@@ -100,7 +100,7 @@ collect_firmware() {
     bzip2 -dc "$QEMU_SRC/pc-bios/edk2-aarch64-code.fd.bz2" > "$share_dir/AAVMF_CODE.fd"
     bzip2 -dc "$QEMU_SRC/pc-bios/edk2-aarch64-vars.fd.bz2" > "$share_dir/AAVMF_VARS.fd"
 
-    for blob in efi-virtio.rom qboot.rom kvmvapic.bin linuxboot_dma.bin bios-256k.bin vgabios-ramfb.bin; do
+    for blob in efi-virtio.rom efi-e1000e.rom qboot.rom kvmvapic.bin linuxboot_dma.bin bios-256k.bin vgabios-ramfb.bin; do
         if [[ -f "$QEMU_SRC/pc-bios/$blob" ]]; then
             cp "$QEMU_SRC/pc-bios/$blob" "$share_dir/$blob"
         fi

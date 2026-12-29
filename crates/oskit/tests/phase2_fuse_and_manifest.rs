@@ -573,7 +573,12 @@ async fn real_kvm_fuse_bind_mount_cold_warm_ro_and_escape() {
     let ws = workspace_root();
     let src_base = ws.join(".tmp/base-linux-amd64/base.raw");
     let vmlinuz = ws.join(".tmp/base-linux-amd64/vmlinuz");
-    let new_agent = ws.join(".tmp/agents/oskit-agent-linux-amd64");
+    let rt_agent = ws.join(".tmp/runtime/agents/oskit-agent-linux-amd64");
+    let new_agent = if rt_agent.is_file() {
+        rt_agent
+    } else {
+        ws.join(".tmp/agents/oskit-agent-linux-amd64")
+    };
     let custom_qemu = ws.join(".tmp/runtime/bin/oskit-qemu-x86_64");
 
     assert!(src_base.is_file(), "missing {}", src_base.display());

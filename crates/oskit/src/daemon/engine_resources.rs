@@ -1640,7 +1640,45 @@ impl OskitEngine {
             _ => None,
         };
 
-        let staged_boot_dir = if resolved_kernel.is_some() || resolved_initrd.is_some() {
+        let resolved_uefi_vars: Option<PathBuf> = match ireq.uefi_vars_path.as_deref() {
+            Some(vp) if !vp.is_empty() => {
+                let p = PathBuf::from(vp);
+                if !p.is_file() {
+                    return Err(HttpError::bad_request(format!(
+                        "uefi_vars_path `{}` does not exist",
+                        p.display()
+                    )));
+                }
+                Some(p)
+            }
+            _ => raw_path
+                .parent()
+                .map(|p| p.join("uefi_vars.fd"))
+                .filter(|p| cfg.os != "linux" && p.is_file()),
+        };
+
+        let resolved_opencore_esp: Option<PathBuf> = match ireq.opencore_esp_path.as_deref() {
+            Some(ep) if !ep.is_empty() => {
+                let p = PathBuf::from(ep);
+                if !p.is_file() {
+                    return Err(HttpError::bad_request(format!(
+                        "opencore_esp_path `{}` does not exist",
+                        p.display()
+                    )));
+                }
+                Some(p)
+            }
+            _ => raw_path
+                .parent()
+                .map(|p| p.join("opencore-esp.raw"))
+                .filter(|p| (cfg.os == "darwin" || cfg.os == "macos") && p.is_file()),
+        };
+
+        let staged_boot_dir = if resolved_kernel.is_some()
+            || resolved_initrd.is_some()
+            || resolved_uefi_vars.is_some()
+            || resolved_opencore_esp.is_some()
+        {
             let tmp_boot = self
                 .image_db
                 .staging_dir()
@@ -1666,8 +1704,16 @@ impl OskitEngine {
                 fs::copy(ip, tmp_boot.join("initramfs"))
                     .map_err(|e| HttpError::internal(e.to_string()))?;
                 cfg.boot.initrd_filename = Some("initramfs".to_string());
-            } else {
+            } else if resolved_kernel.is_some() {
                 cfg.boot.initrd_filename = None;
+            }
+            if let Some(ref vp) = resolved_uefi_vars {
+                fs::copy(vp, tmp_boot.join("uefi_vars.fd"))
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+            }
+            if let Some(ref ep) = resolved_opencore_esp {
+                fs::copy(ep, tmp_boot.join("opencore-esp.raw"))
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
             }
             Some(tmp_boot)
         } else {

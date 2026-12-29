@@ -22,16 +22,62 @@ use uuid::Uuid;
 
 use crate::agent_client::AgentClient;
 use crate::args::{
-    AgentSerialEndpoint, BootConfig, IncomingSource, MemoryBackendMode, PREATTACHED_SLOT_COUNT,
-    QemuCommandBuilder, QmpEndpoint, SerialConsole, StorageLayout, slot_init_node_name,
-    slot_serial,
+    AgentSerialEndpoint, AgentTransportKind, BootConfig, IncomingSource, MemoryBackendMode,
+    PREATTACHED_SLOT_COUNT, QemuCommandBuilder, QmpEndpoint, SerialConsole, StorageLayout,
+    slot_init_node_name, slot_serial,
 };
 use crate::error::{VmmError, VmmResult};
-use crate::platform::{AccelPlan, GuestPlatform, HostPlatform};
+use crate::platform::{AccelBackend, AccelPlan, GuestPlatform, HostPlatform};
 use crate::qmp::QmpClient;
 
 /// Bump whenever the pre-attached 16-slot PCI/virtio device topology changes.
-pub const SNAPSHOT_DEVICE_LAYOUT_REV: u32 = 3;
+pub const SNAPSHOT_DEVICE_LAYOUT_REV: u32 = 5;
+
+/// Allocates a collision-free `vhost-vsock-pci` guest CID (`>= 20_000`) for concurrent VMs.
+pub fn allocate_unique_vsock_cid() -> u32 {
+    static NEXT_VSOCK_CID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = NEXT_VSOCK_CID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = 20_000u32.saturating_add((std::process::id() % 10_000).saturating_mul(64));
+    (base.wrapping_add(seq) % 900_000 + 20_000).max(3)
+}
+
+pub(crate) fn host_vhost_vsock_rw() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/vhost-vsock")
+            .is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Selects the guest control channel for `(plan, explicit_vsock, explicit_transport)`.
+/// - `macos/amd64` on Linux KVM with `/dev/vhost-vsock` uses `vhost-vsock-pci` (`AF_VSOCK`).
+/// - `macos/amd64` without `vhost-vsock` falls back to driverless `isa-serial` COM2 (`/dev/cu.serial2`).
+pub(crate) fn resolve_effective_agent_channel(
+    plan: &AccelPlan,
+    explicit_vsock: Option<u32>,
+    explicit_transport: AgentTransportKind,
+) -> (Option<u32>, AgentTransportKind) {
+    if plan.effective_guest == GuestPlatform::MacosAmd64 {
+        if explicit_vsock.is_some() {
+            return (explicit_vsock, explicit_transport);
+        }
+        if explicit_transport == AgentTransportKind::IsaSerial {
+            return (None, AgentTransportKind::IsaSerial);
+        }
+        if plan.backend == AccelBackend::Kvm && host_vhost_vsock_rw() {
+            return (Some(allocate_unique_vsock_cid()), AgentTransportKind::VirtioSerial);
+        }
+        return (None, AgentTransportKind::IsaSerial);
+    }
+    (explicit_vsock, explicit_transport)
+}
 
 /// Fixed template PCI MAC address baked into SharedRam snapshots; each restored VM
 /// updates its guest NIC MAC via `OP_INIT_INSTANCE` immediately after `cont`.
@@ -140,6 +186,8 @@ pub enum SnapshotBootRecord {
     Uefi {
         code: PathBuf,
         has_vars: bool,
+        #[serde(default)]
+        opencore_esp: Option<PathBuf>,
     },
 }
 
@@ -196,6 +244,7 @@ pub struct WarmupSnapshotRequest {
     pub root_disk_size_bytes: Option<u64>,
     pub overlay_strategy: OverlayStrategy,
     pub boot: BootConfig,
+    pub opencore_esp: Option<PathBuf>,
     pub wait_for_agent: bool,
     pub agent_timeout: Duration,
     pub qmp_timeout: Duration,
@@ -226,6 +275,7 @@ pub struct RestoreSnapshotRequest {
     pub fs_servers: HashMap<u32, Arc<HostFsServer>>,
     pub vhost_user_fs: Vec<VhostUserFsDescriptor>,
     pub networks: Vec<NetBackendAttachment>,
+    pub opencore_esp: Option<PathBuf>,
     pub vsock_cid: Option<u32>,
     pub hostname: Option<String>,
     pub guest_net_config: Option<NetConfig>,
@@ -394,11 +444,17 @@ impl SnapshotManager {
         };
 
         // Stage writable UEFI vars copy when booting via UEFI.
-        let (effective_boot, boot_record, staged_vars_path) =
-            prepare_boot_for_run(&req.boot, stage_run_dir)?;
+        let (effective_boot, boot_record, staged_vars_path) = prepare_boot_for_run(
+            &req.boot,
+            req.opencore_esp.as_deref(),
+            req.share_dir.as_deref(),
+            stage_run_dir,
+        )?;
 
         let qmp_ep = allocate_qmp_endpoint(stage_run_dir)?;
         let agent_ep = allocate_agent_serial_endpoint(stage_run_dir)?;
+        let (vsock_cid, agent_transport) =
+            resolve_effective_agent_channel(&req.plan, None, AgentTransportKind::VirtioSerial);
         let (template_net, _dummy_net_guard) = bind_dummy_net_stream(stage_run_dir)?;
         let serial_log = stage_run_dir.join("serial.log");
         let stderr_log = stage_run_dir.join("stderr.log");
@@ -409,8 +465,11 @@ impl SnapshotManager {
             })
             .storage(storage_layout)
             .boot(effective_boot)
+            .opencore_esp(req.opencore_esp.clone())
             .qmp(qmp_ep.clone())
             .agent_serial(agent_ep.clone())
+            .agent_transport(agent_transport)
+            .vsock_cid(vsock_cid)
             .networks(vec![template_net])
             .serial_console(SerialConsole::File(serial_log.clone()))
             .share_dir(req.share_dir.clone())
@@ -431,6 +490,7 @@ impl SnapshotManager {
             if req.wait_for_agent {
                 let agent = connect_agent_with_child_check(
                     &agent_ep,
+                    vsock_cid,
                     HashMap::new(),
                     req.agent_timeout,
                     &mut child,
@@ -589,9 +649,20 @@ impl SnapshotManager {
         };
         let disk_clone_ms = t_clone.elapsed().as_millis() as u64;
 
-        let boot = reconstruct_boot_for_restore(&meta.boot_record, &artifacts, &req.instance_dir)?;
+        let (boot, recorded_oc_esp) = reconstruct_boot_for_restore(
+            &meta.boot_record,
+            &artifacts,
+            req.share_dir.as_deref(),
+            &req.instance_dir,
+        )?;
+        let effective_oc_esp = req.opencore_esp.clone().or(recorded_oc_esp);
         let qmp_ep = allocate_qmp_endpoint(&req.instance_dir)?;
         let agent_ep = allocate_agent_serial_endpoint(&req.instance_dir)?;
+        let (vsock_cid, agent_transport) = resolve_effective_agent_channel(
+            &req.plan,
+            req.vsock_cid,
+            AgentTransportKind::VirtioSerial,
+        );
         let serial_log = req.instance_dir.join("serial.log");
         let stderr_log = req.instance_dir.join("stderr.log");
 
@@ -649,9 +720,11 @@ impl SnapshotManager {
             })
             .storage(StorageLayout::all_null_slots(meta.root_disk_size_bytes))
             .boot(boot)
+            .opencore_esp(effective_oc_esp)
             .qmp(qmp_ep.clone())
             .agent_serial(agent_ep.clone())
-            .vsock_cid(req.vsock_cid)
+            .agent_transport(agent_transport)
+            .vsock_cid(vsock_cid)
             .networks(restore_networks)
             .vhost_user_fs(req.vhost_user_fs.clone())
             .serial_console(SerialConsole::File(serial_log.clone()))
@@ -704,7 +777,7 @@ impl SnapshotManager {
                 let blockdev_reopen_ms = t_reopen.elapsed().as_millis() as u64;
 
                 #[cfg(unix)]
-                let preconnected_unix = if req.wait_for_agent {
+                let preconnected_unix = if req.wait_for_agent && vsock_cid.is_none() {
                     if let AgentSerialEndpoint::UnixSocket(ref path) = agent_ep {
                         tokio::net::UnixStream::connect(path).await.ok()
                     } else {
@@ -713,7 +786,7 @@ impl SnapshotManager {
                 } else {
                     None
                 };
-                let preconnected_tcp = if req.wait_for_agent {
+                let preconnected_tcp = if req.wait_for_agent && vsock_cid.is_none() {
                     if let AgentSerialEndpoint::Tcp(addr) = agent_ep {
                         let s = tokio::net::TcpStream::connect(addr).await.ok();
                         if let Some(ref tcp) = s {
@@ -759,6 +832,7 @@ impl SnapshotManager {
                         Arc::new(
                             connect_agent_with_child_check(
                                 &agent_ep,
+                                vsock_cid,
                                 req.fs_servers.clone(),
                                 req.agent_timeout,
                                 &mut child,
@@ -784,6 +858,7 @@ impl SnapshotManager {
                         Arc::new(
                             connect_agent_with_child_check(
                                 &agent_ep,
+                                vsock_cid,
                                 req.fs_servers.clone(),
                                 req.agent_timeout,
                                 &mut child,
@@ -1103,13 +1178,26 @@ pub(crate) async fn connect_qmp_with_child_check(
 
 pub(crate) async fn connect_agent_with_child_check(
     endpoint: &AgentSerialEndpoint,
+    vsock_cid: Option<u32>,
     fs_servers: HashMap<u32, Arc<HostFsServer>>,
     timeout: Duration,
     child: &mut Child,
     stderr_log: &Path,
     serial_log: &Path,
 ) -> VmmResult<AgentClient> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = vsock_cid;
     let connect_fut = async {
+        #[cfg(target_os = "linux")]
+        if let Some(cid) = vsock_cid {
+            return AgentClient::connect_vsock(
+                cid,
+                oskit_proto::DEFAULT_VSOCK_PORT,
+                fs_servers,
+                timeout,
+            )
+            .await;
+        }
         match endpoint {
             #[cfg(unix)]
             AgentSerialEndpoint::UnixSocket(path) => {
@@ -1132,7 +1220,19 @@ pub(crate) async fn connect_agent_with_child_check(
     };
 
     tokio::select! {
-        res = connect_fut => Ok(res?),
+        res = connect_fut => match res {
+            Ok(client) => Ok(client),
+            Err(err) => {
+                let logs = format_failure_logs(stderr_log, serial_log);
+                if logs.is_empty() {
+                    Err(err.into())
+                } else {
+                    Err(VmmError::Timeout(format!(
+                        "{err}\n--- guest logs ---\n{logs}"
+                    )))
+                }
+            }
+        },
         exit_res = child.wait() => {
             let status_str = exit_res
                 .map(|s| s.to_string())
@@ -1174,8 +1274,55 @@ fn read_tail(path: &Path, max_bytes: usize) -> String {
     String::from_utf8_lossy(slice).trim().to_string()
 }
 
+pub(crate) fn stage_writable_uefi_vars(
+    preferred_template: Option<&Path>,
+    share_dir: Option<&Path>,
+    dst: &Path,
+) -> VmmResult<()> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = preferred_template.filter(|p| p.is_file()) {
+        candidates.push(p.to_path_buf());
+    }
+    if let Some(sd) = share_dir {
+        for rel in [
+            "OVMF_VARS.fd",
+            "OVMF_VARS.4m.fd",
+            "firmware/OVMF_VARS.4m.fd",
+            "firmware/OVMF_VARS.fd",
+            "edk2-i386-vars.fd",
+        ] {
+            let c = sd.join(rel);
+            if c.is_file() {
+                candidates.push(c);
+            }
+        }
+    }
+    for sys in [
+        "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+        "/usr/share/OVMF/OVMF_VARS_4M.fd",
+        "/usr/share/OVMF/OVMF_VARS.fd",
+        "/usr/share/edk2-ovmf/x64/OVMF_VARS.fd",
+    ] {
+        let p = Path::new(sys);
+        if p.is_file() {
+            candidates.push(p.to_path_buf());
+        }
+    }
+    if let Some(src) = candidates.first() {
+        if src != dst {
+            fs::copy(src, dst).map_err(|e| VmmError::io_path(dst, e))?;
+        }
+        let _ = unseal_writable(dst);
+    } else {
+        create_sparse_raw(dst, 540_672)?;
+    }
+    Ok(())
+}
+
 fn prepare_boot_for_run(
     boot: &BootConfig,
+    opencore_esp: Option<&Path>,
+    share_dir: Option<&Path>,
     run_dir: &Path,
 ) -> VmmResult<(BootConfig, SnapshotBootRecord, Option<PathBuf>)> {
     match boot {
@@ -1195,12 +1342,8 @@ fn prepare_boot_for_run(
         )),
         BootConfig::Uefi { code, vars } => {
             let instance_vars = run_dir.join(UEFI_VARS_FILENAME);
-            if vars.exists() {
-                fs::copy(vars, &instance_vars)
-                    .map_err(|e| VmmError::io_path(&instance_vars, e))?;
-            } else {
-                create_sparse_raw(&instance_vars, 540_672)?;
-            }
+            let preferred = (!vars.as_os_str().is_empty() && vars.is_file()).then_some(vars.as_path());
+            stage_writable_uefi_vars(preferred, share_dir, &instance_vars)?;
             Ok((
                 BootConfig::Uefi {
                     code: code.clone(),
@@ -1209,6 +1352,7 @@ fn prepare_boot_for_run(
                 SnapshotBootRecord::Uefi {
                     code: code.clone(),
                     has_vars: true,
+                    opencore_esp: opencore_esp.map(Path::to_path_buf),
                 },
                 Some(instance_vars),
             ))
@@ -1219,31 +1363,39 @@ fn prepare_boot_for_run(
 fn reconstruct_boot_for_restore(
     record: &SnapshotBootRecord,
     artifacts: &SnapshotArtifacts,
+    share_dir: Option<&Path>,
     instance_dir: &Path,
-) -> VmmResult<BootConfig> {
+) -> VmmResult<(BootConfig, Option<PathBuf>)> {
     match record {
-        SnapshotBootRecord::None => Ok(BootConfig::None),
+        SnapshotBootRecord::None => Ok((BootConfig::None, None)),
         SnapshotBootRecord::DirectKernel {
             kernel,
             initrd,
             cmdline,
-        } => Ok(BootConfig::DirectKernel {
-            kernel: kernel.clone(),
-            initrd: initrd.clone(),
-            cmdline: cmdline.clone(),
-        }),
-        SnapshotBootRecord::Uefi { code, has_vars } => {
+        } => Ok((
+            BootConfig::DirectKernel {
+                kernel: kernel.clone(),
+                initrd: initrd.clone(),
+                cmdline: cmdline.clone(),
+            },
+            None,
+        )),
+        SnapshotBootRecord::Uefi {
+            code,
+            has_vars,
+            opencore_esp,
+        } => {
             let instance_vars = instance_dir.join(UEFI_VARS_FILENAME);
-            if *has_vars && artifacts.uefi_vars.is_file() {
-                fs::copy(&artifacts.uefi_vars, &instance_vars)
-                    .map_err(|e| VmmError::io_path(&instance_vars, e))?;
-            } else {
-                create_sparse_raw(&instance_vars, 540_672)?;
-            }
-            Ok(BootConfig::Uefi {
-                code: code.clone(),
-                vars: instance_vars,
-            })
+            let preferred = (*has_vars && artifacts.uefi_vars.is_file())
+                .then_some(artifacts.uefi_vars.as_path());
+            stage_writable_uefi_vars(preferred, share_dir, &instance_vars)?;
+            Ok((
+                BootConfig::Uefi {
+                    code: code.clone(),
+                    vars: instance_vars,
+                },
+                opencore_esp.clone(),
+            ))
         }
     }
 }

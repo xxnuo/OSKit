@@ -259,11 +259,14 @@ pub fn serve_connection(
     let host_rpc = Arc::new(HostRpcClient::new(Arc::clone(&writer)));
     let sessions: SessionMap = Arc::new(Mutex::new(HashMap::new()));
     #[cfg(target_os = "linux")]
-    let mut active_fuse_mounts: Vec<crate::fuse_linux::FuseMount> = Vec::new();
+    let active_fuse_mounts: Arc<Mutex<Vec<crate::fuse_linux::FuseMount>>> =
+        Arc::new(Mutex::new(Vec::new()));
     #[cfg(target_os = "macos")]
-    let mut active_nfs_mounts: Vec<crate::nfsv3_unix::NfsLoopbackMount> = Vec::new();
+    let active_nfs_mounts: Arc<Mutex<Vec<crate::nfsv3_unix::NfsLoopbackMount>>> =
+        Arc::new(Mutex::new(Vec::new()));
     #[cfg(windows)]
-    let mut active_win_mounts: Vec<crate::bind_windows::WindowsBindMount> = Vec::new();
+    let active_win_mounts: Arc<Mutex<Vec<crate::bind_windows::WindowsBindMount>>> =
+        Arc::new(Mutex::new(Vec::new()));
 
     while !stop.load(Ordering::Relaxed) {
         let (hdr, payload) = match read_frame_sync(&mut reader) {
@@ -295,41 +298,60 @@ pub fn serve_connection(
             }
             Opcode::InitInstance => match decode_json::<InitInstanceRequest>(&payload) {
                 Ok(req) => {
-                    state.extend_global_env(&req.env);
-                    let mut resp = platform::init_instance(&req);
-                    if !req.bind_mounts.is_empty() {
-                        #[cfg(target_os = "linux")]
-                        {
-                            let (mounted, warnings) = crate::fuse_linux::mount_bind_mounts(
-                                &req.bind_mounts,
-                                &host_rpc,
-                                &mut active_fuse_mounts,
-                            );
-                            resp.bind_mounted.extend(mounted);
-                            resp.warnings.extend(warnings);
-                        }
-                        #[cfg(target_os = "macos")]
-                        {
-                            let (mounted, warnings) = crate::nfsv3_unix::mount_bind_mounts(
-                                &req.bind_mounts,
-                                &host_rpc,
-                                &mut active_nfs_mounts,
-                            );
-                            resp.bind_mounted.extend(mounted);
-                            resp.warnings.extend(warnings);
-                        }
-                        #[cfg(windows)]
-                        {
-                            let (mounted, warnings) = crate::bind_windows::mount_bind_mounts(
-                                &req.bind_mounts,
-                                &host_rpc,
-                                &mut active_win_mounts,
-                            );
-                            resp.bind_mounted.extend(mounted);
-                            resp.warnings.extend(warnings);
-                        }
-                    }
-                    writer.send_json_response(Opcode::InitInstance, hdr.stream_id, &resp)?;
+                    // Run on a worker thread so `read_frame_sync` keeps dispatching reverse
+                    // `HostFsServer` RPC replies (`mount_nfs` on macOS, `DirSync` on Windows).
+                    let st = Arc::clone(&state);
+                    let w = Arc::clone(&writer);
+                    let rpc = Arc::clone(&host_rpc);
+                    let stream_id = hdr.stream_id;
+                    #[cfg(target_os = "linux")]
+                    let mounts_slot = Arc::clone(&active_fuse_mounts);
+                    #[cfg(target_os = "macos")]
+                    let mounts_slot = Arc::clone(&active_nfs_mounts);
+                    #[cfg(windows)]
+                    let mounts_slot = Arc::clone(&active_win_mounts);
+                    let _ = thread::Builder::new()
+                        .name("oskit-init".into())
+                        .spawn(move || {
+                            st.extend_global_env(&req.env);
+                            let mut resp = platform::init_instance(&req);
+                            if !req.bind_mounts.is_empty() {
+                                #[cfg(target_os = "linux")]
+                                if let Ok(mut guard) = mounts_slot.lock() {
+                                    let (mounted, warnings) = crate::fuse_linux::mount_bind_mounts(
+                                        &req.bind_mounts,
+                                        &rpc,
+                                        &mut guard,
+                                    );
+                                    resp.bind_mounted.extend(mounted);
+                                    resp.warnings.extend(warnings);
+                                }
+                                #[cfg(target_os = "macos")]
+                                if let Ok(mut guard) = mounts_slot.lock() {
+                                    let (mounted, warnings) = crate::nfsv3_unix::mount_bind_mounts(
+                                        &req.bind_mounts,
+                                        &rpc,
+                                        &mut guard,
+                                    );
+                                    resp.bind_mounted.extend(mounted);
+                                    resp.warnings.extend(warnings);
+                                }
+                                #[cfg(windows)]
+                                if let Ok(mut guard) = mounts_slot.lock() {
+                                    let (mounted, warnings) =
+                                        crate::bind_windows::mount_bind_mounts(
+                                            &req.bind_mounts,
+                                            &rpc,
+                                            &mut guard,
+                                        );
+                                    resp.bind_mounted.extend(mounted);
+                                    resp.warnings.extend(warnings);
+                                }
+                                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                                let _ = &rpc;
+                            }
+                            let _ = w.send_json_response(Opcode::InitInstance, stream_id, &resp);
+                        });
                 }
                 Err(e) => writer.send_error(Opcode::InitInstance, hdr.stream_id, 22, e.to_string()),
             },
@@ -418,8 +440,28 @@ pub fn serve_connection(
                 handle_archive_get(hdr.stream_id, &payload, &writer);
             }
             Opcode::SyncFs => {
-                let resp = platform::sync_fs();
-                writer.send_json_response(Opcode::SyncFs, hdr.stream_id, &resp)?;
+                #[cfg(windows)]
+                {
+                    let w = Arc::clone(&writer);
+                    let mounts_slot = Arc::clone(&active_win_mounts);
+                    let stream_id = hdr.stream_id;
+                    let _ = thread::Builder::new()
+                        .name("oskit-sync".into())
+                        .spawn(move || {
+                            if let Ok(guard) = mounts_slot.lock() {
+                                for m in guard.iter() {
+                                    m.flush_now();
+                                }
+                            }
+                            let resp = platform::sync_fs();
+                            let _ = w.send_json_response(Opcode::SyncFs, stream_id, &resp);
+                        });
+                }
+                #[cfg(not(windows))]
+                {
+                    let resp = platform::sync_fs();
+                    writer.send_json_response(Opcode::SyncFs, hdr.stream_id, &resp)?;
+                }
             }
             Opcode::TrimFs => match if payload.is_empty() {
                 Ok(TrimFsRequest::default())
@@ -433,8 +475,28 @@ pub fn serve_connection(
                 Err(e) => writer.send_error(Opcode::TrimFs, hdr.stream_id, 22, e.to_string()),
             },
             Opcode::PrepareSnapshot => {
-                let resp = platform::prepare_snapshot();
-                writer.send_json_response(Opcode::PrepareSnapshot, hdr.stream_id, &resp)?;
+                #[cfg(windows)]
+                {
+                    let w = Arc::clone(&writer);
+                    let mounts_slot = Arc::clone(&active_win_mounts);
+                    let stream_id = hdr.stream_id;
+                    let _ = thread::Builder::new()
+                        .name("oskit-prepsnap".into())
+                        .spawn(move || {
+                            if let Ok(guard) = mounts_slot.lock() {
+                                for m in guard.iter() {
+                                    m.flush_now();
+                                }
+                            }
+                            let resp = platform::prepare_snapshot();
+                            let _ = w.send_json_response(Opcode::PrepareSnapshot, stream_id, &resp);
+                        });
+                }
+                #[cfg(not(windows))]
+                {
+                    let resp = platform::prepare_snapshot();
+                    writer.send_json_response(Opcode::PrepareSnapshot, hdr.stream_id, &resp)?;
+                }
             }
             Opcode::Shutdown => {
                 let req = if payload.is_empty() {
@@ -460,11 +522,17 @@ pub fn serve_connection(
 
     host_rpc.fail_all();
     #[cfg(target_os = "linux")]
-    active_fuse_mounts.clear();
+    if let Ok(mut guard) = active_fuse_mounts.lock() {
+        guard.clear();
+    }
     #[cfg(target_os = "macos")]
-    active_nfs_mounts.clear();
+    if let Ok(mut guard) = active_nfs_mounts.lock() {
+        guard.clear();
+    }
     #[cfg(windows)]
-    active_win_mounts.clear();
+    if let Ok(mut guard) = active_win_mounts.lock() {
+        guard.clear();
+    }
 
     // Best-effort cleanup for active sessions when connection drops.
     if let Ok(mut map) = sessions.lock() {
@@ -916,4 +984,81 @@ fn write_tar_to<W: Write>(sink: &mut W, path: &Path, is_dir: bool) -> Result<(),
     builder
         .finish()
         .map_err(|e| format!("failed to finalize tar archive: {e}"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use oskit_proto::{GuestBindMountSpec, InitInstanceResponse, OpendirResp};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    #[test]
+    fn dir_sync_reverse_rpc_pumps_concurrently_on_shared_channel() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("agent-rpc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let (mut host_sock, guest_sock) = UnixStream::pair().unwrap();
+        host_sock
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let guest_writer = guest_sock.try_clone().unwrap();
+        let transport = Transport::from_halves(Box::new(guest_sock), Box::new(guest_writer));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv_handle = thread::spawn(move || {
+            let _ = serve_connection(transport, Arc::new(AgentState::new()), &stop_srv);
+        });
+
+        let init_req = InitInstanceRequest {
+            entropy_seed: [7u8; 32],
+            bind_mounts: vec![GuestBindMountSpec {
+                vol_id: 0,
+                target: root.join("mnt").to_string_lossy().into_owned(),
+                read_only: false,
+            }],
+            ..Default::default()
+        };
+        let payload = encode_json(&init_req).unwrap();
+        write_frame_sync(
+            &mut host_sock,
+            &FrameHeader::request(Opcode::InitInstance, 1, payload.len() as u32, 0),
+            &payload,
+        )
+        .unwrap();
+
+        // Drain any reverse-RPC frames sent during InitInstance before reading its reply.
+        let init_resp: InitInstanceResponse = loop {
+            let (hdr, body) = read_frame_sync(&mut host_sock).unwrap();
+            if hdr.is_response() && hdr.opcode == Opcode::InitInstance {
+                break decode_json(&body).unwrap();
+            }
+            let reply = if hdr.opcode == Opcode::Opendir {
+                OpendirResp { dh: 1 }.encode().to_vec()
+            } else {
+                Vec::new()
+            };
+            write_frame_sync(
+                &mut host_sock,
+                &FrameHeader::response(hdr.opcode, hdr.stream_id, reply.len() as u32, 0),
+                &reply,
+            )
+            .unwrap();
+        };
+        let _ = init_resp;
+
+        write_frame_sync(
+            &mut host_sock,
+            &FrameHeader::request(Opcode::Shutdown, 2, 0, 0),
+            &[],
+        )
+        .unwrap();
+        let _ = read_frame_sync(&mut host_sock);
+        drop(host_sock);
+        srv_handle.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
 }

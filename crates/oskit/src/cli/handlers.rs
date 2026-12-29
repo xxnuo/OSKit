@@ -443,6 +443,26 @@ pub async fn cmd_inspect(
     Ok(0)
 }
 
+fn split_guest_parent_and_name(guest_path: &str) -> (&str, &str) {
+    let trimmed = guest_path.trim_end_matches(['/', '\\']);
+    if let Some(idx) = trimmed.rfind(['/', '\\']) {
+        let sep = &trimmed[idx..idx + 1];
+        let left = &trimmed[..idx];
+        let name = &trimmed[idx + 1..];
+        let parent = if left.is_empty() {
+            sep
+        } else if left.len() == 2 && left.as_bytes()[1] == b':' {
+            // Preserve Windows drive root `C:\`
+            &trimmed[..idx + 1]
+        } else {
+            left
+        };
+        (parent, name)
+    } else {
+        (".", trimmed)
+    }
+}
+
 pub async fn cmd_cp(
     paths: &OskitPaths,
     host_override: Option<&str>,
@@ -455,10 +475,42 @@ pub async fn cmd_cp(
 
     match (src_parts, dst_parts) {
         (Some((cid, vm_src)), None) => {
-            client.copy_from_vm(cid, vm_src, Path::new(dest)).await?;
+            let dst_path = Path::new(dest);
+            let tar_bytes = client.get_archive(cid, vm_src).await?;
+            if dest.ends_with('/') || dest.ends_with('\\') || dst_path.is_dir() {
+                oskit_client::archive::unpack_tar_to_dir(tar_bytes, dst_path).await?;
+            } else {
+                oskit_client::archive::unpack_tar_to_path(tar_bytes, dst_path).await?;
+            }
         }
         (None, Some((cid, vm_dst))) => {
-            client.copy_to_vm(cid, Path::new(src), vm_dst).await?;
+            let src_path = Path::new(src);
+            let explicit_dir = vm_dst.ends_with('/')
+                || vm_dst.ends_with('\\')
+                || vm_dst == "."
+                || vm_dst == "/";
+            let remote_is_dir = if explicit_dir {
+                true
+            } else {
+                client
+                    .stat_archive_is_dir(cid, vm_dst)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false)
+            };
+            if remote_is_dir {
+                client.copy_to_vm(cid, src_path, vm_dst).await?;
+            } else {
+                let (parent_dir, target_name) = split_guest_parent_and_name(vm_dst);
+                if target_name.is_empty() {
+                    client.copy_to_vm(cid, src_path, vm_dst).await?;
+                } else {
+                    let tar_bytes =
+                        oskit_client::archive::pack_path_with_name(src_path, target_name).await?;
+                    client.put_archive(cid, parent_dir, tar_bytes).await?;
+                }
+            }
         }
         _ => bail!("cp requires exactly one `<container>:<path>` endpoint and one host path"),
     }

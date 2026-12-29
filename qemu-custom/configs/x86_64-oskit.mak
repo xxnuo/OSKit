@@ -44,6 +44,7 @@ CONFIG_AHCI_ICH9=y
 # upstream Kconfig and are intentionally left unset here so they enable
 # automatically on supported hosts without failing Kconfig on Windows/macOS.
 CONFIG_VIRTIO_NET=y
+CONFIG_E1000E_PCI_EXPRESS=y
 CONFIG_VIRTIO_SERIAL=y
 CONFIG_VIRTIO_BALLOON=y
 CONFIG_VIRTIO_RNG=y
@@ -81,7 +82,6 @@ CONFIG_NVDIMM=n
 CONFIG_TEST_DEVICES=n
 CONFIG_TPM_CRB=n
 CONFIG_TPM_TIS_ISA=n
-CONFIG_E1000E_PCI_EXPRESS=n
 CONFIG_VMPORT=n
 CONFIG_VMMOUSE=n
 CONFIG_ADLIB=n

@@ -14,11 +14,12 @@ use crate::chunker::SparseWriter;
 use crate::error::{ImageError, Result};
 use crate::fat_seed::{
     DEFAULT_MIN_DISK_BYTES, FatSeedOptions, FatSeedReport, PartitionScheme, SeedEntry,
-    build_fat32_seed_image, write_bytes_atomic,
+    build_fat32_seed_image, build_iso9660_joliet_seed_image, write_bytes_atomic,
 };
 use crate::macrecovery::{
-    ChunklistReport, OpenCoreOpts, generate_macos_agent_launchdaemon_plist,
-    generate_opencore_config_plist, verify_apple_chunklist, xml_escape,
+    ChunklistReport, OpenCoreOpts, discover_cached_opencore_x64_dir,
+    generate_macos_agent_launchdaemon_plist, generate_opencore_config_plist,
+    verify_apple_chunklist, xml_escape,
 };
 use crate::reference::normalize_arch;
 
@@ -87,6 +88,8 @@ pub struct WindowsBootstrapWorkspace {
     pub autounattend_path: PathBuf,
     pub setup_script_path: PathBuf,
     pub seed_image_path: PathBuf,
+    #[serde(default)]
+    pub seed_iso_path: PathBuf,
     pub seed_report: FatSeedReport,
 }
 
@@ -284,6 +287,8 @@ pub fn prepare_windows_bootstrap(
         ..Default::default()
     };
     let seed_report = build_fat32_seed_image(&seed_image_path, &seed_entries, &seed_opts)?;
+    let seed_iso_path = opts.work_dir.join("autounattend-seed.iso");
+    let _ = build_iso9660_joliet_seed_image(&seed_iso_path, &seed_entries, &opts.volume_label)?;
 
     Ok(WindowsBootstrapWorkspace {
         arch,
@@ -297,6 +302,7 @@ pub fn prepare_windows_bootstrap(
         autounattend_path,
         setup_script_path,
         seed_image_path,
+        seed_iso_path,
         seed_report,
     })
 }
@@ -332,7 +338,11 @@ pub fn prepare_macos_amd64_bootstrap(
     let mut oc_opts = opts.opencore_opts.clone();
     let mut overlay_entries = Vec::new();
     let mut seen_paths = HashSet::new();
-    if let Some(overlay_dir) = &opts.opencore_overlay_dir {
+    let effective_overlay = opts
+        .opencore_overlay_dir
+        .clone()
+        .or_else(discover_cached_opencore_x64_dir);
+    if let Some(ref overlay_dir) = effective_overlay {
         if !overlay_dir.is_dir() {
             return Err(ImageError::ContextPathNotFound(overlay_dir.clone()));
         }
@@ -355,10 +365,24 @@ pub fn prepare_macos_amd64_bootstrap(
     )];
     let config_key = "efi/oc/config.plist".to_string();
     for entry in overlay_entries {
-        if entry.path.to_ascii_lowercase() == config_key {
+        let lower = entry.path.to_ascii_lowercase();
+        if lower == config_key
+            || lower == "efi/oskit/oskit-agent"
+            || lower == "efi/oskit/run.sh"
+        {
             continue;
         }
         esp_entries.push(entry);
+    }
+    let mut extra_tar_partition = None;
+    if let Some(ref agent_path) = opts.agent_binary {
+        if !agent_path.exists() {
+            return Err(ImageError::ContextPathNotFound(agent_path.clone()));
+        }
+        let run_sh_bytes = generate_macos_esp_autorun_script().into_bytes();
+        esp_entries.push(SeedEntry::file("EFI/OSKIT/oskit-agent", agent_path.clone()));
+        esp_entries.push(SeedEntry::bytes("EFI/OSKIT/run.sh", run_sh_bytes.clone()));
+        extra_tar_partition = Some(build_macos_agent_ustar(agent_path, &run_sh_bytes)?);
     }
 
     let opencore_esp_path = opts.work_dir.join("opencore-esp.raw");
@@ -366,6 +390,7 @@ pub fn prepare_macos_amd64_bootstrap(
         scheme: PartitionScheme::GptEsp,
         volume_label: "EFI".to_string(),
         min_size_bytes: DEFAULT_MIN_DISK_BYTES,
+        extra_gpt_partition: extra_tar_partition,
         ..Default::default()
     };
     let opencore_esp_report = build_fat32_seed_image(&opencore_esp_path, &esp_entries, &esp_opts)?;
@@ -430,6 +455,66 @@ pub fn prepare_macos_arm64_bootstrap(
         agent_seed_report,
         agent_binary_included,
     })
+}
+
+/// Generates the headless recovery auto-launch script (`EFI/OSKIT/run.sh` & `oskit/run.sh`) embedded in `opencore-esp.raw`.
+pub fn generate_macos_esp_autorun_script() -> String {
+    r#"#!/bin/sh
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+/bin/mkdir /tmp/.okl 2>/dev/null || exit 0
+cd /tmp || exit 1
+exec >>/var/log/oskit-agent.log 2>&1
+
+/sbin/mount -uw / 2>/dev/null || true
+/bin/mkdir -p /workspace /usr/local/bin 2>/dev/null || true
+/sbin/ifconfig lo0 127.0.0.1 up 2>/dev/null || true
+/usr/sbin/sysctl -w net.vsock.recvspace=262144 net.vsock.sendspace=2097152 >/dev/null 2>&1 || true
+ulimit -n 65536 2>/dev/null || ulimit -n 10240 2>/dev/null || true
+
+SRC=""
+for p in /tmp/oskit/oskit-agent /tmp/.e/EFI/OSKIT/oskit-agent /Volumes/*/EFI/OSKIT/oskit-agent; do
+    if [ -f "$p" ]; then
+        SRC="$p"
+        break
+    fi
+done
+if [ -z "$SRC" ]; then
+    echo "oskit-agent missing on OpenCore ESP"
+    exit 1
+fi
+
+/bin/cp -f "$SRC" /tmp/oskit-agent || exit 1
+/bin/chmod 0755 /tmp/oskit-agent
+/bin/rm -rf /tmp/oskit 2>/dev/null || true
+/bin/cp -f /tmp/oskit-agent /usr/local/bin/oskit-agent 2>/dev/null || true
+if [ -x /usr/bin/codesign ]; then
+    /usr/bin/codesign -f -s - /tmp/oskit-agent >/dev/null 2>&1 || true
+fi
+
+exec /bin/sh -c '/sbin/umount /tmp/.e >/dev/null 2>&1 || /sbin/umount -f /tmp/.e >/dev/null 2>&1 || true; exec /tmp/oskit-agent'
+"#
+    .to_string()
+}
+
+fn build_macos_agent_ustar(agent_path: &Path, run_sh_bytes: &[u8]) -> Result<Vec<u8>> {
+    let agent_bytes = fs::read(agent_path)?;
+    let mut builder = tar::Builder::new(Vec::with_capacity(agent_bytes.len() + 8192));
+    for (rel, data) in [
+        ("oskit/run.sh", run_sh_bytes),
+        ("oskit/oskit-agent", agent_bytes.as_slice()),
+    ] {
+        let mut hdr = tar::Header::new_ustar();
+        hdr.set_size(data.len() as u64);
+        hdr.set_mode(0o755);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_mtime(1_735_689_600);
+        hdr.set_cksum();
+        builder.append_data(&mut hdr, rel, data)?;
+    }
+    Ok(builder.into_inner()?)
 }
 
 /// Generates the guest-side POSIX installer script embedded in `oskit-agent-seed.raw`.
@@ -537,6 +622,15 @@ fn collect_overlay_entries(
                 // Skip nested sub-kexts inside another `.kext/Contents/PlugIns/`.
                 let depth = rel_posix.matches('/').count();
                 if depth == 3 {
+                    let stem = name.strip_suffix(".kext").unwrap_or(name);
+                    if !path.join("Contents/MacOS").join(stem).is_file()
+                        && !oc_opts
+                            .codeless_kexts
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(name))
+                    {
+                        oc_opts.codeless_kexts.push(name.to_string());
+                    }
                     oc_opts.kexts.push(name.to_string());
                 }
             }
@@ -546,6 +640,18 @@ fn collect_overlay_entries(
                 .strip_prefix(base)
                 .map_err(|_| ImageError::UnsafeArchivePath(path.display().to_string()))?;
             let rel_posix = rel_to_posix(rel, base_is_efi_dir);
+            if rel_posix
+                .to_ascii_lowercase()
+                .starts_with("efi/oc/acpi/")
+                && rel_posix.to_ascii_lowercase().ends_with(".aml")
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && !oc_opts
+                    .acpi_tables
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(name))
+            {
+                oc_opts.acpi_tables.push(name.to_string());
+            }
             if rel_posix
                 .to_ascii_lowercase()
                 .starts_with("efi/oc/drivers/")
@@ -581,7 +687,10 @@ fn rel_to_posix(rel: &Path, prepend_efi: bool) -> String {
 }
 
 fn load_or_render_autounattend(arch: &str, opts: &WindowsBootstrapOpts) -> Result<String> {
-    if let Some(tpl_dir) = &opts.template_dir {
+    if opts.admin_password == "oskit"
+        && opts.shutdown_when_done
+        && let Some(tpl_dir) = &opts.template_dir
+    {
         let arch_file = tpl_dir.join(format!("autounattend.{arch}.xml"));
         let generic_file = tpl_dir.join("autounattend.xml");
         if arch_file.is_file() {
@@ -641,11 +750,20 @@ fn render_windows_autounattend_xml(
     </component>
     <component name="Microsoft-Windows-PnpCustomizationsWinPE" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
       <DriverPaths>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="1"><Path>E:\viostor\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="2"><Path>E:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="3"><Path>E:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="4"><Path>E:\Balloon\w11\{virtio_arch}</Path></PathAndCredentials>
-        <PathAndCredentials wcm:action="add" wcm:keyValue="5"><Path>F:\virtio\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="1"><Path>D:\viostor\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="2"><Path>E:\viostor\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="3"><Path>F:\viostor\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="4"><Path>G:\viostor\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="5"><Path>D:\viostor\w10\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="6"><Path>E:\viostor\w10\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="7"><Path>D:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="8"><Path>E:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="9"><Path>F:\NetKVM\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="10"><Path>D:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="11"><Path>E:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="12"><Path>F:\vioserial\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="13"><Path>E:\Balloon\w11\{virtio_arch}</Path></PathAndCredentials>
+        <PathAndCredentials wcm:action="add" wcm:keyValue="14"><Path>F:\virtio\{virtio_arch}</Path></PathAndCredentials>
       </DriverPaths>
     </component>
     <component name="Microsoft-Windows-Setup" processorArchitecture="{arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
@@ -716,7 +834,7 @@ fn render_windows_autounattend_xml(
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
           <Description>Configure OSKitAgent and gracefully shut down after first boot</Description>
-          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;foreach ($d in @(&apos;D&apos;,&apos;E&apos;,&apos;F&apos;,&apos;G&apos;)) {{ $p = $d + &apos;:\setup-oskit-agent.ps1&apos;; if (Test-Path $p) {{ &amp; $p{shutdown_switch}; break }} }}&quot;</CommandLine>
+          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;foreach ($d in @(&apos;C&apos;,&apos;D&apos;,&apos;E&apos;,&apos;F&apos;,&apos;G&apos;)) {{ $p = $d + &apos;:\setup-oskit-agent.ps1&apos;; if (Test-Path $p) {{ &amp; $p{shutdown_switch}; break }} }}&quot;</CommandLine>
           <RequiresUserInput>false</RequiresUserInput>
         </SynchronousCommand>
       </FirstLogonCommands>
@@ -739,7 +857,7 @@ $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force -Path $InstallDir, "C:\workspace", "C:\cache\cargo", "C:\cache\rustup" | Out-Null
 
 if ([string]::IsNullOrWhiteSpace($AgentSource)) {
-    foreach ($drive in @("D", "E", "F", "G")) {
+    foreach ($drive in @("C", "D", "E", "F", "G")) {
         $candidate = "${drive}:\oskit-agent.exe"
         if (Test-Path $candidate) {
             $AgentSource = $candidate
@@ -748,12 +866,16 @@ if ([string]::IsNullOrWhiteSpace($AgentSource)) {
     }
 }
 
-foreach ($drive in @("D", "E", "F", "G")) {
+$drvArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "ARM64" } else { "amd64" }
+foreach ($drive in @("C", "D", "E", "F", "G")) {
     $virtioRoot = "${drive}:\"
     if (Test-Path (Join-Path $virtioRoot "vioserial")) {
         Get-ChildItem -Path $virtioRoot -Recurse -Filter "*.inf" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "w11" } |
-            ForEach-Object { pnputil.exe /add-driver $_.FullName /install | Out-Null }
+            Where-Object { $_.FullName -match "(w11|w10|2k22|2k25)[\\/]$drvArch([\\/]|$)" } |
+            ForEach-Object {
+                & pnputil.exe /add-driver $_.FullName /install | Out-Null
+                $global:LASTEXITCODE = 0
+            }
         break
     }
 }
@@ -765,7 +887,7 @@ if (-not [string]::IsNullOrWhiteSpace($AgentSource) -and (Test-Path $AgentSource
         sc.exe stop OSKitAgent | Out-Null
         sc.exe delete OSKitAgent | Out-Null
     }
-    sc.exe create OSKitAgent binPath= "`"$agentDest`"" start= auto DisplayName= "OSKit Guest Control Agent" | Out-Null
+    sc.exe create OSKitAgent binPath= "`"$agentDest`" --service" start= auto DisplayName= "OSKit Guest Control Agent" | Out-Null
     sc.exe failure OSKitAgent reset= 86400 actions= restart/1000/restart/1000/restart/5000 | Out-Null
     sc.exe start OSKitAgent | Out-Null
 }
@@ -788,6 +910,7 @@ foreach ($svc in @("SysMain", "WSearch", "DiagTrack", "dmwappushservice", "wuaus
 }
 powercfg.exe /hibernate off | Out-Null
 powercfg.exe /setactive SCHEME_MIN | Out-Null
+Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" -Name "RealTimeIsUniversal" -Type DWord -Value 1
 fsutil.exe behavior set disablelastaccess 1 | Out-Null
 bcdedit.exe /set "{current}" bootstatuspolicy ignoreallfailures | Out-Null
 bcdedit.exe /timeout 0 | Out-Null

@@ -913,6 +913,7 @@ impl DirSyncEngine {
 /// Background polling handle running `DirSyncEngine` until dropped.
 pub struct DirSyncHandle {
     target: String,
+    engine: Arc<Mutex<DirSyncEngine>>,
     stop: Arc<(Mutex<bool>, Condvar)>,
     worker: Option<JoinHandle<()>>,
 }
@@ -926,6 +927,8 @@ impl DirSyncHandle {
         let root = PathBuf::from(&spec.target);
         let mut engine = DirSyncEngine::new(root, spec.vol_id, spec.read_only, rpc);
         engine.initial_pull()?;
+        let engine = Arc::new(Mutex::new(engine));
+        let engine_bg = Arc::clone(&engine);
 
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
@@ -949,13 +952,16 @@ impl DirSyncHandle {
                         break;
                     }
                     drop(guard);
-                    let _ = engine.sync_once();
+                    if let Ok(mut eng) = engine_bg.lock() {
+                        let _ = eng.sync_once();
+                    }
                 }
             })
             .map_err(|e| format!("spawn sync worker failed: {e}"))?;
 
         Ok(Self {
             target: spec.target.clone(),
+            engine,
             stop,
             worker: Some(worker),
         })
@@ -963,6 +969,12 @@ impl DirSyncHandle {
 
     pub fn target(&self) -> &str {
         &self.target
+    }
+
+    pub fn flush_now(&self) {
+        if let Ok(mut eng) = self.engine.lock() {
+            let _ = eng.sync_once();
+        }
     }
 
     pub fn stop(&mut self) {
@@ -999,6 +1011,12 @@ impl WindowsBindMount {
         match self {
             Self::Junction { target } => target,
             Self::Sync(h) => h.target(),
+        }
+    }
+
+    pub fn flush_now(&self) {
+        if let Self::Sync(h) = self {
+            h.flush_now();
         }
     }
 }

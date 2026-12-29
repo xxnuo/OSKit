@@ -17,7 +17,7 @@ New-Item -ItemType Directory -Force -Path $InstallDir, "C:\workspace", "C:\cache
 
 # Locate oskit-agent.exe on installer media if not explicitly supplied.
 if ([string]::IsNullOrWhiteSpace($AgentSource)) {
-    foreach ($drive in @("D", "E", "F", "G")) {
+    foreach ($drive in @("C", "D", "E", "F", "G")) {
         $candidate = "${drive}:\oskit-agent.exe"
         if (Test-Path $candidate) {
             $AgentSource = $candidate
@@ -26,15 +26,17 @@ if ([string]::IsNullOrWhiteSpace($AgentSource)) {
     }
 }
 
-# Install signed VirtIO drivers if present on attached ISO.
-foreach ($drive in @("D", "E", "F", "G")) {
+# Install signed VirtIO drivers matching the guest architecture if present on attached ISO.
+$drvArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "ARM64" } else { "amd64" }
+foreach ($drive in @("C", "D", "E", "F", "G")) {
     $virtioRoot = "${drive}:\"
     if (Test-Path (Join-Path $virtioRoot "vioserial")) {
-        Write-Host "[oskit] Installing VirtIO drivers from $virtioRoot ..."
+        Write-Host "[oskit] Installing VirtIO ($drvArch) drivers from $virtioRoot ..."
         Get-ChildItem -Path $virtioRoot -Recurse -Filter "*.inf" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "w11" } |
+            Where-Object { $_.FullName -match "(w11|w10|2k22|2k25)[\\/]$drvArch([\\/]|$)" } |
             ForEach-Object {
-                pnputil.exe /add-driver $_.FullName /install | Out-Null
+                & pnputil.exe /add-driver $_.FullName /install | Out-Null
+                $global:LASTEXITCODE = 0
             }
         break
     }
@@ -48,7 +50,7 @@ if (-not [string]::IsNullOrWhiteSpace($AgentSource) -and (Test-Path $AgentSource
         sc.exe stop OSKitAgent | Out-Null
         sc.exe delete OSKitAgent | Out-Null
     }
-    sc.exe create OSKitAgent binPath= "`"$agentDest`"" start= auto DisplayName= "OSKit Guest Control Agent" | Out-Null
+    sc.exe create OSKitAgent binPath= "`"$agentDest`" --service" start= auto DisplayName= "OSKit Guest Control Agent" | Out-Null
     sc.exe failure OSKitAgent reset= 86400 actions= restart/1000/restart/1000/restart/5000 | Out-Null
     sc.exe start OSKitAgent | Out-Null
 } else {
@@ -85,7 +87,8 @@ New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE" -Force | Out-Nul
 Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE" -Name "DisablePrivacyExperience" -Type DWord -Value 1
 Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name "EnableFirstLogonAnimation" -Type DWord -Value 0
 
-Write-Host "[oskit] Optimizing NTFS and disabling boot disk check wait..."
+Write-Host "[oskit] Optimizing NTFS, syncing RTC to UTC, and disabling boot disk check wait..."
+Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" -Name "RealTimeIsUniversal" -Type DWord -Value 1
 fsutil.exe behavior set disablelastaccess 1 | Out-Null
 bcdedit.exe /set "{current}" bootstatuspolicy ignoreallfailures | Out-Null
 bcdedit.exe /timeout 0 | Out-Null
@@ -94,5 +97,5 @@ Write-Host "[oskit] Trimming free space and completing setup..."
 Optimize-Volume -DriveLetter C -ReTrim -Verbose -ErrorAction SilentlyContinue
 
 if ($ShutdownWhenDone) {
-    Stop-Computer -Force
+    shutdown /s /t 5
 }

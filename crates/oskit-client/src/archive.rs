@@ -51,7 +51,17 @@ impl From<&Path> for TarInput {
 /// A directory at `/a/b/dir` is stored as `dir/...`.
 pub async fn pack_path_for_copy(path: &Path) -> Result<Bytes> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || pack_path_for_copy_sync(&path))
+    tokio::task::spawn_blocking(move || pack_path_for_copy_sync(&path, None))
+        .await
+        .map_err(|e| ClientError::Archive(format!("tar worker failed: {e}")))?
+}
+
+/// Pack a host file or directory under a specific archive root entry name (`rename_to`),
+/// matching `docker cp src container:/dir/new_name`.
+pub async fn pack_path_with_name(path: &Path, rename_to: &str) -> Result<Bytes> {
+    let path = path.to_path_buf();
+    let name = rename_to.to_string();
+    tokio::task::spawn_blocking(move || pack_path_for_copy_sync(&path, Some(&name)))
         .await
         .map_err(|e| ClientError::Archive(format!("tar worker failed: {e}")))?
 }
@@ -72,12 +82,24 @@ pub async fn unpack_tar_to_dir(tar_bytes: Bytes, dst_dir: &Path) -> Result<()> {
         .map_err(|e| ClientError::Archive(format!("untar worker failed: {e}")))?
 }
 
-fn pack_path_for_copy_sync(path: &Path) -> Result<Bytes> {
+/// Unpack a downloaded container archive to a destination file or directory path
+/// (`docker cp container:/src/file.txt ./dst_file.txt`).
+pub async fn unpack_tar_to_path(tar_bytes: Bytes, dst_path: &Path) -> Result<()> {
+    let dst_path = dst_path.to_path_buf();
+    tokio::task::spawn_blocking(move || unpack_tar_to_path_sync(&tar_bytes, &dst_path))
+        .await
+        .map_err(|e| ClientError::Archive(format!("untar worker failed: {e}")))?
+}
+
+fn pack_path_for_copy_sync(path: &Path, override_name: Option<&str>) -> Result<Bytes> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| ClientError::Archive(format!("stat `{}` failed: {e}", path.display())))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| ClientError::Archive(format!("path `{}` has no base name", path.display())))?;
+    let name: &Path = match override_name {
+        Some(n) if !n.is_empty() => Path::new(n),
+        _ => Path::new(path.file_name().ok_or_else(|| {
+            ClientError::Archive(format!("path `{}` has no base name", path.display()))
+        })?),
+    };
 
     let mut buf = Vec::new();
     {
@@ -169,4 +191,119 @@ fn unpack_tar_to_dir_sync(tar_bytes: &[u8], dst_dir: &Path) -> Result<()> {
             .map_err(|e| ClientError::Archive(format!("unpack `{}`: {e}", target.display())))?;
     }
     Ok(())
+}
+
+fn unpack_tar_to_path_sync(tar_bytes: &[u8], dst_path: &Path) -> Result<()> {
+    let mut probe = tar::Archive::new(tar_bytes);
+    let mut count = 0usize;
+    let mut first_is_dir = false;
+    for entry in probe
+        .entries()
+        .map_err(|e| ClientError::Archive(format!("read tar entries: {e}")))?
+    {
+        let entry = entry.map_err(|e| ClientError::Archive(format!("read tar entry: {e}")))?;
+        let raw_path = entry
+            .path()
+            .map_err(|e| ClientError::Archive(format!("read tar entry path: {e}")))?;
+        let rel = validate_safe_relative_path(&raw_path)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        if count == 0 {
+            first_is_dir = entry.header().entry_type().is_dir();
+        }
+        count += 1;
+        if count > 1 {
+            break;
+        }
+    }
+
+    if count == 1 && !first_is_dir {
+        if let Some(parent) = dst_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ClientError::Archive(format!("create parent `{}`: {e}", parent.display()))
+            })?;
+        }
+        if dst_path.is_file() {
+            let _ = std::fs::remove_file(dst_path);
+        }
+        let mut archive = tar::Archive::new(tar_bytes);
+        for entry in archive
+            .entries()
+            .map_err(|e| ClientError::Archive(format!("read tar entries: {e}")))?
+        {
+            let mut entry =
+                entry.map_err(|e| ClientError::Archive(format!("read tar entry: {e}")))?;
+            let raw_path = entry
+                .path()
+                .map_err(|e| ClientError::Archive(format!("read tar entry path: {e}")))?;
+            let rel = validate_safe_relative_path(&raw_path)?;
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            entry.unpack(dst_path).map_err(|e| {
+                ClientError::Archive(format!("unpack `{}`: {e}", dst_path.display()))
+            })?;
+            break;
+        }
+        return Ok(());
+    }
+
+    // Multi-entry / directory archive: strip top-level root component into `dst_path`.
+    std::fs::create_dir_all(dst_path)
+        .map_err(|e| ClientError::Archive(format!("create dir `{}`: {e}", dst_path.display())))?;
+    let mut archive = tar::Archive::new(tar_bytes);
+    for entry in archive
+        .entries()
+        .map_err(|e| ClientError::Archive(format!("read tar entries: {e}")))?
+    {
+        let mut entry = entry.map_err(|e| ClientError::Archive(format!("read tar entry: {e}")))?;
+        let raw_path = entry
+            .path()
+            .map_err(|e| ClientError::Archive(format!("read tar entry path: {e}")))?;
+        let rel = validate_safe_relative_path(&raw_path)?;
+        let mut comps = rel.components();
+        if comps.next().is_none() {
+            continue;
+        }
+        let stripped = comps.as_path();
+        if stripped.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dst_path.join(stripped);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ClientError::Archive(format!("create parent `{}`: {e}", parent.display()))
+            })?;
+        }
+        entry
+            .unpack(&target)
+            .map_err(|e| ClientError::Archive(format!("unpack `{}`: {e}", target.display())))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_file_rename_pack_and_unpack_to_file_path() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .join(format!("archive-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let src = root.join("orig.txt");
+        std::fs::write(&src, b"hello-cp\n").unwrap();
+        let tar = pack_path_for_copy_sync(&src, Some("renamed.txt")).unwrap();
+
+        let dst_file = root.join("out").join("final.txt");
+        unpack_tar_to_path_sync(&tar, &dst_file).unwrap();
+        assert!(dst_file.is_file());
+        assert_eq!(std::fs::read(&dst_file).unwrap(), b"hello-cp\n");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -18,19 +18,19 @@ use tracing::{debug, info};
 
 use crate::agent_client::AgentClient;
 use crate::args::{
-    AgentSerialEndpoint, BootConfig, MemoryBackendMode, QemuCommandBuilder, QmpEndpoint,
-    SerialConsole, StorageLayout, VncConfig,
+    AgentSerialEndpoint, AgentTransportKind, BootConfig, ColdDiskBus, MemoryBackendMode, NicModel,
+    QemuCommandBuilder, QmpEndpoint, SerialConsole, StorageLayout, VncConfig,
 };
 use crate::binary::{HostCapabilitiesReport, QemuRuntimePaths, probe_host_capabilities};
 use crate::error::{VmmError, VmmResult};
-use crate::platform::{AccelPlan, GuestPlatform, HostPlatform, MacosArm64Policy};
+use crate::platform::{AccelPlan, GuestOs, GuestPlatform, HostPlatform, MacosArm64Policy};
 use crate::qmp::QmpClient;
 use crate::snapshot::{
     AttachedVolumeSpec, RestoreSnapshotRequest, RestoreTimings, SnapshotKey, SnapshotManager,
     SnapshotMetadata, WarmupSnapshotRequest, allocate_agent_serial_endpoint,
     allocate_qmp_endpoint, cleanup_short_instance_sockets, connect_agent_with_child_check,
     connect_qmp_with_child_check, format_failure_logs, generate_entropy_seed, now_unix_nanos,
-    spawn_qemu_process,
+    resolve_effective_agent_channel, spawn_qemu_process, stage_writable_uefi_vars,
 };
 use crate::vz_macos::{AppleVzConfig, AppleVzMacDriver, VmmBackendKind};
 
@@ -85,13 +85,17 @@ pub struct VmSpec {
     pub base_raw_disk: Option<PathBuf>,
     pub root_disk_size_bytes: Option<u64>,
     pub overlay_strategy: OverlayStrategy,
+    pub cold_disk_bus: ColdDiskBus,
     pub boot: BootConfig,
+    pub opencore_esp: Option<PathBuf>,
     pub volumes: Vec<AttachedVolumeSpec>,
     pub bind_mounts: Vec<HostBindMountAttachment>,
     pub networks: Vec<NetBackendAttachment>,
+    pub nic_model: NicModel,
     pub guest_net_config: Option<NetConfig>,
     pub hostname: Option<String>,
     pub env: Vec<(String, String)>,
+    pub agent_transport: AgentTransportKind,
     pub vsock_cid: Option<u32>,
     pub start_paused: bool,
     pub vnc: Option<VncConfig>,
@@ -107,6 +111,10 @@ impl VmSpec {
         let host_cpus = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(2);
+        let default_agent_timeout = match guest.os() {
+            GuestOs::Linux => Duration::from_secs(60),
+            GuestOs::Windows | GuestOs::Macos => Duration::from_secs(180),
+        };
         Self {
             vm_id: vm_id.into(),
             image_id: image_id.into(),
@@ -118,20 +126,24 @@ impl VmSpec {
             base_raw_disk: None,
             root_disk_size_bytes: None,
             overlay_strategy: OverlayStrategy::Auto,
+            cold_disk_bus: ColdDiskBus::VirtioBlk,
             boot: BootConfig::None,
+            opencore_esp: None,
             volumes: Vec::new(),
             bind_mounts: Vec::new(),
             networks: Vec::new(),
+            nic_model: NicModel::VirtioNet,
             guest_net_config: None,
             hostname: None,
             env: Vec::new(),
+            agent_transport: AgentTransportKind::VirtioSerial,
             vsock_cid: None,
             start_paused: false,
             vnc: None,
             wait_for_agent: true,
             auto_warmup_on_miss: false,
-            agent_timeout: Duration::from_secs(60),
-            qmp_timeout: Duration::from_secs(15),
+            agent_timeout: default_agent_timeout,
+            qmp_timeout: Duration::from_secs(20),
             extra_qemu_args: Vec::new(),
         }
     }
@@ -379,6 +391,7 @@ impl VmManager {
                 root_disk_size_bytes: spec.root_disk_size_bytes,
                 overlay_strategy: spec.overlay_strategy,
                 boot,
+                opencore_esp: spec.opencore_esp,
                 wait_for_agent: spec.wait_for_agent,
                 agent_timeout: spec.agent_timeout,
                 qmp_timeout: spec.qmp_timeout,
@@ -399,17 +412,35 @@ impl VmManager {
         if plan.uses_apple_vz() {
             return self.boot_apple_vz(spec, plan, BootKind::Cold).await;
         }
-        // VNC attaches display + USB HID devices absent from headless SharedRam templates,
-        // and `vhost-user-fs` requires PCI attachment with `share=on` guest RAM (`memfd`/file).
+        // VNC, `vhost-user-fs`, or non-VirtIO driverless fallback buses modify PCI topology
+        // relative to the SharedRam snapshot template and therefore run cold.
         let has_vhost_fs = spec
             .bind_mounts
             .iter()
             .any(|m| m.spec.transport == BindMountTransport::VhostUserFs);
-        if spec.vnc.is_some() || has_vhost_fs {
+        let non_virtio_override = spec.cold_disk_bus != ColdDiskBus::VirtioBlk
+            || spec.nic_model != NicModel::VirtioNet
+            || spec.agent_transport != AgentTransportKind::VirtioSerial;
+        // Pre-attached `null-co` warmup slots are 64 GiB (`DEFAULT_VOLUME_SIZE_BYTES`), and XNU /
+        // Windows do not resize live block devices on QMP `blockdev-reopen` (nor can XNU perform
+        // a writable `IOMedia` re-probe on a read-only VirtIO disk), so route custom-sized or
+        // macOS read-only L2 volumes through `Direct` cold boot.
+        let non_linux_vol_needs_cold =
+            !matches!(spec.guest, GuestPlatform::LinuxAmd64 | GuestPlatform::LinuxArm64)
+                && spec.volumes.iter().any(|v| {
+                    v.attachment.virtual_size_bytes != oskit_store::DEFAULT_VOLUME_SIZE_BYTES
+                        || (matches!(
+                            spec.guest,
+                            GuestPlatform::MacosAmd64 | GuestPlatform::MacosArm64
+                        ) && v.attachment.readonly)
+                });
+        if spec.vnc.is_some() || has_vhost_fs || non_virtio_override || non_linux_vol_needs_cold {
             info!(
                 vm_id = %spec.vm_id,
                 vnc = spec.vnc.is_some(),
                 vhost_user_fs = has_vhost_fs,
+                non_virtio_override,
+                non_linux_vol_needs_cold,
                 "cold-only device topology requested; booting cold to preserve headless SharedRam snapshot"
             );
             return self.boot_cold_with_kind(spec, BootKind::Cold).await;
@@ -462,6 +493,7 @@ impl VmManager {
                 fs_servers,
                 vhost_user_fs,
                 networks: spec.networks.clone(),
+                opencore_esp: spec.opencore_esp.clone(),
                 vsock_cid: spec.vsock_cid,
                 hostname: spec.hostname.clone(),
                 guest_net_config: spec.guest_net_config.clone(),
@@ -543,6 +575,8 @@ impl VmManager {
             self.resolve_boot_config(&spec.boot, plan.effective_guest.arch(), &instance_dir)?;
         let qmp_ep = allocate_qmp_endpoint(&instance_dir)?;
         let agent_ep = allocate_agent_serial_endpoint(&instance_dir)?;
+        let (effective_vsock_cid, effective_agent_transport) =
+            resolve_effective_agent_channel(&plan, spec.vsock_cid, spec.agent_transport);
         let serial_log = instance_dir.join("serial.log");
         let stderr_log = instance_dir.join("stderr.log");
         let (fs_servers, vhost_specs, vhost_guest_mounts) =
@@ -612,11 +646,15 @@ impl VmManager {
                 root: root_disk.clone(),
                 volumes: direct_vols,
             })
+            .cold_disk_bus(spec.cold_disk_bus)
             .boot(boot)
+            .opencore_esp(spec.opencore_esp.clone())
             .qmp(qmp_ep.clone())
             .agent_serial(agent_ep.clone())
-            .vsock_cid(spec.vsock_cid)
+            .agent_transport(effective_agent_transport)
+            .vsock_cid(effective_vsock_cid)
             .networks(spec.networks.clone())
+            .nic_model(spec.nic_model)
             .vhost_user_fs(vhost_user_fs)
             .serial_console(SerialConsole::File(serial_log.clone()))
             .share_dir(self.runtime.share_dir.clone())
@@ -673,6 +711,7 @@ impl VmManager {
                 let client = Arc::new(
                     connect_agent_with_child_check(
                         &agent_ep,
+                        effective_vsock_cid,
                         fs_servers,
                         spec.agent_timeout,
                         &mut child,
@@ -684,7 +723,16 @@ impl VmManager {
                 let mut mounts: Vec<MountSpec> = spec
                     .volumes
                     .iter()
-                    .filter_map(|v| v.mount.clone())
+                    .filter_map(|v| {
+                        let mut m = v.mount.clone()?;
+                        if m.serial.is_none()
+                            && m.device.is_none()
+                            && !v.attachment.serial.is_empty()
+                        {
+                            m.serial = Some(v.attachment.serial.clone());
+                        }
+                        Some(m)
+                    })
                     .collect();
                 mounts.extend(vhost_guest_mounts);
                 let init_req = InitInstanceRequest {
@@ -841,23 +889,35 @@ impl VmManager {
         instance_dir: &Path,
     ) -> VmmResult<BootConfig> {
         match boot {
-            BootConfig::Uefi { code, vars } if code.as_os_str().is_empty() => {
-                let pair = self.runtime.uefi_for(arch)?;
-                let vars_path = if !vars.as_os_str().is_empty() {
-                    vars.clone()
-                } else if let Some(ref tmpl) = pair.vars_template {
-                    if !instance_dir.as_os_str().is_empty() {
-                        let dst = instance_dir.join("uefi_vars.fd");
-                        fs::copy(tmpl, &dst).map_err(|e| VmmError::io_path(&dst, e))?;
-                        dst
-                    } else {
-                        tmpl.clone()
-                    }
+            BootConfig::Uefi { code, vars } => {
+                let resolved_code = if code.as_os_str().is_empty() {
+                    self.runtime.uefi_for(arch)?.code.clone()
                 } else {
-                    instance_dir.join("uefi_vars.fd")
+                    code.clone()
+                };
+                let preferred_tmpl = (!vars.as_os_str().is_empty() && vars.is_file())
+                    .then_some(vars.clone())
+                    .or_else(|| {
+                        self.runtime
+                            .uefi_for(arch)
+                            .ok()
+                            .and_then(|p| p.vars_template.clone())
+                    });
+                let vars_path = if !instance_dir.as_os_str().is_empty() {
+                    let dst = instance_dir.join("uefi_vars.fd");
+                    stage_writable_uefi_vars(
+                        preferred_tmpl.as_deref(),
+                        self.runtime.share_dir.as_deref(),
+                        &dst,
+                    )?;
+                    dst
+                } else if let Some(tmpl) = preferred_tmpl {
+                    tmpl
+                } else {
+                    PathBuf::new()
                 };
                 Ok(BootConfig::Uefi {
-                    code: pair.code.clone(),
+                    code: resolved_code,
                     vars: vars_path,
                 })
             }

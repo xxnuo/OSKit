@@ -1,5 +1,6 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::AtomicBool;
 
 use crate::Config;
 
@@ -26,15 +27,21 @@ impl Transport {
 }
 
 pub fn connect(cfg: &Config) -> io::Result<Transport> {
+    static NEVER_STOP: AtomicBool = AtomicBool::new(false);
+    connect_with_stop(cfg, &NEVER_STOP)
+}
+
+pub fn connect_with_stop(cfg: &Config, stop: &AtomicBool) -> io::Result<Transport> {
     if let Some(addr) = cfg.tcp_addr.as_deref() {
         return Transport::from_tcp(addr);
     }
     #[cfg(unix)]
     {
-        unix::connect(cfg)
+        unix::connect(cfg, stop)
     }
     #[cfg(windows)]
     {
+        let _ = stop;
         windows::connect(cfg)
     }
 }
@@ -46,12 +53,19 @@ mod unix {
     use oskit_proto::{DEFAULT_VSOCK_PORT, VIRTIO_SERIAL_NAME};
     use std::fs::{self, File, OpenOptions};
     use std::io;
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    #[cfg(target_os = "macos")]
+    use std::sync::atomic::Ordering;
+    #[cfg(target_os = "macos")]
+    use std::sync::{Mutex, OnceLock};
 
     const VMADDR_CID_HOST: u32 = 2;
+    #[cfg(target_os = "macos")]
+    const VMADDR_CID_ANY: u32 = 0xFFFF_FFFF;
 
     #[cfg(target_os = "linux")]
     const AF_VSOCK: libc::c_int = libc::AF_VSOCK;
@@ -174,16 +188,178 @@ mod unix {
     }
 
     fn open_virtio_serial(path: &Path) -> io::Result<Transport> {
+        open_serial_device(path, false)
+    }
+
+    fn open_serial_device(path: &Path, raw_uart: bool) -> io::Result<Transport> {
         let reader = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NOCTTY)
             .open(path)?;
+        if raw_uart {
+            configure_raw_uart(reader.as_raw_fd())?;
+        }
         let writer = reader.try_clone()?;
         Ok(Transport::from_halves(Box::new(reader), Box::new(writer)))
     }
 
-    pub fn connect(cfg: &Config) -> io::Result<Transport> {
+    fn configure_raw_uart(fd: libc::c_int) -> io::Result<()> {
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut tio) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::cfmakeraw(&mut tio);
+            let _ = libc::cfsetispeed(&mut tio, libc::B115200);
+            let _ = libc::cfsetospeed(&mut tio, libc::B115200);
+            tio.c_cflag |= libc::CLOCAL | libc::CREAD | libc::CS8;
+            tio.c_cflag &= !(libc::PARENB | libc::CSTOPB);
+            tio.c_cc[libc::VMIN] = 1;
+            tio.c_cc[libc::VTIME] = 0;
+            if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn tune_macos_vsock_sysctls_once() {
+        static TUNED: OnceLock<()> = OnceLock::new();
+        TUNED.get_or_init(|| unsafe {
+            for (name, mut val) in [
+                (c"net.vsock.recvspace", 262_144i32),
+                (c"net.vsock.sendspace", 2_097_152i32),
+            ] {
+                let _ = libc::sysctlbyname(
+                    name.as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    (&mut val as *mut i32).cast(),
+                    std::mem::size_of::<i32>(),
+                );
+            }
+        });
+    }
+
+    /// Persistent `AF_VSOCK` `(VMADDR_CID_ANY, port)` listener for `macos/amd64` on Linux KVM,
+    /// where the host connects inbound via `AgentClient::connect_vsock(guest_cid, port)` (both on
+    /// cold boot and after `SharedRam` CoW snapshot restore with a freshly assigned `guest-cid`).
+    #[cfg(target_os = "macos")]
+    fn accept_vsock_from_host(port: u32, stop: &AtomicBool) -> io::Result<Transport> {
+        static LISTENER: OnceLock<Mutex<Option<(u32, libc::c_int)>>> = OnceLock::new();
+        tune_macos_vsock_sysctls_once();
+
+        let lock = LISTENER.get_or_init(|| Mutex::new(None));
+        let listen_fd = {
+            let mut guard = lock.lock().map_err(|_| io::Error::other("vsock lock"))?;
+            if let Some((bound_port, fd)) = *guard {
+                if bound_port == port {
+                    fd
+                } else {
+                    unsafe { libc::close(fd) };
+                    *guard = None;
+                    -1
+                }
+            } else {
+                -1
+            }
+        };
+
+        let listen_fd = if listen_fd >= 0 {
+            listen_fd
+        } else {
+            let fd = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM, 0) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let one: libc::c_int = 1;
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+            let sa = make_sockaddr_vm(VMADDR_CID_ANY, port);
+            let brc = unsafe {
+                libc::bind(
+                    fd,
+                    (&sa as *const SockaddrVm).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<SockaddrVm>() as libc::socklen_t,
+                )
+            };
+            if brc < 0 || unsafe { libc::listen(fd, 32) } < 0 {
+                let err = io::Error::last_os_error();
+                unsafe { libc::close(fd) };
+                return Err(err);
+            }
+            let mut guard = lock.lock().map_err(|_| io::Error::other("vsock lock"))?;
+            *guard = Some((port, fd));
+            fd
+        };
+
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "agent stopping"));
+            }
+            let mut pfd = libc::pollfd {
+                fd: listen_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&mut pfd, 1, 200) };
+            if prc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if prc == 0 {
+                continue;
+            }
+            let client_fd =
+                unsafe { libc::accept(listen_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+            if client_fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                return Err(err);
+            }
+            // BSD/Darwin `accept(2)` inherits `O_NONBLOCK` from the listening socket; restore
+            // blocking mode so `serve_connection`'s synchronous frame reader/writer never hits `EAGAIN`.
+            unsafe {
+                let _ = libc::fcntl(client_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let flags = libc::fcntl(client_fd, libc::F_GETFL, 0);
+                if flags >= 0 {
+                    let _ = libc::fcntl(client_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+                }
+            }
+            let reader = unsafe { File::from_raw_fd(client_fd) };
+            let writer = reader.try_clone()?;
+            return Ok(Transport::from_halves(Box::new(reader), Box::new(writer)));
+        }
+    }
+
+    pub fn connect(cfg: &Config, stop: &AtomicBool) -> io::Result<Transport> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = stop;
         if let Some(path) = cfg.unix_socket.as_deref() {
             let stream = UnixStream::connect(path)?;
             let writer = stream.try_clone()?;
@@ -191,8 +367,12 @@ mod unix {
         }
 
         if let Some(path) = cfg.virtio_path.as_deref() {
-            return open_virtio_serial(Path::new(path));
+            let is_uart = path.contains("cu.serial") || path.contains("ttyS");
+            return open_serial_device(Path::new(path), is_uart);
         }
+
+        #[cfg(target_os = "macos")]
+        tune_macos_vsock_sysctls_once();
 
         let explicit_vsock = cfg.vsock_port.or_else(cmdline_vsock_port);
         if let Some(port) = explicit_vsock
@@ -224,6 +404,16 @@ mod unix {
         #[cfg(target_os = "macos")]
         {
             let _ = VIRTIO_SERIAL_NAME;
+            let has_vsock_kext = std::process::Command::new("/usr/sbin/ioreg")
+                .args(["-r", "-c", "AppleVirtIOSocket"])
+                .output()
+                .map(|o| !o.stdout.is_empty())
+                .unwrap_or(false);
+            if has_vsock_kext {
+                if let Ok(t) = accept_vsock_from_host(port, stop) {
+                    return Ok(t);
+                }
+            }
             if let Ok(entries) = fs::read_dir("/dev") {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
@@ -233,6 +423,16 @@ mod unix {
                             return Ok(t);
                         }
                     }
+                }
+            }
+            if Path::new("/dev/cu.serial2").exists() {
+                if let Ok(t) = open_serial_device(Path::new("/dev/cu.serial2"), true) {
+                    return Ok(t);
+                }
+            }
+            if !has_vsock_kext {
+                if let Ok(t) = accept_vsock_from_host(port, stop) {
+                    return Ok(t);
                 }
             }
         }
@@ -389,15 +589,76 @@ mod windows {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn connect(cfg: &Config) -> io::Result<Transport> {
-        let default_path = format!(r"\\.\Global\{VIRTIO_SERIAL_NAME}");
-        let path = cfg.virtio_path.as_deref().unwrap_or(&default_path);
+    #[repr(C)]
+    struct Win32Dcb {
+        dcb_length: u32,
+        baud_rate: u32,
+        flags: u32,
+        w_reserved: u16,
+        xon_lim: u16,
+        xoff_lim: u16,
+        byte_size: u8,
+        parity: u8,
+        stop_bits: u8,
+        xon_char: i8,
+        xoff_char: i8,
+        error_char: i8,
+        eof_char: i8,
+        evt_char: i8,
+        w_reserved1: u16,
+    }
+
+    #[repr(C)]
+    struct Win32CommTimeouts {
+        read_interval_timeout: u32,
+        read_total_timeout_multiplier: u32,
+        read_total_timeout_constant: u32,
+        write_total_timeout_multiplier: u32,
+        write_total_timeout_constant: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCommState(h_file: HANDLE, lp_dcb: *mut Win32Dcb) -> i32;
+        fn SetCommState(h_file: HANDLE, lp_dcb: *const Win32Dcb) -> i32;
+        fn SetCommTimeouts(h_file: HANDLE, lp_comm_timeouts: *const Win32CommTimeouts) -> i32;
+    }
+
+    fn configure_com_port(handle: HANDLE) -> io::Result<()> {
+        let mut dcb: Win32Dcb = unsafe { std::mem::zeroed() };
+        dcb.dcb_length = std::mem::size_of::<Win32Dcb>() as u32;
+        if unsafe { GetCommState(handle, &mut dcb) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        dcb.baud_rate = 115_200;
+        // bit 0 = fBinary (1), clear parity/CTS/DSR/XON/XOFF flow control bits.
+        dcb.flags = 0x0001;
+        dcb.byte_size = 8;
+        dcb.parity = 0;
+        dcb.stop_bits = 0;
+        if unsafe { SetCommState(handle, &dcb) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let timeouts = Win32CommTimeouts {
+            read_interval_timeout: 1,
+            read_total_timeout_multiplier: 0,
+            read_total_timeout_constant: 0,
+            write_total_timeout_multiplier: 0,
+            write_total_timeout_constant: 0,
+        };
+        if unsafe { SetCommTimeouts(handle, &timeouts) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn open_win_handle(path: &str, is_com: bool) -> io::Result<Transport> {
         let wide = to_wide(path);
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                if is_com { 0 } else { FILE_SHARE_READ | FILE_SHARE_WRITE },
                 ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OVERLAPPED,
@@ -408,8 +669,29 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
         let device = Arc::new(HandleGuard(handle));
+        if is_com {
+            configure_com_port(device.0)?;
+        }
         let reader = OverlappedHalf::new(Arc::clone(&device))?;
         let writer = OverlappedHalf::new(device)?;
         Ok(Transport::from_halves(Box::new(reader), Box::new(writer)))
+    }
+
+    pub fn connect(cfg: &Config) -> io::Result<Transport> {
+        if let Some(explicit) = cfg.virtio_path.as_deref() {
+            let is_com = explicit.to_ascii_uppercase().contains("COM");
+            return open_win_handle(explicit, is_com);
+        }
+        let default_path = format!(r"\\.\Global\{VIRTIO_SERIAL_NAME}");
+        match open_win_handle(&default_path, false) {
+            Ok(t) => Ok(t),
+            Err(primary_err) => {
+                // Fallback to driverless `isa-serial` COM2 when `vioser.sys` is not installed.
+                if let Ok(com) = open_win_handle(r"\\.\COM2", true) {
+                    return Ok(com);
+                }
+                Err(primary_err)
+            }
+        }
     }
 }

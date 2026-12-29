@@ -6,7 +6,6 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
 
 use oskit_proto::{
     ExecStartRequest, HelloResponse, InitInstanceRequest, InitInstanceResponse, MountSpec,
@@ -298,21 +297,27 @@ fn parse_ipv4_cidr(cidr: &str) -> Result<(String, String), String> {
 }
 
 fn detect_primary_adapter(requested: Option<&str>) -> Result<String, String> {
-    let script = if let Some(req) = requested.filter(|s| !s.is_empty()) {
+    if let Some(req) = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("eth0"))
+    {
         let q = ps_quote(req);
-        format!(
+        let script = format!(
             "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.Name -eq {q} -or $_.InterfaceDescription -like ('*' + {q} + '*') }} | Select-Object -First 1; \
              if ($a) {{ $a.Name }}"
-        )
-    } else {
-        "$all = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -notmatch 'Loopback' -and $_.Status -ne 'Disabled' }; \
-         $a = $all | Where-Object { $_.InterfaceDescription -match 'VirtIO|Red Hat|NetKVM' } | Select-Object -First 1; \
+        );
+        if let Ok(name) = run_powershell(&script)
+            && !name.is_empty()
+        {
+            return Ok(name);
+        }
+    }
+    let fallback_script = "$all = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -notmatch 'Loopback' -and $_.Status -ne 'Disabled' }; \
+         $a = $all | Where-Object { $_.InterfaceDescription -match 'VirtIO|Red Hat|NetKVM|Intel\\(R\\) PRO/1000|82574L' } | Select-Object -First 1; \
          if (-not $a) { $a = $all | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -match '802.3|Unspecified' } | Select-Object -First 1 }; \
          if (-not $a) { $a = $all | Select-Object -First 1 }; \
-         if ($a) { $a.Name }"
-            .to_string()
-    };
-    let name = run_powershell(&script)?;
+         if ($a) { $a.Name }";
+    let name = run_powershell(fallback_script)?;
     if name.is_empty() {
         Err("no matching network adapter found".into())
     } else {
@@ -339,18 +344,22 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
         if mac_hex.len() == 12 {
             let script = format!(
                 "$name = {name}; $mac = {mac}; \
+                 $cur = ((Get-NetAdapter -Name $name -ErrorAction SilentlyContinue).MacAddress -replace '[^0-9A-Fa-f]','').ToUpper(); \
+                 if ($cur -eq $mac) {{ Write-Output 'UNCHANGED'; exit 0 }}; \
                  $set = $false; \
                  try {{ Set-NetAdapterAdvancedProperty -Name $name -RegistryKeyword 'NetworkAddress' -RegistryValue $mac -NoRestart -ErrorAction Stop; $set = $true }} catch {{}}; \
                  if (-not $set) {{ Set-NetAdapter -Name $name -MacAddress $mac -Confirm:$false -ErrorAction Stop }}; \
-                 Restart-NetAdapter -Name $name -Confirm:$false -ErrorAction Stop",
+                 Restart-NetAdapter -Name $name -Confirm:$false -ErrorAction Stop; \
+                 for ($i = 0; $i -lt 40; $i++) {{ \
+                   if ((Get-NetAdapter -Name $name -ErrorAction SilentlyContinue).Status -eq 'Up') {{ break }}; \
+                   Start-Sleep -Milliseconds 25 \
+                 }}",
                 name = ps_quote(&alias),
                 mac = ps_quote(&mac_hex)
             );
             if let Err(e) = run_powershell(&script) {
                 warnings.push(format!("set MAC on {alias} failed: {e}"));
                 ok = false;
-            } else {
-                thread::sleep(Duration::from_millis(800));
             }
         } else {
             warnings.push(format!("invalid MAC address '{mac}'"));
@@ -553,18 +562,20 @@ fn parse_disk_number_hint(s: &str) -> Option<u32> {
 fn resolve_windows_disk_number(spec: &MountSpec) -> Result<u32, String> {
     if let Some(ref serial) = spec.serial {
         let want = serial.trim();
+        let trunc = if want.len() > 20 { &want[..20] } else { want };
         for disk_num in 0..32u32 {
             if let Some(found) = read_physical_drive_serial(disk_num) {
-                if found.eq_ignore_ascii_case(want) {
+                if found.eq_ignore_ascii_case(want) || found.eq_ignore_ascii_case(trunc) {
                     return Ok(disk_num);
                 }
             }
         }
         let script = format!(
-            "$s = {want}; \
-             $d = Get-Disk | Where-Object {{ $_.SerialNumber -and ($_.SerialNumber.Trim() -ieq $s -or $_.SerialNumber.Trim() -ilike ('*' + $s + '*')) }} | Select-Object -First 1; \
+            "$s = {want}; $t = {trunc}; \
+             $d = Get-Disk | Where-Object {{ $_.SerialNumber -and ($_.SerialNumber.Trim() -ieq $s -or $_.SerialNumber.Trim() -ieq $t -or $_.SerialNumber.Trim() -ilike ('*' + $t + '*')) }} | Select-Object -First 1; \
              if ($d) {{ $d.Number }}",
-            want = ps_quote(want)
+            want = ps_quote(want),
+            trunc = ps_quote(trunc),
         );
         if let Ok(out) = run_powershell(&script) {
             if let Ok(n) = out.trim().parse::<u32>() {
@@ -623,7 +634,11 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
     let ro_bool = if spec.read_only { "$true" } else { "$false" };
     let drive_letter = parse_drive_letter(&spec.target);
 
-    let norm_dir = spec.target.replace('/', "\\");
+    let mut norm_dir = spec.target.replace('/', "\\");
+    if drive_letter.is_none() && norm_dir.starts_with('\\') && !norm_dir.starts_with("\\\\") {
+        let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        norm_dir = format!("{}{norm_dir}", sys_drive.trim_end_matches('\\'));
+    }
     if drive_letter.is_none() {
         fs::create_dir_all(&norm_dir)
             .map_err(|e| format!("mkdir {} failed: {e}", norm_dir))?;
@@ -1153,20 +1168,32 @@ pub(super) fn impl_sync_fs() -> SyncFsResponse {
 }
 
 pub(super) fn impl_trim_fs(req: &TrimFsRequest) -> TrimFsResponse {
+    let default_sys_letter = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|s| s.chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
     let letters: Vec<char> = if req.paths.is_empty() {
         fixed_drive_letters()
     } else {
         let mut out = Vec::new();
         for p in &req.paths {
             let trimmed = p.trim();
-            if let Some(ch) = trimmed.chars().next() {
-                if ch.is_ascii_alphabetic() {
-                    let up = ch.to_ascii_uppercase();
-                    if !out.contains(&up) {
-                        out.push(up);
-                    }
+            let ch_opt = if trimmed == "/" || trimmed == "\\" || trimmed.is_empty() {
+                Some(default_sys_letter)
+            } else {
+                trimmed.chars().next().filter(|c| c.is_ascii_alphabetic())
+            };
+            if let Some(ch) = ch_opt {
+                let up = ch.to_ascii_uppercase();
+                if !out.contains(&up) {
+                    out.push(up);
                 }
             }
+        }
+        if out.is_empty() {
+            out.push(default_sys_letter);
         }
         out
     };
@@ -1294,5 +1321,34 @@ pub fn run_windows_service(cfg: Config) -> Result<(), String> {
         Err(io::Error::last_os_error().to_string())
     } else {
         Ok(())
+    }
+}
+
+/// Attempts to attach to the Windows Service Control Manager (`StartServiceCtrlDispatcherW`).
+/// Returns `Ok(true)` if started by SCM and the service ran to completion, or `Ok(false)` when
+/// `GetLastError() == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT` (`1063`, interactive/CLI launch).
+pub fn try_run_windows_service_auto(cfg: Config) -> Result<bool, String> {
+    const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: u32 = 1063;
+    let _ = SERVICE_CFG.set(cfg);
+    let mut name_w = to_wide(SERVICE_NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: name_w.as_mut_ptr(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: ptr::null_mut(),
+            lpServiceProc: None,
+        },
+    ];
+    let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let err = unsafe { GetLastError() };
+    if err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
+        Ok(false)
+    } else {
+        Err(io::Error::from_raw_os_error(err as i32).to_string())
     }
 }

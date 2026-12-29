@@ -25,8 +25,8 @@ use oskit_client::{
 };
 use oskit_image::{BootMode, ImageDb, ImageRecord, ImageRef, Platform, normalize_arch, normalize_os};
 use oskit_net::{
-    NetBackendAttachment, NetworkConfig, NetworkManager, Protocol, StreamServerHandle,
-    VirtualNetwork, VmEndpointConfig, format_mac, mac_for_ip,
+    NetworkConfig, NetworkManager, Protocol, StreamServerHandle, VirtualNetwork, VmEndpointConfig,
+    format_mac, mac_for_ip,
 };
 use oskit_proto::{ArchiveCompression, ExecStartRequest as ProtoExecStartRequest, MountSpec, NetConfig};
 use oskit_store::{
@@ -35,10 +35,10 @@ use oskit_store::{
     probe_reflink_capability,
 };
 use oskit_vmm::{
-    AgentClient, AttachedVolumeSpec, BootConfig, BootKind, ExecOutput as VmmExecOutput,
-    GuestPlatform, HostBindMountAttachment, QemuRuntimePaths, RunningVm, VmManager,
-    VmManagerConfig, VmSpec, VncConfig, escape_qemu_path, probe_host_capabilities,
-    read_process_start_token,
+    AgentClient, AgentTransportKind, AttachedVolumeSpec, BootConfig, BootKind, ColdDiskBus,
+    ExecOutput as VmmExecOutput, GuestPlatform, HostBindMountAttachment, NicModel,
+    QemuRuntimePaths, RunningVm, VmManager, VmManagerConfig, VmSpec, VncConfig,
+    probe_host_capabilities, read_process_start_token,
 };
 use regex_lite::Regex;
 use serde_json::json;
@@ -343,10 +343,18 @@ impl OskitEngine {
                     BootConfig::None
                 }
             }
-            BootMode::Uefi => BootConfig::Uefi {
-                code: PathBuf::new(),
-                vars: PathBuf::new(),
-            },
+            BootMode::Uefi => {
+                let vars = record
+                    .boot_dir
+                    .as_ref()
+                    .map(|d| d.join("uefi_vars.fd"))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_default();
+                BootConfig::Uefi {
+                    code: PathBuf::new(),
+                    vars,
+                }
+            }
             BootMode::AppleVz => {
                 let kernel_name = record
                     .config
@@ -391,7 +399,13 @@ impl OskitEngine {
         spec.base_raw_disk = base_raw;
         spec.root_disk_size_bytes = root_disk_size_bytes;
         spec.overlay_strategy = OverlayStrategy::Auto;
+        spec.cold_disk_bus = ColdDiskBus::parse(&record.config.boot.disk_bus);
         spec.boot = boot;
+        spec.opencore_esp = record
+            .boot_dir
+            .as_ref()
+            .map(|d| d.join("opencore-esp.raw"))
+            .filter(|p| p.is_file());
         spec.wait_for_agent = true;
         Ok(spec)
     }
@@ -746,7 +760,7 @@ impl OskitEngine {
             &image_rec.config.runtime.cmd,
         );
 
-        let mounts = self.parse_container_mounts(&host_cfg)?;
+        let mounts = self.parse_container_mounts(&host_cfg, &image_rec.config.os)?;
 
         let hostname = create_req
             .hostname
@@ -906,13 +920,14 @@ impl OskitEngine {
     fn parse_container_mounts(
         &self,
         host_cfg: &HostConfig,
+        guest_os: &str,
     ) -> Result<Vec<PersistedMount>, HttpError> {
         let mut out = Vec::new();
         let mut seen_targets = std::collections::HashSet::new();
 
         if let Some(ref binds) = host_cfg.binds {
             for bind in binds {
-                let parsed = self.parse_single_bind_spec(bind)?;
+                let parsed = self.parse_single_bind_spec(bind, guest_os)?;
                 if seen_targets.insert(parsed.destination.clone()) {
                     out.push(parsed);
                 }
@@ -958,7 +973,7 @@ impl OskitEngine {
                     } else {
                         src
                     };
-                    self.ensure_named_volume_exists(&vol_name)?;
+                    self.ensure_named_volume_exists_for_os(&vol_name, guest_os)?;
                     let vol_info = self
                         .volume_mgr
                         .inspect_volume(&vol_name)
@@ -988,7 +1003,11 @@ impl OskitEngine {
         Ok(out)
     }
 
-    fn parse_single_bind_spec(&self, spec: &str) -> Result<PersistedMount, HttpError> {
+    fn parse_single_bind_spec(
+        &self,
+        spec: &str,
+        guest_os: &str,
+    ) -> Result<PersistedMount, HttpError> {
         let (src, dst, opts) = split_docker_bind(spec)
             .ok_or_else(|| HttpError::bad_request(format!("invalid volume bind spec `{spec}`")))?;
         let mut ro = false;
@@ -1027,7 +1046,7 @@ impl OskitEngine {
                 transport,
             })
         } else {
-            self.ensure_named_volume_exists(src)?;
+            self.ensure_named_volume_exists_for_os(src, guest_os)?;
             let vol_info = self
                 .volume_mgr
                 .inspect_volume(src)
@@ -1058,16 +1077,30 @@ impl OskitEngine {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn ensure_named_volume_exists(&self, name: &str) -> Result<(), HttpError> {
+        self.ensure_named_volume_exists_for_os(name, "linux")
+    }
+
+    pub(crate) fn ensure_named_volume_exists_for_os(
+        &self,
+        name: &str,
+        guest_os: &str,
+    ) -> Result<(), HttpError> {
         if self.volume_mgr.inspect_volume(name).is_ok() {
             return Ok(());
         }
+        let fs_type = match guest_os.trim().to_ascii_lowercase().as_str() {
+            "windows" => VolumeFsType::Ntfs,
+            "darwin" | "macos" => VolumeFsType::Apfs,
+            _ => VolumeFsType::Ext4FastCache,
+        };
         self.volume_mgr
             .create_volume(
                 name,
                 VolumeCreateOpts {
                     size_bytes: Some(1024 * 1024 * 1024), // 1 GiB sparse default for auto-created volumes
-                    fs_type: VolumeFsType::Ext4FastCache,
+                    fs_type,
                     ..Default::default()
                 },
             )
@@ -1110,18 +1143,26 @@ impl OskitEngine {
         )?;
         base_spec.hostname = container.config.hostname.clone();
         base_spec.env = parse_env_pairs(container.config.env.as_deref().unwrap_or(&[]));
-        if let Some(raw_vnc) = container
-            .config
-            .labels
-            .as_ref()
-            .and_then(|l| l.get("io.oskit.vnc"))
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            base_spec.vnc = Some(
-                VncConfig::parse_spec(raw_vnc)
-                    .map_err(|e| HttpError::bad_request(format!("invalid io.oskit.vnc: {e}")))?,
-            );
+        if let Some(labels) = container.config.labels.as_ref() {
+            if let Some(raw_vnc) = labels
+                .get("io.oskit.vnc")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                base_spec.vnc = Some(
+                    VncConfig::parse_spec(raw_vnc)
+                        .map_err(|e| HttpError::bad_request(format!("invalid io.oskit.vnc: {e}")))?,
+                );
+            }
+            if let Some(bus) = labels.get("io.oskit.disk_bus") {
+                base_spec.cold_disk_bus = ColdDiskBus::parse(bus);
+            }
+            if let Some(nic) = labels.get("io.oskit.nic") {
+                base_spec.nic_model = NicModel::parse(nic);
+            }
+            if let Some(tr) = labels.get("io.oskit.agent_transport") {
+                base_spec.agent_transport = AgentTransportKind::parse(tr);
+            }
         }
 
         // Check whether a SharedRam CoW warmup snapshot is available for `(image_id, guest, cpus, memory_mib)`.
@@ -1178,9 +1219,16 @@ impl OskitEngine {
                         Err(e) => return Err(HttpError::conflict(e.to_string())),
                     };
                     let vol_info = self.volume_mgr.inspect_volume(volume_name).ok();
-                    let fs_type_str = match vol_info.map(|v| v.metadata.fs_type) {
+                    let guest_os_lc = image_rec.config.os.to_ascii_lowercase();
+                    let fs_type_str = match vol_info.as_ref().map(|v| v.metadata.fs_type) {
                         Some(VolumeFsType::Ext4 | VolumeFsType::Ext4FastCache) | None => {
-                            Some("ext4".to_string())
+                            if guest_os_lc == "windows" {
+                                Some("ntfs".to_string())
+                            } else if guest_os_lc == "darwin" || guest_os_lc == "macos" {
+                                Some("apfs".to_string())
+                            } else {
+                                Some("ext4".to_string())
+                            }
                         }
                         Some(VolumeFsType::Ntfs) => Some("ntfs".to_string()),
                         Some(VolumeFsType::Apfs) => Some("apfs".to_string()),
@@ -1189,7 +1237,7 @@ impl OskitEngine {
                     let mspec = MountSpec {
                         device: None,
                         label: None,
-                        serial: None,
+                        serial: Some(lease.attachment.serial.clone()),
                         target: pm.destination.clone(),
                         fs_type: fs_type_str,
                         options: Vec::new(),
@@ -1281,7 +1329,7 @@ impl OskitEngine {
 
             if idx == 0 {
                 primary_net_cfg = Some(NetConfig {
-                    iface: Some("eth0".to_string()),
+                    iface: target_is_linux.then(|| "eth0".to_string()),
                     mac: Some(format_mac(mac)),
                     ip_cidr: Some(format!("{ip}/{prefix_len}")),
                     gateway: Some(gw.to_string()),
@@ -1365,17 +1413,31 @@ impl OskitEngine {
             .bind_mounts
             .iter()
             .any(|m| m.spec.transport == BindMountTransport::VhostUserFs);
-        let prefer_warm =
-            has_warm_snapshot && vm_attachments.len() <= 1 && base_spec.vnc.is_none() && !has_vhost_fs;
+        let non_linux_vol_needs_cold = !target_is_linux
+            && raw_vol_mounts.iter().any(|(att, m)| {
+                att.virtual_size_bytes != oskit_store::DEFAULT_VOLUME_SIZE_BYTES
+                    || ((image_rec.config.os.eq_ignore_ascii_case("macos")
+                        || image_rec.config.os.eq_ignore_ascii_case("darwin"))
+                        && (att.readonly || m.read_only))
+            });
+        let prefer_warm = has_warm_snapshot
+            && vm_attachments.len() <= 1
+            && base_spec.vnc.is_none()
+            && !has_vhost_fs
+            && !non_linux_vol_needs_cold;
 
         let mut stream_handles: Vec<StreamServerHandle> = Vec::new();
         let running_vm = if prefer_warm {
             let mut warm_spec = base_spec.clone();
             warm_spec.volumes = raw_vol_mounts
                 .iter()
-                .map(|(att, m)| AttachedVolumeSpec {
-                    attachment: att.clone(),
-                    mount: Some(m.clone()), // `serial: None` -> snapshot restore assigns `oskit-slot-01..N`
+                .map(|(att, m)| {
+                    let mut warm_m = m.clone();
+                    warm_m.serial = None; // snapshot restore assigns `oskit-slot-01..N`
+                    AttachedVolumeSpec {
+                        attachment: att.clone(),
+                        mount: Some(warm_m),
+                    }
                 })
                 .collect();
             let inst_dir = self.vm_mgr.instances_dir().join(&warm_spec.vm_id);
@@ -1535,7 +1597,6 @@ impl OskitEngine {
         let _ = fs::create_dir_all(&inst_dir);
 
         for (idx, att) in vm_attachments.iter().enumerate() {
-            let netdev_id = format!("net{idx}");
             #[cfg(unix)]
             {
                 let direct_sock = inst_dir.join(format!("net{idx}.sock"));
@@ -1551,7 +1612,7 @@ impl OskitEngine {
                     let (backend, handle) = att
                         .serve_unix_stream(&sock)
                         .map_err(|e| HttpError::internal(format!("net stream bind failed: {e}")))?;
-                    append_net_backend_qemu_args(&mut spec.extra_qemu_args, &netdev_id, &backend);
+                    spec.networks.push(backend);
                     stream_handles.push(handle);
                     continue;
                 }
@@ -1560,7 +1621,7 @@ impl OskitEngine {
                 .serve_tcp_stream(0)
                 .await
                 .map_err(|e| HttpError::internal(format!("net TCP stream bind failed: {e}")))?;
-            append_net_backend_qemu_args(&mut spec.extra_qemu_args, &netdev_id, &backend);
+            spec.networks.push(backend);
             stream_handles.push(handle);
         }
 
@@ -1707,10 +1768,21 @@ impl OskitEngine {
                 .iter()
                 .any(|l| l.mode == VolumeMountMode::ExclusiveRw)
         });
+        let has_win_rw_bind = persisted_rec.as_ref().is_some_and(|c| {
+            c.mounts
+                .iter()
+                .any(|m| !m.read_only && matches!(m.kind, PersistedMountKind::BindMount { .. }))
+                && self
+                    .image_db
+                    .inspect(&c.image_id)
+                    .or_else(|_| self.image_db.inspect(&c.image))
+                    .is_ok_and(|img| img.config.os.eq_ignore_ascii_case("windows"))
+        });
+        let needs_guest_sync = has_exclusive_rw_vol || has_win_rw_bind;
 
-        // Fast path for `--rm` containers without exclusive RW volume mutations: record exit and
-        // wake `/attach` + `/wait` immediately while tearing down QEMU & virtual NICs in parallel.
-        let fast_ephemeral_exit = auto_remove && !has_exclusive_rw_vol;
+        // Fast path for `--rm` containers without exclusive RW volume or Windows DirSync mutations:
+        // record exit and wake `/attach` + `/wait` immediately while tearing down QEMU & NICs in parallel.
+        let fast_ephemeral_exit = auto_remove && !needs_guest_sync;
         if fast_ephemeral_exit {
             self.recent_exits
                 .write()
@@ -1782,10 +1854,10 @@ impl OskitEngine {
             rt.stop_requested.notify_waiters();
             {
                 let mut vm = rt.vm.lock().await;
-                if (!vm.is_ephemeral() || has_exclusive_rw_vol)
+                if (!vm.is_ephemeral() || needs_guest_sync)
                     && let Some(ag) = rt.agent.as_ref()
                 {
-                    let _ = tokio::time::timeout(Duration::from_millis(400), ag.sync_fs()).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(2500), ag.sync_fs()).await;
                 }
                 let _ = vm.kill().await;
             }
@@ -2704,15 +2776,34 @@ impl OskitEngine {
         agent: &AgentClient,
         guest_path: &str,
     ) -> Result<String, HttpError> {
+        let is_windows = agent.guest_info().os.eq_ignore_ascii_case("windows");
+        let cmd = if is_windows {
+            let ps_path = format!("'{}'", guest_path.replace('\'', "''"));
+            let script = format!(
+                "$p = {ps_path}; if (-not (Test-Path -LiteralPath $p)) {{ exit 1 }}; \
+                 $it = Get-Item -LiteralPath $p -Force; \
+                 if ($it.PSIsContainer) {{ [Console]::Out.Write('D:0') }} \
+                 else {{ [Console]::Out.Write('F:' + $it.Length) }}"
+            );
+            vec![
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                script,
+            ]
+        } else {
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "if [ -d \"$1\" ]; then printf 'D:0'; elif [ -e \"$1\" ]; then printf 'F:'; wc -c < \"$1\" | tr -d ' \\n'; else exit 1; fi".to_string(),
+                "sh".to_string(),
+                guest_path.to_string(),
+            ]
+        };
         let mut handle = agent
             .exec_start(&ProtoExecStartRequest {
-                cmd: vec![
-                    "/bin/sh".to_string(),
-                    "-c".to_string(),
-                    "if [ -d \"$1\" ]; then printf 'D:0'; elif [ -e \"$1\" ]; then printf 'F:'; wc -c < \"$1\" | tr -d ' \\n'; else exit 1; fi".to_string(),
-                    "sh".to_string(),
-                    guest_path.to_string(),
-                ],
+                cmd,
                 env: Vec::new(),
                 workdir: None,
                 user: None,
@@ -3508,10 +3599,23 @@ fn split_docker_bind(spec: &str) -> Option<(&str, &str, Option<&str>)> {
     if src.is_empty() || rest.is_empty() {
         return None;
     }
-    match rest.split_once(':') {
-        Some((dst, opts)) if !dst.is_empty() => Some((src, dst, Some(opts))),
+    let rest_bytes = rest.as_bytes();
+    let second_colon = if rest_bytes.len() >= 2
+        && rest_bytes[0].is_ascii_alphabetic()
+        && rest_bytes[1] == b':'
+        && (rest_bytes.len() == 2 || rest_bytes[2] == b'\\' || rest_bytes[2] == b'/')
+    {
+        rest[2..].find(':').map(|i| i + 2)
+    } else {
+        rest.find(':')
+    };
+    match second_colon {
+        Some(idx) => {
+            let dst = &rest[..idx];
+            let opts = &rest[idx + 1..];
+            (!dst.is_empty()).then_some((src, dst, Some(opts)))
+        }
         None => Some((src, rest, None)),
-        _ => None,
     }
 }
 
@@ -3524,51 +3628,6 @@ pub(crate) fn parse_port_proto(s: &str) -> Option<(u16, Protocol)> {
         Protocol::Tcp
     };
     Some((port, proto))
-}
-
-fn append_net_backend_qemu_args(
-    extra_args: &mut Vec<String>,
-    netdev_id: &str,
-    backend: &NetBackendAttachment,
-) {
-    match backend {
-        NetBackendAttachment::StreamUnix {
-            socket_path,
-            mac,
-            mtu,
-        } => {
-            let mac_str = format_mac(*mac);
-            extra_args.extend([
-                "-netdev".to_string(),
-                format!(
-                    "stream,id={netdev_id},server=off,addr.type=unix,addr.path={}",
-                    escape_qemu_path(socket_path)
-                ),
-                "-device".to_string(),
-                format!(
-                    "virtio-net-pci,netdev={netdev_id},mac={mac_str},rx_queue_size=1024,tx_queue_size=256,host_mtu={mtu},mrg_rxbuf=on"
-                ),
-            ]);
-        }
-        NetBackendAttachment::StreamTcp { addr, mac, mtu } => {
-            let mac_str = format_mac(*mac);
-            extra_args.extend([
-                "-netdev".to_string(),
-                format!(
-                    "stream,id={netdev_id},server=off,addr.type=inet,addr.host={},addr.port={}",
-                    addr.ip(),
-                    addr.port()
-                ),
-                "-device".to_string(),
-                format!(
-                    "virtio-net-pci,netdev={netdev_id},mac={mac_str},rx_queue_size=1024,tx_queue_size=256,host_mtu={mtu},mrg_rxbuf=on"
-                ),
-            ]);
-        }
-        NetBackendAttachment::TapVhost { .. } => {
-            extra_args.extend(backend.qemu_args(netdev_id));
-        }
-    }
 }
 
 fn mac_from_container_id(container_id: &str, iface_idx: u8) -> [u8; 6] {
@@ -3770,4 +3829,33 @@ fn read_host_total_memory_bytes() -> u64 {
         }
     }
     8 * 1024 * 1024 * 1024
+}
+
+#[cfg(test)]
+mod bind_parse_tests {
+    use super::split_docker_bind;
+
+    #[test]
+    fn split_docker_bind_handles_unix_and_windows_drive_destinations() {
+        assert_eq!(
+            split_docker_bind("/host/src:/workspace:ro"),
+            Some(("/host/src", "/workspace", Some("ro")))
+        );
+        assert_eq!(
+            split_docker_bind(r"/host/src:C:\workspace"),
+            Some(("/host/src", r"C:\workspace", None))
+        );
+        assert_eq!(
+            split_docker_bind(r"/host/src:C:\workspace:ro"),
+            Some(("/host/src", r"C:\workspace", Some("ro")))
+        );
+        assert_eq!(
+            split_docker_bind(r"winvol:D:\cache:rw"),
+            Some(("winvol", r"D:\cache", Some("rw")))
+        );
+        assert_eq!(
+            split_docker_bind(r"C:\host\dir:D:\guest\dir:ro"),
+            Some((r"C:\host\dir", r"D:\guest\dir", Some("ro")))
+        );
+    }
 }

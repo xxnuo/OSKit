@@ -478,7 +478,13 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        let Some(iface) = net.iface.clone().or_else(detect_primary_iface) else {
+        let requested_iface = net
+            .iface
+            .as_deref()
+            .filter(|i| !i.is_empty() && !i.eq_ignore_ascii_case("eth0"))
+            .filter(|i| run_cmd("ifconfig", &[i]).is_ok())
+            .map(str::to_string);
+        let Some(iface) = requested_iface.or_else(detect_primary_iface) else {
             warnings.push("no network interface found".into());
             return false;
         };
@@ -492,10 +498,16 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
             }
         }
         if let Some(mtu) = net.mtu {
-            let mtu_s = mtu.to_string();
-            if let Err(e) = run_cmd("ifconfig", &[&iface, "mtu", &mtu_s]) {
-                warnings.push(e);
-                ok = false;
+            let mut mtu_ok = false;
+            for cand in [mtu, 4096, 1500] {
+                let mtu_s = cand.to_string();
+                if run_cmd("ifconfig", &[&iface, "mtu", &mtu_s]).is_ok() {
+                    mtu_ok = true;
+                    break;
+                }
+            }
+            if !mtu_ok {
+                warnings.push(format!("failed setting MTU ({mtu}/4096/1500) on {iface}"));
             }
         }
         if let Some(ref ip_cidr) = net.ip_cidr {
@@ -716,9 +728,81 @@ fn try_linux_mount(dev: &str, spec: &MountSpec) -> Result<(), String> {
     Err(last_err)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_whole_disk_name(name: &str) -> bool {
+    let stripped = name.strip_prefix("/dev/").unwrap_or(name);
+    let rest = stripped
+        .strip_prefix("rdisk")
+        .or_else(|| stripped.strip_prefix("disk"));
+    rest.is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_disk_slice_name(name: &str) -> bool {
+    let stripped = name.strip_prefix("/dev/").unwrap_or(name);
+    let Some(rest) = stripped
+        .strip_prefix("rdisk")
+        .or_else(|| stripped.strip_prefix("disk"))
+    else {
+        return false;
+    };
+    let Some((disk_num, slice_rest)) = rest.split_once('s') else {
+        return false;
+    };
+    !disk_num.is_empty()
+        && disk_num.bytes().all(|b| b.is_ascii_digit())
+        && !slice_rest.is_empty()
+        && slice_rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_L2_MOUNTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "macos")]
+fn macos_diskutil_bin() -> &'static str {
+    if Path::new("/usr/sbin/diskutil").exists() {
+        "/usr/sbin/diskutil"
+    } else {
+        "diskutil"
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_raw_disk_path(whole_disk: &str) -> Option<String> {
+    let rest = whole_disk.strip_prefix("/dev/disk")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("/dev/rdisk{rest}"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_raw_has_known_fs(whole_disk: &str) -> bool {
+    let raw = macos_raw_disk_path(whole_disk).unwrap_or_else(|| whole_disk.to_string());
+    let Ok(mut f) = File::open(&raw).or_else(|_| File::open(whole_disk)) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n < 1024 {
+        return false;
+    }
+    // GPT primary header (512B or 4Kn sectors), raw APFS container (`NXSB`), ExFAT/FAT32, or HFS+.
+    // Note: Linux `ext4` (`0xEF53` at offset 1080) returns `false` so Linux-preformatted L2
+    // volumes are cleanly formatted as APFS on first attach to a macOS guest.
+    &buf[512..520] == b"EFI PART"
+        || (n >= 4104 && &buf[4096..4104] == b"EFI PART")
+        || &buf[32..36] == b"NXSB"
+        || &buf[3..11] == b"EXFAT   "
+        || &buf[82..87] == b"FAT32"
+        || (n >= 1026 && (&buf[1024..1026] == b"H+" || &buf[1024..1026] == b"HX"))
+}
+
 #[cfg(target_os = "macos")]
 fn macos_find_disk_by_label(label: &str) -> Option<String> {
-    let out = Command::new("diskutil")
+    let out = Command::new(macos_diskutil_bin())
         .args(["info", label])
         .output()
         .ok()?;
@@ -739,7 +823,7 @@ fn macos_find_disk_by_label(label: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn macos_find_unmounted_external_disk() -> Option<String> {
-    let out = Command::new("diskutil").arg("list").output().ok()?;
+    let out = Command::new(macos_diskutil_bin()).arg("list").output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -750,7 +834,7 @@ fn macos_find_unmounted_external_disk() -> Option<String> {
         if let Some(dev) = trimmed.split_whitespace().next() {
             if dev.starts_with("/dev/disk")
                 && dev != "/dev/disk0"
-                && !dev.contains('s')
+                && is_macos_whole_disk_name(dev)
                 && (trimmed.contains("external") || trimmed.contains("physical"))
             {
                 disks.push(dev.to_string());
@@ -768,7 +852,7 @@ fn macos_find_unmounted_external_disk() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn macos_disk_is_mounted(dev: &str) -> bool {
-    let Ok(out) = Command::new("diskutil").args(["info", dev]).output() else {
+    let Ok(out) = Command::new(macos_diskutil_bin()).args(["info", dev]).output() else {
         return false;
     };
     if !out.status.success() {
@@ -781,17 +865,21 @@ fn macos_disk_is_mounted(dev: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 fn macos_disk_is_blank(dev: &str) -> bool {
-    if is_first_64k_all_zero(dev) {
+    if macos_raw_has_known_fs(dev) {
+        return false;
+    }
+    let raw = macos_raw_disk_path(dev).unwrap_or_else(|| dev.to_string());
+    if is_first_64k_all_zero(&raw) {
         return true;
     }
-    let Ok(out) = Command::new("diskutil").args(["list", dev]).output() else {
+    let Ok(out) = Command::new(macos_diskutil_bin()).args(["list", dev]).output() else {
         return false;
     };
     if !out.status.success() {
         return false;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    // An unpartitioned whole disk only lists header line + single `0:` entry without slices.
+    // An unpartitioned whole disk (or host-preformatted ext4 volume) lists no macOS slices.
     let slice_count = text
         .lines()
         .filter(|l| {
@@ -803,33 +891,209 @@ fn macos_disk_is_blank(dev: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_reprobe_raw_disk(whole_disk: &str, read_only: bool) {
+    let Some(raw) = macos_raw_disk_path(whole_disk) else {
+        return;
+    };
+    let Ok(c_path) = CString::new(raw) else {
+        return;
+    };
+    let flags = if read_only {
+        libc::O_RDONLY | libc::O_CLOEXEC
+    } else {
+        libc::O_RDWR | libc::O_CLOEXEC
+    };
+    let mut fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    let mut writable = fd >= 0 && !read_only;
+    if fd < 0 && !read_only {
+        fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        writable = false;
+    }
+    if fd >= 0 {
+        // XNU `IOMedia::handleClose` only emits `kIOMessageMediaParametersHaveChanged` to
+        // re-probe GPT/APFS after QMP `blockdev-reopen` when `IOMedia::write` set `_isModified`.
+        // Re-writing the identical first 4 KiB block while unmounted triggers IOKit re-matching
+        // without altering a single bit on disk.
+        if writable {
+            let mut blk0 = [0u8; 4096];
+            let nr = unsafe { libc::pread(fd, blk0.as_mut_ptr().cast(), blk0.len(), 0) };
+            if nr == blk0.len() as isize {
+                let _ = unsafe { libc::pwrite(fd, blk0.as_ptr().cast(), blk0.len(), 0) };
+            }
+        }
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn macos_find_mountable_slice(whole_disk: &str) -> String {
-    let Ok(out) = Command::new("diskutil").args(["list", whole_disk]).output() else {
+    let Ok(out) = Command::new(macos_diskutil_bin()).args(["list", whole_disk]).output() else {
         return whole_disk.to_string();
     };
     if !out.status.success() {
         return whole_disk.to_string();
     }
     let text = String::from_utf8_lossy(&out.stdout);
+    let mut apfs_vol: Option<String> = None;
+    let mut apfs_container: Option<String> = None;
     let mut best: Option<String> = None;
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.contains("EFI") || trimmed.contains("Apple_APFS Container") {
+        if trimmed.contains("APFS Volume") {
+            if let Some(last) = trimmed.split_whitespace().last()
+                && is_macos_disk_slice_name(last)
+            {
+                apfs_vol = Some(format!("/dev/{last}"));
+            }
             continue;
         }
-        if let Some(last) = trimmed.split_whitespace().last() {
-            if last.starts_with("disk") && last.contains('s') {
-                best = Some(format!("/dev/{last}"));
+        if let Some(idx) = trimmed.find("Apple_APFS Container ") {
+            let after = &trimmed[idx + "Apple_APFS Container ".len()..];
+            if let Some(tok) = after.split_whitespace().next()
+                && is_macos_whole_disk_name(tok)
+            {
+                apfs_container = Some(tok.to_string());
+            }
+            continue;
+        }
+        if trimmed.contains("EFI") {
+            continue;
+        }
+        if let Some(last) = trimmed.split_whitespace().last()
+            && is_macos_disk_slice_name(last)
+        {
+            best = Some(format!("/dev/{last}"));
+        }
+    }
+    if let Some(v) = apfs_vol {
+        return v;
+    }
+    if let Some(container) = apfs_container {
+        if let Ok(c_out) = Command::new(macos_diskutil_bin()).args(["list", &container]).output()
+            && c_out.status.success()
+        {
+            let c_text = String::from_utf8_lossy(&c_out.stdout);
+            for line in c_text.lines() {
+                let trimmed = line.trim();
+                if trimmed.contains("APFS Volume")
+                    && let Some(last) = trimmed.split_whitespace().last()
+                    && is_macos_disk_slice_name(last)
+                {
+                    return format!("/dev/{last}");
+                }
+            }
+        }
+        return format!("/dev/{container}s1");
+    }
+    best.unwrap_or_else(|| whole_disk.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_wait_mountable_slice(whole_disk: &str) -> String {
+    let expects_slice = macos_raw_has_known_fs(whole_disk);
+    for attempt in 0..50 {
+        let slice = macos_find_mountable_slice(whole_disk);
+        if slice != whole_disk || !expects_slice {
+            return slice;
+        }
+        if attempt == 15 {
+            macos_reprobe_raw_disk(whole_disk, false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    macos_find_mountable_slice(whole_disk)
+}
+
+#[cfg(target_os = "macos")]
+fn contains_serial_boundary(haystack: &str, needle: &str) -> bool {
+    let tag = needle.trim();
+    if tag.is_empty() || tag.len() > haystack.len() {
+        return false;
+    }
+    let hay = haystack.as_bytes();
+    let ndl = tag.as_bytes();
+    let is_tok = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    for start in 0..=(hay.len() - ndl.len()) {
+        if !hay[start..start + ndl.len()].eq_ignore_ascii_case(ndl) {
+            continue;
+        }
+        let left_ok = start == 0 || !is_tok(hay[start - 1]);
+        let end = start + ndl.len();
+        let right_ok = end == hay.len() || !is_tok(hay[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn macos_find_disk_by_serial(serial: &str) -> Option<String> {
+    let want = serial.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let trunc = if want.len() > 20 { &want[..20] } else { want };
+    let out = Command::new("/usr/sbin/ioreg")
+        .args(["-lw0", "-r", "-c", "IOMedia"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cur_matched = false;
+    let mut cur_whole = false;
+    let mut cur_bsd: Option<String> = None;
+    let flush = |matched: bool, whole: bool, bsd: &Option<String>| -> Option<String> {
+        if matched && whole {
+            if let Some(ref dev) = *bsd {
+                if dev.starts_with("disk") && !dev[4..].contains('s') {
+                    return Some(format!("/dev/{dev}"));
+                }
+            }
+        }
+        None
+    };
+
+    for line in text.lines() {
+        let t = line.trim();
+        if t.contains("+-o ") {
+            if let Some(found) = flush(cur_matched, cur_whole, &cur_bsd) {
+                return Some(found);
+            }
+            cur_matched =
+                contains_serial_boundary(t, want) || contains_serial_boundary(t, trunc);
+            cur_whole = false;
+            cur_bsd = None;
+            continue;
+        }
+        if contains_serial_boundary(t, want) || contains_serial_boundary(t, trunc) {
+            cur_matched = true;
+        }
+        if t.contains("\"Whole\" = Yes") {
+            cur_whole = true;
+        } else if let Some(idx) = t.find("\"BSD Name\" = \"") {
+            let rest = &t[idx + 14..];
+            if let Some(end) = rest.find('"') {
+                cur_bsd = Some(rest[..end].to_string());
             }
         }
     }
-    best.unwrap_or_else(|| whole_disk.to_string())
+    flush(cur_matched, cur_whole, &cur_bsd)
 }
 
 #[cfg(target_os = "macos")]
 fn resolve_macos_disk(spec: &MountSpec) -> Option<String> {
     if let Some(ref dev) = spec.device {
         return Some(dev.clone());
+    }
+    if let Some(ref serial) = spec.serial {
+        if let Some(dev) = macos_find_disk_by_serial(serial) {
+            return Some(dev);
+        }
     }
     if let Some(ref label) = spec.label {
         if let Some(dev) = macos_find_disk_by_label(label) {
@@ -851,15 +1115,17 @@ fn resolve_mount_device(spec: &MountSpec) -> Option<String> {
         }
     }
     if let Some(ref serial) = spec.serial {
+        let trunc = if serial.len() > 20 { &serial[..20] } else { serial.as_str() };
         if let Ok(entries) = fs::read_dir("/sys/block") {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.starts_with("vd") {
+                if !name.starts_with("vd") && !name.starts_with("nvme") && !name.starts_with("sd") {
                     continue;
                 }
                 let serial_path = entry.path().join("serial");
                 if let Ok(found) = fs::read_to_string(serial_path) {
-                    if found.trim() == serial {
+                    let f = found.trim();
+                    if f == serial || f == trunc {
                         return Some(format!("/dev/{name}"));
                     }
                 }
@@ -889,8 +1155,10 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
     }
     #[cfg(target_os = "macos")]
     {
+        let diskutil = macos_diskutil_bin();
         let dev = resolve_macos_disk(spec)
             .ok_or_else(|| "could not resolve macOS block device".to_string())?;
+        macos_reprobe_raw_disk(&dev, spec.read_only);
         fs::create_dir_all(&spec.target)
             .map_err(|e| format!("mkdir {} failed: {e}", spec.target))?;
 
@@ -904,25 +1172,46 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
                 Some("exfat") | Some("vfat") | Some("fat32") => "ExFAT",
                 _ => "APFS",
             };
-            run_cmd("diskutil", &["eraseDisk", fs_kind, label, "GPT", &dev])?;
+            if fs_kind == "APFS" {
+                if run_cmd(diskutil, &["eraseDisk", "APFS", label, "GPT", &dev]).is_err() {
+                    run_cmd(diskutil, &["apfs", "create", &dev, label])?;
+                }
+            } else if run_cmd(diskutil, &["eraseDisk", fs_kind, label, "GPT", &dev]).is_err() {
+                run_cmd(diskutil, &["eraseDisk", fs_kind, label, "MBRFormat", &dev])?;
+            }
         }
 
-        let target_dev = if !dev.contains('s') {
-            macos_find_mountable_slice(&dev)
+        let target_dev = if is_macos_whole_disk_name(&dev) {
+            macos_wait_mountable_slice(&dev)
         } else {
             dev.clone()
         };
-        if macos_disk_is_mounted(&target_dev) {
-            let _ = run_cmd("diskutil", &["unmount", &target_dev]);
-        }
+        let mount_point = fs::canonicalize(&spec.target)
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_else(|| spec.target.clone());
+        let _ = run_cmd(diskutil, &["unmount", "force", &target_dev]);
+        let _ = Command::new("/sbin/umount").args(["-f", &target_dev]).status();
         let mut args = vec!["mount"];
         if spec.read_only {
             args.push("readOnly");
         }
         args.push("-mountPoint");
-        args.push(&spec.target);
+        args.push(&mount_point);
         args.push(&target_dev);
-        run_cmd("diskutil", &args)?;
+        if run_cmd(diskutil, &args).is_err() {
+            let mut mnt_args = Vec::new();
+            if spec.read_only {
+                mnt_args.extend(["-o", "rdonly"]);
+            }
+            mnt_args.extend([target_dev.as_str(), mount_point.as_str()]);
+            run_cmd("/sbin/mount_apfs", &mnt_args)?;
+        }
+        if let Ok(mut list) = MACOS_L2_MOUNTS.lock()
+            && !list.iter().any(|p| p == &mount_point)
+        {
+            list.push(mount_point);
+        }
         Ok(target_dev)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1403,8 +1692,34 @@ unsafe fn __errno_location_compat() -> *mut libc::c_int {
     unsafe { libc::__errno_location() }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_fullfsync_mounts() {
+    let mut targets = vec!["/".to_string()];
+    if let Ok(guard) = MACOS_L2_MOUNTS.lock() {
+        for p in guard.iter() {
+            if !targets.iter().any(|t| t == p) {
+                targets.push(p.clone());
+            }
+        }
+    }
+    for path in targets {
+        let Ok(c_path) = CString::new(path) else {
+            continue;
+        };
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_FULLFSYNC);
+                libc::close(fd);
+            }
+        }
+    }
+}
+
 pub(super) fn impl_sync_fs() -> SyncFsResponse {
     unsafe { libc::sync() };
+    #[cfg(target_os = "macos")]
+    macos_fullfsync_mounts();
     SyncFsResponse {
         synced: true,
         note: None,
@@ -1487,6 +1802,8 @@ fn discover_trimmable_mounts() -> Vec<String> {
 
 pub(super) fn impl_prepare_snapshot() -> PrepareSnapshotResponse {
     unsafe { libc::sync() };
+    #[cfg(target_os = "macos")]
+    macos_fullfsync_mounts();
     PrepareSnapshotResponse {
         synced: true,
         note: Some("filesystems synced".into()),
@@ -1515,4 +1832,26 @@ pub(super) fn impl_maybe_poweroff(reboot: bool, _force: bool) {
     }
     let arg = if reboot { "-r" } else { "-h" };
     let _ = Command::new("shutdown").args([arg, "now"]).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_macos_disk_slice_name, is_macos_whole_disk_name};
+
+    #[test]
+    fn macos_disk_and_slice_name_classification() {
+        assert!(is_macos_whole_disk_name("disk1"));
+        assert!(is_macos_whole_disk_name("/dev/disk12"));
+        assert!(is_macos_whole_disk_name("/dev/rdisk35"));
+        assert!(!is_macos_whole_disk_name("disk1s2"));
+        assert!(!is_macos_whole_disk_name("/dev/disk35s1"));
+        assert!(!is_macos_whole_disk_name("disk"));
+
+        assert!(is_macos_disk_slice_name("disk1s2"));
+        assert!(is_macos_disk_slice_name("/dev/disk35s1"));
+        assert!(is_macos_disk_slice_name("disk3s1s1"));
+        assert!(!is_macos_disk_slice_name("disk1"));
+        assert!(!is_macos_disk_slice_name("/dev/disk1"));
+        assert!(!is_macos_disk_slice_name("/dev/disk35"));
+    }
 }

@@ -8,11 +8,12 @@ use oskit_store::{
     ROOT_DISK_SERIAL, ROOT_IOTHREAD_ID, VOLUME_IOTHREAD_ID,
 };
 use oskit_vmm::{
-    AccelBackend, AccelPlan, AgentSerialEndpoint, Arch, BootConfig, DEFAULT_MTTCG_TB_SIZE_MIB,
-    GuestPlatform, HYPERV_ENLIGHTENMENTS, HostPlatform, IncomingSource, MACOS_AMD64_CPU_FEATURES,
-    MTTCG_AMD64_CPU_MODEL, MTTCG_ARM64_CPU_MODEL, MacosArm64Policy, MemoryBackendMode,
-    PREATTACHED_SLOT_COUNT, PlatformError, QemuBinarySource, QemuCommandBuilder, QemuRuntimePaths,
-    QmpEndpoint, SerialConsole, StorageLayout, VncConfig, decode_applesmc_osk,
+    AccelBackend, AccelPlan, AgentSerialEndpoint, AgentTransportKind, Arch, BootConfig,
+    ColdDiskBus, DEFAULT_MTTCG_TB_SIZE_MIB, GuestPlatform, HYPERV_ENLIGHTENMENTS, HostPlatform,
+    IncomingSource, MACOS_AMD64_CPU_FEATURES, MTTCG_AMD64_CPU_MODEL, MTTCG_ARM64_CPU_MODEL,
+    MacosArm64Policy, MemoryBackendMode, NicModel, PREATTACHED_SLOT_COUNT, PlatformError,
+    QemuBinarySource, QemuCommandBuilder, QemuRuntimePaths, QmpEndpoint, SerialConsole,
+    StorageLayout, VncConfig, decode_applesmc_osk,
 };
 
 fn test_tmp_dir(name: &str) -> PathBuf {
@@ -477,4 +478,88 @@ fn vnc_config_parsing_and_qemu_command_builder() {
         1
     );
     assert!(win_arm_vnc.join(" ").contains("-vnc 127.0.0.1:3"));
+}
+
+#[test]
+fn linux_x64_host_tri_guest_calibrations_and_driverless_fallbacks() {
+    let dir = test_tmp_dir("linux-x64-tri-guest");
+    let root_disk = sample_disk(dir.join("instance.raw"), ROOT_IOTHREAD_ID, ROOT_DISK_SERIAL);
+    let vol_disk = sample_disk(dir.join("data.raw"), VOLUME_IOTHREAD_ID, "oskit-v-data");
+
+    // 1. macOS amd64 on Linux KVM: kernel-irqchip=on, XNU SMP normalization (3 -> 2),
+    //    ICH9-LPC ACPI hotplug off, ramfb GOP, OpenCore ESP bootindex=0, COM1 before COM2.
+    let mac_plan =
+        AccelPlan::resolve(HostPlatform::LinuxAmd64, GuestPlatform::MacosAmd64).unwrap();
+    let mac_args = QemuCommandBuilder::new(mac_plan, 3, 4096)
+        .storage(StorageLayout::Direct {
+            root: Some(root_disk.clone()),
+            volumes: vec![vol_disk.clone()],
+        })
+        .boot(BootConfig::Uefi {
+            code: dir.join("OVMF_CODE.4m.fd"),
+            vars: dir.join("OVMF_VARS.fd"),
+        })
+        .opencore_esp(Some(dir.join("opencore-esp.raw")))
+        .serial_console(SerialConsole::File(dir.join("serial.log")))
+        .agent_serial(AgentSerialEndpoint::UnixSocket(dir.join("agent.sock")))
+        .agent_transport(AgentTransportKind::IsaSerial)
+        .build()
+        .unwrap();
+    let mac_joined = mac_args.join(" ");
+    assert!(mac_joined.contains("-M q35,accel=kvm,kernel-irqchip=on"));
+    assert!(mac_joined.contains("-smp 2,sockets=1,dies=1,cores=2,threads=1"));
+    assert!(mac_joined.contains("ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off"));
+    assert_eq!(mac_args.iter().filter(|a| a.as_str() == "ramfb").count(), 1);
+    assert!(mac_joined.contains("virtio-blk-pci,id=vblk-opencore,drive=opencore,bootindex=0"));
+    let pos_com1 = mac_args.iter().position(|a| a == "-serial").unwrap();
+    let pos_com2 = mac_args
+        .iter()
+        .position(|a| a.starts_with("isa-serial,chardev=agent0"))
+        .unwrap();
+    assert!(pos_com1 < pos_com2, "COM1 (-serial) must precede COM2 (agent0)");
+
+    // 2. Windows amd64 on Linux KVM: default ramfb, Hyper-V enlightenments, AHCI/NVMe + e1000e fallbacks.
+    let win_plan =
+        AccelPlan::resolve(HostPlatform::LinuxAmd64, GuestPlatform::WindowsAmd64).unwrap();
+    let net = NetBackendAttachment::StreamUnix {
+        socket_path: dir.join("net.sock"),
+        mac: [0x02, 0x4F, 0x53, 0x10, 0x20, 0x30],
+        mtu: 1500,
+    };
+    let win_ahci = QemuCommandBuilder::new(win_plan.clone(), 4, 4096)
+        .storage(StorageLayout::Direct {
+            root: Some(root_disk.clone()),
+            volumes: vec![vol_disk],
+        })
+        .cold_disk_bus(ColdDiskBus::Ahci)
+        .nic_model(NicModel::E1000e)
+        .add_network(net)
+        .agent_serial(AgentSerialEndpoint::UnixSocket(dir.join("win-agent.sock")))
+        .agent_transport(AgentTransportKind::IsaSerial)
+        .vnc(Some(VncConfig::parse_spec(":4").unwrap()))
+        .build()
+        .unwrap();
+    let win_joined = win_ahci.join(" ");
+    assert!(win_joined.contains("-M q35,accel=kvm,kernel-irqchip=split"));
+    assert_eq!(win_ahci.iter().filter(|a| a.as_str() == "ramfb").count(), 1);
+    assert!(win_joined.contains("ich9-ahci,id=ahci0"));
+    assert!(win_joined.contains("ide-hd,bus=ahci0.0,drive=drive-root,bootindex=1"));
+    assert!(win_joined.contains("ide-hd,bus=ahci0.1,drive=drive-vol0"));
+    assert!(win_joined.contains("e1000e,netdev=net0,mac=02:4f:53:10:20:30"));
+    assert!(win_joined.contains("isa-serial,chardev=agent0"));
+
+    let win_nvme = QemuCommandBuilder::new(win_plan, 2, 2048)
+        .storage(StorageLayout::Direct {
+            root: Some(root_disk),
+            volumes: Vec::new(),
+        })
+        .cold_disk_bus(ColdDiskBus::Nvme)
+        .build()
+        .unwrap()
+        .join(" ");
+    assert!(win_nvme.contains(&format!(
+        "nvme,drive=drive-root,serial={ROOT_DISK_SERIAL},bootindex=1"
+    )));
+
+    let _ = fs::remove_dir_all(&dir);
 }

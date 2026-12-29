@@ -14,9 +14,11 @@ use oskit_client::{
     VolumeCreateRequest, WarmupRequest,
 };
 use oskit_image::{
-    MacRecoveryClient, MacosAmd64BootstrapOpts, MacosArm64BootstrapOpts, WindowsBootstrapOpts,
-    download_virtio_win_iso, normalize_arch, prepare_macos_amd64_bootstrap,
-    prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
+    ImageError, MacRecoveryClient, MacosAmd64BootstrapOpts, MacosArm64BootstrapOpts,
+    WindowsBootstrapOpts, discover_cached_opencore_x64_dir, download_virtio_win_iso,
+    ensure_opencore_x64_tree, extract_and_patch_headless_recovery_dmg, normalize_arch,
+    prepare_macos_amd64_bootstrap, prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
+    verify_apple_chunklist,
 };
 use oskit_store::{
     AioBackend, DEFAULT_QUEUE_SIZE, DiskAttachment, DiskCacheConfig, DiskCachePolicy, DiskFormat,
@@ -917,12 +919,17 @@ pub async fn cmd_image(
                     )
                     .await?;
 
+                    let uefi_vars_cand = ws.work_dir.join("uefi_vars.fd");
                     let resp = invoke_import_local(
                         paths,
                         host_override,
                         LocalImageImportRequest {
                             tag: target_tag.clone(),
                             base_raw_path: canonical_str(&ws.base_raw_path)?,
+                            uefi_vars_path: uefi_vars_cand
+                                .is_file()
+                                .then(|| canonical_str(&uefi_vars_cand))
+                                .transpose()?,
                             os: Some("windows".to_string()),
                             arch: Some(target_arch),
                             auto_warmup: warmup,
@@ -1060,12 +1067,46 @@ pub async fn cmd_image(
                             resolved_chunklist = Some(rep.chunklist_path);
                         }
 
+                        if !fetch_recovery
+                            && let (Some(dmg), Some(cl)) = (&resolved_dmg, &resolved_chunklist)
+                            && let Err(ImageError::DigestMismatch { .. }) =
+                                verify_apple_chunklist(dmg, cl)
+                        {
+                            if !json {
+                                eprintln!(
+                                    "Warning: sibling chunklist digest mismatch on user-supplied `{}` (likely pre-patched); skipping chunklist check.",
+                                    dmg.display()
+                                );
+                            }
+                            resolved_chunklist = None;
+                        }
+
+                        let mut resolved_opencore_dir =
+                            opencore_dir.or_else(discover_cached_opencore_x64_dir);
+                        if resolved_opencore_dir.is_none()
+                            && !prepare_only
+                            && resolved_dmg.is_some()
+                        {
+                            let oc_cache = paths.root.join("cache").join("opencore");
+                            if !json {
+                                eprintln!(
+                                    "Fetching open-source OpenCore 1.0.7 + kexts -> {} ...",
+                                    oc_cache.display()
+                                );
+                            }
+                            resolved_opencore_dir = Some(ensure_opencore_x64_tree(&oc_cache).await?);
+                        }
+
                         let agent_binary = discover_agent_binary("oskit-agent-darwin-amd64");
                         let mut opts = MacosAmd64BootstrapOpts::new(&resolved_work_dir);
+                        if vnc.is_none() && env::var_os("OSKIT_MACOS_VERBOSE").is_none() {
+                            opts.opencore_opts.verbose = false;
+                            opts.opencore_opts.serial_console = false;
+                        }
                         opts.disk_size_bytes = parsed_disk_bytes;
                         opts.base_system_dmg = resolved_dmg.clone();
                         opts.base_system_chunklist = resolved_chunklist;
-                        opts.opencore_overlay_dir = opencore_dir;
+                        opts.opencore_overlay_dir = resolved_opencore_dir;
                         opts.agent_binary = agent_binary;
                         opts.recovery_preset = Some(preset);
                         let ws = prepare_macos_amd64_bootstrap(&opts)?;
@@ -1085,7 +1126,7 @@ pub async fn cmd_image(
                                 }
                                 if resolved_dmg.is_none() && !prepare_only {
                                     eprintln!(
-                                        "Hint: pass `--recovery-dmg <BaseSystem.dmg>` or `--fetch-recovery` to boot OpenCore recovery in QEMU."
+                                        "Hint: pass `--recovery-dmg <BaseSystem.dmg>` or `--fetch-recovery` to build a headless macOS image (add `--vnc auto` for interactive GUI install)."
                                     );
                                 }
                             }
@@ -1093,14 +1134,55 @@ pub async fn cmd_image(
                         }
 
                         let dmg_path = resolved_dmg.expect("checked Some");
-                        run_macos_amd64_qemu_bootstrap(&ws, &dmg_path, vnc.as_deref()).await?;
+                        if vnc.is_some() {
+                            run_macos_amd64_qemu_bootstrap(&ws, &dmg_path, vnc.as_deref()).await?;
+                        } else {
+                            if !ws.agent_binary_included {
+                                bail!(
+                                    "headless macOS amd64 bootstrap requires `oskit-agent-darwin-amd64` (run `cargo run -p xtask -- build-agents --release` or pass `--vnc auto` for interactive install)"
+                                );
+                            }
+                            let dmg_in = dmg_path.clone();
+                            let raw_out = ws.base_raw_path.clone();
+                            let min_sz = (parsed_disk_bytes > 0).then_some(parsed_disk_bytes);
+                            if !json {
+                                eprintln!(
+                                    "Synthesizing headless macOS (amd64) base disk from {} -> {} ...",
+                                    dmg_in.display(),
+                                    raw_out.display()
+                                );
+                            }
+                            let rep = tokio::task::spawn_blocking(move || {
+                                extract_and_patch_headless_recovery_dmg(&dmg_in, &raw_out, min_sz)
+                            })
+                            .await??;
+                            if !json {
+                                eprintln!(
+                                    "Extracted {} UDIF runs ({}, rc_patched={}, recoveryosd_patched={})",
+                                    rep.runs_extracted,
+                                    format_human_bytes(rep.extracted_bytes),
+                                    rep.rc_cdrom_patched,
+                                    rep.recoveryosd_patched
+                                );
+                            }
+                        }
 
+                        let uefi_vars_cand = ws.work_dir.join("uefi_vars.fd");
                         let resp = invoke_import_local(
                             paths,
                             host_override,
                             LocalImageImportRequest {
                                 tag: target_tag.clone(),
                                 base_raw_path: canonical_str(&ws.base_raw_path)?,
+                                uefi_vars_path: uefi_vars_cand
+                                    .is_file()
+                                    .then(|| canonical_str(&uefi_vars_cand))
+                                    .transpose()?,
+                                opencore_esp_path: ws
+                                    .opencore_esp_path
+                                    .is_file()
+                                    .then(|| canonical_str(&ws.opencore_esp_path))
+                                    .transpose()?,
                                 os: Some("macos".to_string()),
                                 arch: Some("amd64".to_string()),
                                 auto_warmup: warmup,
@@ -1227,6 +1309,12 @@ fn discover_workspace_file(rel: &str) -> Option<PathBuf> {
 }
 
 fn discover_agent_binary(filename: &str) -> Option<PathBuf> {
+    if let Ok(rt) = env::var("OSKIT_RUNTIME_DIR") {
+        let cand = PathBuf::from(rt).join("agents").join(filename);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
     if let Ok(exe) = env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
@@ -1239,8 +1327,8 @@ fn discover_agent_binary(filename: &str) -> Option<PathBuf> {
             }
         }
     }
-    discover_workspace_file(&format!(".tmp/agents/{filename}"))
-        .or_else(|| discover_workspace_file(&format!(".tmp/runtime/agents/{filename}")))
+    discover_workspace_file(&format!(".tmp/runtime/agents/{filename}"))
+        .or_else(|| discover_workspace_file(&format!(".tmp/agents/{filename}")))
 }
 
 fn bootstrap_disk_attachment(
@@ -1388,21 +1476,35 @@ async fn run_windows_qemu_bootstrap(
 
     let root_att =
         bootstrap_disk_attachment(ws.base_raw_path.clone(), ROOT_IOTHREAD_ID, ROOT_DISK_SERIAL, false, cpus)?;
-    let seed_att =
-        bootstrap_disk_attachment(ws.seed_image_path.clone(), VOLUME_IOTHREAD_ID, "oskit-seed", true, cpus)?;
+    let seed_cd = if ws.seed_iso_path.is_file() {
+        ws.seed_iso_path.as_path()
+    } else {
+        ws.seed_image_path.as_path()
+    };
 
+    // Attach installation media and `autounattend-seed.iso` as native CD-ROMs (`ide-cd` on
+    // `ich9-ahci` for x64, `usb-storage` on `qemu-xhci` for arm64) so WinPE reads
+    // `Autounattend.xml` driverlessly via `cdfs.sys` while `base.raw` (`virtio-blk-pci`)
+    // remains the sole `DiskDrive` (`DiskID 0`) once `viostor.sys` loads.
     let mut extra = Vec::new();
     if arch == Arch::Arm64 {
         extra.extend([
             "-device".to_string(),
-            "virtio-scsi-pci,id=instscsi".to_string(),
+            "qemu-xhci,id=instxhci".to_string(),
             "-drive".to_string(),
             format!(
                 "if=none,id=cd0,media=cdrom,readonly=on,file={}",
                 escape_qemu_path(install_iso)
             ),
             "-device".to_string(),
-            "scsi-cd,bus=instscsi.0,drive=cd0,bootindex=2".to_string(),
+            "usb-storage,bus=instxhci.0,drive=cd0,removable=on,bootindex=0".to_string(),
+            "-drive".to_string(),
+            format!(
+                "if=none,id=cdseed,media=cdrom,readonly=on,file={}",
+                escape_qemu_path(seed_cd)
+            ),
+            "-device".to_string(),
+            "usb-storage,bus=instxhci.0,drive=cdseed,removable=on".to_string(),
         ]);
         if let Some(v_iso) = virtio_iso {
             extra.extend([
@@ -1412,27 +1514,39 @@ async fn run_windows_qemu_bootstrap(
                     escape_qemu_path(v_iso)
                 ),
                 "-device".to_string(),
-                "scsi-cd,bus=instscsi.0,drive=cd1".to_string(),
+                "usb-storage,bus=instxhci.0,drive=cd1,removable=on".to_string(),
             ]);
         }
     } else {
+        // Attach directly to `q35`'s built-in ICH9 AHCI controller (`00:1f.2`, buses `ide.0..ide.5`)
+        // so both OVMF BDS and WinPE `storahci.sys` + `cdfs.sys` enumerate all CD-ROMs natively.
         extra.extend([
             "-drive".to_string(),
             format!(
-                "if=ide,index=2,media=cdrom,readonly=on,file={}",
+                "if=none,id=cd0,media=cdrom,readonly=on,file={}",
                 escape_qemu_path(install_iso)
             ),
+            "-device".to_string(),
+            "ide-cd,bus=ide.0,drive=cd0,bootindex=0".to_string(),
+            "-drive".to_string(),
+            format!(
+                "if=none,id=cdseed,media=cdrom,readonly=on,file={}",
+                escape_qemu_path(seed_cd)
+            ),
+            "-device".to_string(),
+            "ide-cd,bus=ide.1,drive=cdseed,bootindex=2".to_string(),
         ]);
         if let Some(v_iso) = virtio_iso {
             extra.extend([
                 "-drive".to_string(),
                 format!(
-                    "if=ide,index=3,media=cdrom,readonly=on,file={}",
+                    "if=none,id=cd1,media=cdrom,readonly=on,file={}",
                     escape_qemu_path(v_iso)
                 ),
+                "-device".to_string(),
+                "ide-cd,bus=ide.2,drive=cd1,bootindex=3".to_string(),
             ]);
         }
-        extra.extend(["-boot".to_string(), "order=dc".to_string()]);
     }
 
     let serial_log = ws.work_dir.join("serial.log");
@@ -1442,7 +1556,7 @@ async fn run_windows_qemu_bootstrap(
         .memory_mode(MemoryBackendMode::ColdRam)
         .storage(StorageLayout::Direct {
             root: Some(root_att),
-            volumes: vec![seed_att],
+            volumes: Vec::new(),
         })
         .boot(boot)
         .agent_serial(agent_ep)
@@ -1491,35 +1605,43 @@ async fn run_macos_amd64_qemu_bootstrap(
     let seed_att =
         bootstrap_disk_attachment(ws.agent_seed_path.clone(), VOLUME_IOTHREAD_ID, "oskit-seed", true, cpus)?;
 
+    let raw_sibling = base_system_dmg.with_extension("raw");
+    let (rec_file, rec_fmt) = if base_system_dmg
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("raw"))
+    {
+        (base_system_dmg.to_path_buf(), "raw")
+    } else if raw_sibling.is_file() {
+        (raw_sibling, "raw")
+    } else {
+        (base_system_dmg.to_path_buf(), "dmg")
+    };
+
     let extra = vec![
-        "-device".to_string(),
-        "ich9-ahci,id=sata".to_string(),
         "-drive".to_string(),
         format!(
-            "id=opencore,if=none,format=raw,readonly=on,file={}",
-            escape_qemu_path(&ws.opencore_esp_path)
+            "id=recovery,if=none,format={rec_fmt},readonly=on,file={}",
+            escape_qemu_path(&rec_file)
         ),
         "-device".to_string(),
-        "ide-hd,bus=sata.0,drive=opencore,bootindex=0".to_string(),
-        "-drive".to_string(),
-        format!(
-            "id=recovery,if=none,format=dmg,readonly=on,file={}",
-            escape_qemu_path(base_system_dmg)
-        ),
+        "virtio-blk-pci,drive=recovery,bootindex=2".to_string(),
+        "-netdev".to_string(),
+        "user,id=instnet".to_string(),
         "-device".to_string(),
-        "ide-hd,bus=sata.1,drive=recovery".to_string(),
+        "virtio-net-pci,netdev=instnet".to_string(),
     ];
 
     let serial_log = ws.work_dir.join("serial.log");
     let stderr_log = ws.work_dir.join("stderr.log");
     let agent_ep = bootstrap_agent_endpoint(&ws.work_dir)?;
-    let args = QemuCommandBuilder::new(plan, cpus, memory_mib)
+    let mut args = QemuCommandBuilder::new(plan, cpus, memory_mib)
         .memory_mode(MemoryBackendMode::ColdRam)
         .storage(StorageLayout::Direct {
             root: Some(root_att),
             volumes: vec![seed_att],
         })
         .boot(boot)
+        .opencore_esp(Some(ws.opencore_esp_path.clone()))
         .agent_serial(agent_ep)
         .serial_console(SerialConsole::File(serial_log))
         .share_dir(runtime.share_dir.clone())
@@ -1527,6 +1649,12 @@ async fn run_macos_amd64_qemu_bootstrap(
         .extra_args(extra)
         .build()
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    // Remove `-nic none` emitted when `networks` is empty since we attached `-netdev user,id=instnet`.
+    if let Some(pos) = args.iter().position(|a| a == "-nic") {
+        if pos + 1 < args.len() && args[pos + 1] == "none" {
+            args.drain(pos..=pos + 1);
+        }
+    }
 
     run_qemu_bootstrap_until_exit(
         &qemu_bin,

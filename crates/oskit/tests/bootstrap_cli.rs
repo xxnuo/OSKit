@@ -87,11 +87,13 @@ fn cli_bootstrap_windows_amd64_and_arm64_prepare_only_seed_disks() {
 
         let embedded_agent =
             read_fat32_file(&ws.seed_image_path, "oskit-agent.exe").expect("read embedded agent");
-        let expected_agent = fs::read(
-            ws_root
-                .join(".tmp/agents")
-                .join(format!("oskit-agent-windows-{arch}.exe")),
-        )
+        let agent_name = format!("oskit-agent-windows-{arch}.exe");
+        let agent_src = ws_root.join(".tmp/runtime/agents").join(&agent_name);
+        let expected_agent = fs::read(if agent_src.is_file() {
+            agent_src
+        } else {
+            ws_root.join(".tmp/agents").join(&agent_name)
+        })
         .expect("read source windows agent");
         assert_eq!(embedded_agent.len(), expected_agent.len());
         assert_eq!(sha256_hex(&embedded_agent), sha256_hex(&expected_agent));
@@ -169,8 +171,13 @@ fn cli_bootstrap_macos_amd64_and_arm64_prepare_only_seed_disks() {
 
         let embedded_agent =
             read_fat32_file(&ws.agent_seed_path, "oskit-agent").expect("read darwin-amd64 agent");
-        let expected_agent =
-            fs::read(ws_root.join(".tmp/agents/oskit-agent-darwin-amd64")).unwrap();
+        let darwin_amd64_src = ws_root.join(".tmp/runtime/agents/oskit-agent-darwin-amd64");
+        let expected_agent = fs::read(if darwin_amd64_src.is_file() {
+            darwin_amd64_src
+        } else {
+            ws_root.join(".tmp/agents/oskit-agent-darwin-amd64")
+        })
+        .unwrap();
         assert_eq!(embedded_agent.len(), expected_agent.len());
         assert_eq!(sha256_hex(&embedded_agent), sha256_hex(&expected_agent));
 
@@ -221,8 +228,13 @@ fn cli_bootstrap_macos_amd64_and_arm64_prepare_only_seed_disks() {
 
         let embedded_agent =
             read_fat32_file(&ws.agent_seed_path, "oskit-agent").expect("read darwin-arm64 agent");
-        let expected_agent =
-            fs::read(ws_root.join(".tmp/agents/oskit-agent-darwin-arm64")).unwrap();
+        let darwin_arm64_src = ws_root.join(".tmp/runtime/agents/oskit-agent-darwin-arm64");
+        let expected_agent = fs::read(if darwin_arm64_src.is_file() {
+            darwin_arm64_src
+        } else {
+            ws_root.join(".tmp/agents/oskit-agent-darwin-arm64")
+        })
+        .unwrap();
         assert_eq!(embedded_agent.len(), expected_agent.len());
         assert_eq!(sha256_hex(&embedded_agent), sha256_hex(&expected_agent));
 

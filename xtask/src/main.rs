@@ -1104,8 +1104,8 @@ exec /usr/local/bin/oskit-agent
 fn find_default_agent(root: &Path, arch: BaseArch) -> Result<PathBuf> {
     let fname = arch.agent_filename();
     let candidates = [
-        root.join(".tmp/agents").join(fname),
         root.join(".tmp/runtime/agents").join(fname),
+        root.join(".tmp/agents").join(fname),
     ];
     for c in candidates {
         if c.is_file() {
@@ -1113,7 +1113,7 @@ fn find_default_agent(root: &Path, arch: BaseArch) -> Result<PathBuf> {
         }
     }
     bail!(
-        "{fname} not found (checked .tmp/agents and .tmp/runtime/agents); pass --agent or run cargo xtask build-agents"
+        "{fname} not found (checked .tmp/runtime/agents and .tmp/agents); pass --agent or run cargo xtask build-agents"
     )
 }
 
@@ -1580,11 +1580,11 @@ fn cmd_dist(
         &mut files,
     )?;
 
-    // 2. Archive 6-platform oskit-agent binaries (.tmp/agents)
-    let agents_src = if root.join(".tmp/agents").is_dir() {
-        root.join(".tmp/agents")
-    } else {
+    // 2. Archive 6-platform oskit-agent binaries (.tmp/runtime/agents)
+    let agents_src = if linux_rt_dir.join("agents").is_dir() {
         linux_rt_dir.join("agents")
+    } else {
+        root.join(".tmp/agents")
     };
     let mut agent_entries: Vec<PathBuf> = fs::read_dir(&agents_src)
         .with_context(|| format!("readdir {}", agents_src.display()))?

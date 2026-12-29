@@ -11,10 +11,11 @@ use oskit_image::{
     FAT32_MIN_CLUSTERS, FatSeedOptions, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE, GPT_SIGNATURE,
     ImageError, MacRecoveryClient, MacosAmd64BootstrapOpts, MacosArm64BootstrapOpts, OpenCoreOpts,
     PartitionScheme, SECTOR_SIZE, SeedEntry, WindowsBootstrapOpts, build_fat32_seed_image,
-    crc32_ieee, find_recovery_preset, generate_macos_agent_launchdaemon_plist,
-    generate_opencore_config_plist, inspect_fat32_bpb, list_fat32_dir,
-    prepare_macos_amd64_bootstrap, prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
-    read_fat32_file, read_gpt_header, sparse_allocated_bytes, verify_apple_chunklist,
+    crc32_ieee, extract_and_patch_headless_recovery_dmg, find_recovery_preset,
+    generate_macos_agent_launchdaemon_plist, generate_opencore_config_plist, inspect_fat32_bpb,
+    list_fat32_dir, prepare_macos_amd64_bootstrap, prepare_macos_arm64_bootstrap,
+    prepare_windows_bootstrap, read_fat32_file, read_gpt_header, sparse_allocated_bytes,
+    verify_apple_chunklist,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -533,6 +534,24 @@ fn windows_bootstrap_amd64_and_arm64_generate_valid_seed_disks() {
             read_fat32_file(&ws.seed_image_path, "oskit-agent.exe").unwrap(),
             agent_bytes
         );
+
+        // Verify ISO9660 + Joliet Level 3 `autounattend-seed.iso` for driverless WinPE `cdfs.sys`.
+        let iso_bytes = fs::read(&ws.seed_iso_path).expect("read autounattend-seed.iso");
+        assert_eq!(&iso_bytes[16 * 2048..16 * 2048 + 6], b"\x01CD001");
+        assert_eq!(&iso_bytes[17 * 2048..17 * 2048 + 6], b"\x02CD001");
+        assert_eq!(&iso_bytes[17 * 2048 + 88..17 * 2048 + 91], b"%/E");
+        assert!(
+            iso_bytes
+                .windows(xml.as_bytes().len())
+                .any(|w| w == xml.as_bytes()),
+            "Autounattend.xml payload missing inside autounattend-seed.iso"
+        );
+        assert!(
+            iso_bytes
+                .windows(agent_bytes.len())
+                .any(|w| w == agent_bytes),
+            "oskit-agent.exe payload missing inside autounattend-seed.iso"
+        );
     }
 }
 
@@ -582,12 +601,23 @@ fn macos_amd64_and_arm64_bootstrap_generate_opencore_esp_and_agent_seed() {
     .unwrap();
     assert_well_formed_xml_subset(&config_plist);
     assert!(config_plist.contains("Lilu.kext"));
-    assert!(config_plist.contains("npci=0x2000"));
+    assert!(config_plist.contains("vmhState=enabled"));
+    assert!(!config_plist.contains("npci=0x2000"));
     assert!(config_plist.contains("serial=3"));
     assert_eq!(
         read_fat32_file(&amd64_ws.opencore_esp_path, "EFI/BOOT/BOOTx64.efi").unwrap(),
         b"BOOTX64"
     );
+    assert_eq!(
+        read_fat32_file(&amd64_ws.opencore_esp_path, "EFI/OSKIT/oskit-agent").unwrap(),
+        agent_bytes
+    );
+    let esp_run_sh = String::from_utf8(
+        read_fat32_file(&amd64_ws.opencore_esp_path, "EFI/OSKIT/run.sh").unwrap(),
+    )
+    .unwrap();
+    assert!(esp_run_sh.contains("net.vsock.recvspace=262144"));
+    assert!(esp_run_sh.contains("exec /tmp/oskit-agent"));
 
     let daemon_plist = String::from_utf8(
         read_fat32_file(
@@ -620,5 +650,110 @@ fn macos_amd64_and_arm64_bootstrap_generate_opencore_esp_and_agent_seed() {
     assert_eq!(
         read_fat32_file(&arm64_ws.agent_seed_path, "oskit-agent").unwrap(),
         agent_bytes
+    );
+}
+
+#[test]
+fn udif_headless_recovery_dmg_extracts_and_patches_sequoia_without_mutating_dmg() {
+    use base64::Engine;
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+
+    let dir = TestTempDir::new("udif-headless");
+    let dmg_path = dir.path().join("BaseSystem.dmg");
+    let out_raw = dir.path().join("base.raw");
+
+    // Sector 0..4 (2048B) raw run with launchd recoveryosd plist; sector 8..12 (2048B) zlib run with Sequoia rc.cdrom.sh.
+    let mut run0 = vec![0u8; 2048];
+    let plist_snip = b"<array><string>/usr/libexec/recoveryosd</string></array>";
+    run0[64..64 + plist_snip.len()].copy_from_slice(plist_snip);
+
+    let mut run1_plain = vec![0u8; 2048];
+    let mut sequoia_rc = Vec::new();
+    sequoia_rc.extend_from_slice(b"#!/bin/sh\n# rc.cdrom -- Arguments: boot_mode\n");
+    sequoia_rc.resize(476, b'#');
+    sequoia_rc.push(b'\n');
+    sequoia_rc.extend_from_slice(b"/usr/libexec/bs-early-tasks \"$1\"\n");
+    assert_eq!(sequoia_rc.len(), 510);
+    run1_plain[128..128 + sequoia_rc.len()].copy_from_slice(&sequoia_rc);
+
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+    z.write_all(&run1_plain).unwrap();
+    let run1_zlib = z.finish().unwrap();
+
+    let mut data_fork = Vec::new();
+    data_fork.extend_from_slice(&run0);
+    let run1_off = data_fork.len() as u64;
+    data_fork.extend_from_slice(&run1_zlib);
+
+    // Build `mish` table (204B header + 3 x 40B runs: UDRW, UDZO, UDIF_LAST).
+    let mut mish = vec![0u8; 204 + 3 * 40];
+    mish[0..4].copy_from_slice(b"mish");
+    mish[4..8].copy_from_slice(&1u32.to_be_bytes());
+    mish[16..24].copy_from_slice(&16u64.to_be_bytes()); // sector count
+    mish[200..204].copy_from_slice(&3u32.to_be_bytes());
+
+    let put_run = |buf: &mut [u8], idx: usize, rtype: u32, sec: u64, secs: u64, off: u64, len: u64| {
+        let e = 204 + idx * 40;
+        buf[e..e + 4].copy_from_slice(&rtype.to_be_bytes());
+        buf[e + 8..e + 16].copy_from_slice(&sec.to_be_bytes());
+        buf[e + 16..e + 24].copy_from_slice(&secs.to_be_bytes());
+        buf[e + 24..e + 32].copy_from_slice(&off.to_be_bytes());
+        buf[e + 32..e + 40].copy_from_slice(&len.to_be_bytes());
+    };
+    put_run(&mut mish, 0, 0x0000_0001, 0, 4, 0, run0.len() as u64);
+    put_run(&mut mish, 1, 0x8000_0005, 8, 4, run1_off, run1_zlib.len() as u64);
+    put_run(&mut mish, 2, 0xFFFF_FFFF, 0, 0, 0, 0);
+
+    let mish_b64 = base64::engine::general_purpose::STANDARD.encode(&mish);
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>resource-fork</key><dict><key>blkx</key><array><dict><key>Data</key><data>{mish_b64}</data></dict></array></dict></dict></plist>"
+    );
+
+    let mut dmg_bytes = data_fork;
+    let xml_offset = dmg_bytes.len() as u64;
+    let xml_len = xml.len() as u64;
+    dmg_bytes.extend_from_slice(xml.as_bytes());
+    let mut koly = [0u8; 512];
+    koly[0..4].copy_from_slice(b"koly");
+    koly[4..8].copy_from_slice(&4u32.to_be_bytes());
+    koly[8..12].copy_from_slice(&512u32.to_be_bytes());
+    koly[216..224].copy_from_slice(&xml_offset.to_be_bytes());
+    koly[224..232].copy_from_slice(&xml_len.to_be_bytes());
+    koly[492..500].copy_from_slice(&16u64.to_be_bytes());
+    dmg_bytes.extend_from_slice(&koly);
+    let dmg_sha_before = sha256_hex(&dmg_bytes);
+    fs::write(&dmg_path, &dmg_bytes).unwrap();
+
+    let rep = extract_and_patch_headless_recovery_dmg(&dmg_path, &out_raw, None)
+        .expect("extract & patch UDIF DMG");
+    assert_eq!(rep.runs_extracted, 2);
+    assert_eq!(rep.rc_cdrom_patched, 1);
+    assert_eq!(rep.recoveryosd_patched, 1);
+    assert_eq!(rep.extracted_bytes, 16 * 512);
+    assert_eq!(sha256_hex(&fs::read(&dmg_path).unwrap()), dmg_sha_before);
+
+    let raw_bytes = fs::read(&out_raw).unwrap();
+    assert_eq!(raw_bytes.len(), 16 * 512);
+    assert!(
+        raw_bytes
+            .windows(b"<string>/private/etc/rc.cdrom.sh</string>".len())
+            .any(|w| w == b"<string>/private/etc/rc.cdrom.sh</string>")
+    );
+    assert!(
+        !raw_bytes
+            .windows(b"/usr/libexec/recoveryosd".len())
+            .any(|w| w == b"/usr/libexec/recoveryosd")
+    );
+    let patched_rc = &raw_bytes[8 * 512 + 128..8 * 512 + 128 + sequoia_rc.len()];
+    assert!(
+        patched_rc
+            .windows(b"exec /usr/libexec/bs-early-tasks \"$1\"".len())
+            .any(|w| w == b"exec /usr/libexec/bs-early-tasks \"$1\"")
+    );
+    assert!(
+        patched_rc
+            .windows(b"/tmp/oskit/run.sh".len())
+            .any(|w| w == b"/tmp/oskit/run.sh")
     );
 }

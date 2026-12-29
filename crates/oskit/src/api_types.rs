@@ -16,6 +16,10 @@ pub struct LocalImageImportRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initrd_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uefi_vars_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencore_esp_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
