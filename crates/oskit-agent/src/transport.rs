@@ -139,6 +139,25 @@ mod unix {
         }
     }
 
+    fn cmdline_uart_path() -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let content = fs::read_to_string("/proc/cmdline").ok()?;
+            for tok in content.split_whitespace() {
+                if let Some(val) = tok.strip_prefix("oskit.uart=")
+                    && !val.trim().is_empty()
+                {
+                    return Some(val.trim().to_string());
+                }
+            }
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     fn cmdline_vsock_port() -> Option<u32> {
         #[cfg(target_os = "linux")]
         {
@@ -367,8 +386,16 @@ mod unix {
         }
 
         if let Some(path) = cfg.virtio_path.as_deref() {
-            let is_uart = path.contains("cu.serial") || path.contains("ttyS");
+            let is_uart =
+                path.contains("cu.serial") || path.contains("ttyS") || path.contains("ttyAMA");
             return open_serial_device(Path::new(path), is_uart);
+        }
+
+        if let Some(uart_path) = cmdline_uart_path() {
+            let p = Path::new(&uart_path);
+            if p.exists() {
+                return open_serial_device(p, true);
+            }
         }
 
         #[cfg(target_os = "macos")]

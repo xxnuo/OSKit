@@ -30,7 +30,8 @@ use crate::snapshot::{
     SnapshotMetadata, WarmupSnapshotRequest, allocate_agent_serial_endpoint,
     allocate_qmp_endpoint, cleanup_short_instance_sockets, connect_agent_with_child_check,
     connect_qmp_with_child_check, format_failure_logs, generate_entropy_seed, now_unix_nanos,
-    resolve_effective_agent_channel, spawn_qemu_process, stage_writable_uefi_vars,
+    ensure_arm64_pflash_code, resolve_effective_agent_channel, spawn_qemu_process,
+    stage_writable_uefi_vars,
 };
 use crate::vz_macos::{AppleVzConfig, AppleVzMacDriver, VmmBackendKind};
 
@@ -890,10 +891,15 @@ impl VmManager {
     ) -> VmmResult<BootConfig> {
         match boot {
             BootConfig::Uefi { code, vars } => {
-                let resolved_code = if code.as_os_str().is_empty() {
+                let raw_code = if code.as_os_str().is_empty() {
                     self.runtime.uefi_for(arch)?.code.clone()
                 } else {
                     code.clone()
+                };
+                let resolved_code = if arch == crate::platform::Arch::Arm64 {
+                    ensure_arm64_pflash_code(&raw_code, instance_dir)?
+                } else {
+                    raw_code
                 };
                 let preferred_tmpl = (!vars.as_os_str().is_empty() && vars.is_file())
                     .then_some(vars.clone())
@@ -906,6 +912,7 @@ impl VmManager {
                 let vars_path = if !instance_dir.as_os_str().is_empty() {
                     let dst = instance_dir.join("uefi_vars.fd");
                     stage_writable_uefi_vars(
+                        arch,
                         preferred_tmpl.as_deref(),
                         self.runtime.share_dir.as_deref(),
                         &dst,

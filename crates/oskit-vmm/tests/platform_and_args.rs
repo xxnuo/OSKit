@@ -563,3 +563,99 @@ fn linux_x64_host_tri_guest_calibrations_and_driverless_fallbacks() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn linux_arm64_host_multi_guest_calibrations_and_pflash_padding() {
+    let dir = test_tmp_dir("linux-arm64-multi-guest");
+    let root_disk = sample_disk(dir.join("instance.raw"), ROOT_IOTHREAD_ID, ROOT_DISK_SERIAL);
+
+    // 1. Native Linux arm64 on Linux ARM64 KVM (`virt,accel=kvm,gic-version=3` + `-cpu host` + `ttyAMA0`).
+    let lin_arm_plan =
+        AccelPlan::resolve(HostPlatform::LinuxArm64, GuestPlatform::LinuxArm64).unwrap();
+    assert_eq!(lin_arm_plan.backend, AccelBackend::Kvm);
+    assert_eq!(lin_arm_plan.cpu_arg, "host");
+    let lin_arm_args = QemuCommandBuilder::new(lin_arm_plan, 4, 2048)
+        .boot(BootConfig::linux_direct_default(
+            Arch::Arm64,
+            dir.join("vmlinuz"),
+            None,
+        ))
+        .build()
+        .unwrap()
+        .join(" ");
+    assert!(lin_arm_args.contains("-M virt,accel=kvm,gic-version=3"));
+    assert!(lin_arm_args.contains("-cpu host"));
+    assert!(lin_arm_args.contains("console=ttyAMA0"));
+    assert!(!lin_arm_args.contains("qboot.rom"));
+
+    // 2. Native Windows arm64 on Linux ARM64 KVM with driverless overrides:
+    //    `ColdDiskBus::Ahci` maps cleanly to `nvme` (no ICH9 on ARM `virt`),
+    //    `AgentTransportKind::IsaSerial` emits second `-serial chardev:agent0` (PL011 UART1 / ACPI COM2),
+    //    and no x86 Hyper-V `hv_*` flags or `isa-serial` devices are emitted.
+    let win_arm_plan =
+        AccelPlan::resolve(HostPlatform::LinuxArm64, GuestPlatform::WindowsArm64).unwrap();
+    assert_eq!(win_arm_plan.backend, AccelBackend::Kvm);
+    assert!(!win_arm_plan.cpu_arg.contains("hv_"));
+    let net = NetBackendAttachment::StreamUnix {
+        socket_path: dir.join("net.sock"),
+        mac: [0x02, 0x4F, 0x53, 0xAA, 0x64, 0x01],
+        mtu: 1500,
+    };
+    let win_arm_vec = QemuCommandBuilder::new(win_arm_plan, 4, 4096)
+        .storage(StorageLayout::Direct {
+            root: Some(root_disk),
+            volumes: Vec::new(),
+        })
+        .cold_disk_bus(ColdDiskBus::Ahci)
+        .nic_model(NicModel::E1000e)
+        .add_network(net)
+        .agent_serial(AgentSerialEndpoint::UnixSocket(dir.join("agent.sock")))
+        .agent_transport(AgentTransportKind::IsaSerial)
+        .build()
+        .unwrap();
+    let win_arm_joined = win_arm_vec.join(" ");
+    assert!(win_arm_joined.contains("-M virt,accel=kvm,gic-version=3"));
+    assert_eq!(win_arm_vec.iter().filter(|a| a.as_str() == "ramfb").count(), 1);
+    assert!(win_arm_joined.contains(&format!(
+        "nvme,drive=drive-root,serial={ROOT_DISK_SERIAL},bootindex=1"
+    )));
+    assert!(!win_arm_joined.contains("ich9-ahci"));
+    assert!(!win_arm_joined.contains("ide-hd"));
+    assert!(!win_arm_joined.contains("isa-serial"));
+    assert!(win_arm_joined.contains("e1000e,netdev=net0,mac=02:4f:53:aa:64:01"));
+    assert!(win_arm_joined.contains("-serial null -chardev"));
+    assert!(win_arm_joined.contains("-serial chardev:agent0"));
+
+    // 3. Cross-arch Linux amd64 on Linux ARM64 host via MTTCG (`q35` + `tcg,thread=multi,tb-size=1024`).
+    let cross_x64_plan =
+        AccelPlan::resolve(HostPlatform::LinuxArm64, GuestPlatform::LinuxAmd64).unwrap();
+    assert_eq!(
+        cross_x64_plan.backend,
+        AccelBackend::Mttcg {
+            tb_size_mib: DEFAULT_MTTCG_TB_SIZE_MIB
+        }
+    );
+    let cross_x64_joined = QemuCommandBuilder::new(cross_x64_plan, 2, 1024)
+        .build()
+        .unwrap()
+        .join(" ");
+    assert!(cross_x64_joined.contains("-M q35,kernel-irqchip=split"));
+    assert!(cross_x64_joined.contains("-accel tcg,thread=multi,tb-size=1024"));
+
+    // 4. ARM64 64 MiB `pflash` code & vars padding (`ensure_arm64_pflash_code` + `stage_writable_uefi_vars`).
+    let short_code = dir.join("QEMU_EFI_2M.fd");
+    fs::write(&short_code, vec![0xAAu8; 2 * 1024 * 1024]).unwrap();
+    let padded_code = oskit_vmm::ensure_arm64_pflash_code(&short_code, &dir).unwrap();
+    assert_eq!(
+        fs::metadata(&padded_code).unwrap().len(),
+        oskit_vmm::ARM64_PFLASH_SIZE_BYTES
+    );
+    let vars_dst = dir.join("uefi_vars.fd");
+    oskit_vmm::stage_writable_uefi_vars(Arch::Arm64, None, None, &vars_dst).unwrap();
+    assert_eq!(
+        fs::metadata(&vars_dst).unwrap().len(),
+        oskit_vmm::ARM64_PFLASH_SIZE_BYTES
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

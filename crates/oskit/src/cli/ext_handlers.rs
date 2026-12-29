@@ -663,7 +663,13 @@ pub async fn cmd_snapshot(
                     let plat = format!(
                         "{}/{}",
                         s.os.unwrap_or_else(|| "linux".to_string()),
-                        s.arch.unwrap_or_else(|| "amd64".to_string())
+                        s.arch.unwrap_or_else(|| {
+                            if cfg!(target_arch = "aarch64") {
+                                "arm64".to_string()
+                            } else {
+                                "amd64".to_string()
+                            }
+                        })
                     );
                     println!(
                         "{:<18} {:<30} {:<6} {:<10} {:<12} {}",
@@ -1364,16 +1370,22 @@ fn prepare_uefi_boot(runtime: &QemuRuntimePaths, arch: Arch, work_dir: &Path) ->
     let pair = runtime
         .uefi_for(arch)
         .map_err(|e| anyhow::anyhow!("UEFI firmware unavailable for {arch:?}: {e}"))?;
+    let code_path = if arch == Arch::Arm64 {
+        oskit_vmm::ensure_arm64_pflash_code(&pair.code, work_dir)
+            .map_err(|e| anyhow::anyhow!("prepare ARM64 UEFI code {}: {e}", pair.code.display()))?
+    } else {
+        pair.code.clone()
+    };
     let vars_dst = work_dir.join("uefi_vars.fd");
-    if let Some(ref tmpl) = pair.vars_template {
-        std::fs::copy(tmpl, &vars_dst)
-            .with_context(|| format!("copy UEFI vars {} -> {}", tmpl.display(), vars_dst.display()))?;
-    } else if !vars_dst.exists() {
-        oskit_store::create_sparse_raw(&vars_dst, 540_672)
-            .map_err(|e| anyhow::anyhow!("create UEFI vars {}: {e}", vars_dst.display()))?;
-    }
+    oskit_vmm::stage_writable_uefi_vars(
+        arch,
+        pair.vars_template.as_deref(),
+        runtime.share_dir.as_deref(),
+        &vars_dst,
+    )
+    .map_err(|e| anyhow::anyhow!("stage UEFI vars {}: {e}", vars_dst.display()))?;
     Ok(BootConfig::Uefi {
-        code: pair.code.clone(),
+        code: code_path,
         vars: vars_dst,
     })
 }
@@ -1508,7 +1520,7 @@ async fn run_windows_qemu_bootstrap(
                 escape_qemu_path(seed_cd)
             ),
             "-device".to_string(),
-            "usb-storage,bus=instxhci.0,drive=cdseed,removable=on".to_string(),
+            "usb-storage,bus=instxhci.0,drive=cdseed,removable=on,bootindex=2".to_string(),
         ]);
         if let Some(v_iso) = virtio_iso {
             extra.extend([
@@ -1518,7 +1530,7 @@ async fn run_windows_qemu_bootstrap(
                     escape_qemu_path(v_iso)
                 ),
                 "-device".to_string(),
-                "usb-storage,bus=instxhci.0,drive=cd1,removable=on".to_string(),
+                "usb-storage,bus=instxhci.0,drive=cd1,removable=on,bootindex=3".to_string(),
             ]);
         }
     } else {

@@ -815,8 +815,15 @@ impl QemuCommandBuilder {
                     ));
                 }
                 AgentTransportKind::IsaSerial => {
-                    args.push("-device".to_string());
-                    args.push("isa-serial,chardev=agent0".to_string());
+                    if self.plan.effective_guest.arch() == Arch::Arm64 {
+                        // ARM `virt` has no ISA bus; a second `-serial` instantiates `VIRT_UART1`
+                        // (PL011 at 0x09040000, exposed as `/dev/ttyAMA1` in DTB and `COM2` in ACPI).
+                        args.push("-serial".to_string());
+                        args.push("chardev:agent0".to_string());
+                    } else {
+                        args.push("-device".to_string());
+                        args.push("isa-serial,chardev=agent0".to_string());
+                    }
                 }
             }
         }
@@ -1042,8 +1049,15 @@ impl QemuCommandBuilder {
 
         match &self.storage {
             StorageLayout::Direct { root, volumes } => {
-                if self.cold_disk_bus == ColdDiskBus::Ahci && (root.is_some() || !volumes.is_empty())
+                // ARM `virt` has no ICH9 southbridge; map driverless `Ahci` requests to `Nvme`.
+                let effective_bus = if self.plan.effective_guest.arch() == Arch::Arm64
+                    && self.cold_disk_bus == ColdDiskBus::Ahci
                 {
+                    ColdDiskBus::Nvme
+                } else {
+                    self.cold_disk_bus
+                };
+                if effective_bus == ColdDiskBus::Ahci && (root.is_some() || !volumes.is_empty()) {
                     args.push("-device".to_string());
                     args.push("ich9-ahci,id=ahci0".to_string());
                 }
@@ -1054,7 +1068,7 @@ impl QemuCommandBuilder {
                                        port: &mut usize|
                  -> String {
                     let boot_sfx = if boot { ",bootindex=1" } else { "" };
-                    match self.cold_disk_bus {
+                    match effective_bus {
                         ColdDiskBus::VirtioBlk => format!("{}{boot_sfx}", disk.qemu_device_arg(node)),
                         ColdDiskBus::Nvme => {
                             format!("nvme,drive={node},serial={}{boot_sfx}", disk.serial)

@@ -82,6 +82,7 @@ CONFIG_NVME_PCI=y
 # Note: VHOST_VSOCK, VHOST_USER_FS, and VIRTIO_9P have `default y` in upstream
 # Kconfig and enable automatically when host capabilities are present.
 CONFIG_VIRTIO_NET=y
+CONFIG_E1000E_PCI_EXPRESS=y
 CONFIG_VIRTIO_SERIAL=y
 CONFIG_VIRTIO_BALLOON=y
 CONFIG_VIRTIO_RNG=y

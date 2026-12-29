@@ -544,7 +544,11 @@ impl VmImageConfig {
                     }),
                     kernel_filename: Some("vmlinuz".to_string()),
                     initrd_filename: Some("initramfs".to_string()),
-                    cmdline: Some("console=ttyS0 root=/dev/vda rw quiet".to_string()),
+                    cmdline: Some(if architecture == "arm64" {
+                        "console=ttyAMA0 root=/dev/vda rw quiet".to_string()
+                    } else {
+                        "console=ttyS0 root=/dev/vda rw quiet".to_string()
+                    }),
                     hyperv_enlightenments: false,
                     disk_bus: default_disk_bus(),
                 },

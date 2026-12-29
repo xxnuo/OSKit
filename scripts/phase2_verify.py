@@ -26,6 +26,7 @@ import http.client
 import json
 import os
 import pathlib
+import platform
 import re
 import secrets
 import shutil
@@ -47,6 +48,20 @@ DEFAULT_WORK_DIR = REPO_ROOT / ".tmp" / "p2-bench"
 DEFAULT_AMD64_DIR = REPO_ROOT / ".tmp" / "base-linux-amd64"
 DEFAULT_ARM64_DIR = REPO_ROOT / ".tmp" / "base-linux-arm64"
 REGISTRY_SCRIPT = pathlib.Path(__file__).resolve().parent / "local_oci_registry.py"
+HOST_IS_ARM64 = platform.machine().lower() in ("aarch64", "arm64")
+HOST_OCI_ARCH = "arm64" if HOST_IS_ARM64 else "amd64"
+HOST_RK_ARCH_LABEL = "arm64" if HOST_IS_ARM64 else "x64"
+
+
+def native_base_spec(args: argparse.Namespace) -> tuple[str, pathlib.Path, str]:
+    if HOST_IS_ARM64:
+        tag = (
+            "oskit/p2-linux-base:arm64"
+            if args.amd64_image == "oskit/p2-linux-base:amd64"
+            else args.amd64_image
+        )
+        return "arm64", args.arm64_dir, tag
+    return "amd64", args.amd64_dir, args.amd64_image
 
 ALL_SUITES = ("kernel", "fuse", "multiarch", "fleet_dashboard")
 
@@ -323,8 +338,8 @@ def suite_kernel(
     env: dict[str, str],
     oskit_bin: pathlib.Path,
 ) -> tuple[SuiteResult, str]:
-    tag = args.amd64_image
-    import_base_image(oskit_bin, env, tag, args.amd64_dir, "amd64")
+    native_arch, native_dir, tag = native_base_spec(args)
+    import_base_image(oskit_bin, env, tag, native_dir, native_arch)
 
     log(f"[kernel] cold boot probe on {tag}")
     cold_cmd = [
@@ -556,11 +571,11 @@ def suite_fuse(
     oskit_bin: pathlib.Path,
     docker_bin: pathlib.Path,
 ) -> SuiteResult:
-    cold_tag = "oskit/p2-fuse-cold:amd64"
-    warm_tag = args.amd64_image
+    native_arch, native_dir, warm_tag = native_base_spec(args)
+    cold_tag = f"oskit/p2-fuse-cold:{native_arch}"
 
-    import_base_image(oskit_bin, env, cold_tag, args.amd64_dir, "amd64")
-    import_base_image(oskit_bin, env, warm_tag, args.amd64_dir, "amd64")
+    import_base_image(oskit_bin, env, cold_tag, native_dir, native_arch)
+    import_base_image(oskit_bin, env, warm_tag, native_dir, native_arch)
 
     cases: list[dict[str, Any]] = []
     # 1) Cold boot path (never warmed).
@@ -685,27 +700,38 @@ def suite_multiarch(
         for t in (index_tag, amd64_tag, arm64_tag):
             run_cmd([str(oskit_bin), "rmi", t], env=env, timeout=60, check=False)
 
-        # Default pull & run (expect amd64 -> x86_64).
-        _, pull_amd64_ms = run_cmd([str(oskit_bin), "pull", index_tag], env=env, timeout=300)
-        amd_run, run_amd64_ms = run_cmd([str(oskit_bin), "run", "--rm", index_tag, "uname", "-m"], env=env, timeout=90)
-        amd_arch = amd_run.stdout.strip().splitlines()[-1].strip() if amd_run.stdout.strip() else ""
-        if amd_arch != "x86_64":
-            raise VerifyError(f"default multi-arch run expected x86_64, got {amd_run.stdout!r}")
+        # Default pull & run (expect native host arch: aarch64 on arm64 host, x86_64 on amd64 host).
+        expect_default_uname = "aarch64" if HOST_IS_ARM64 else "x86_64"
+        cross_platform = "linux/amd64" if HOST_IS_ARM64 else "linux/arm64"
+        expect_cross_uname = "x86_64" if HOST_IS_ARM64 else "aarch64"
 
-        # Cross-arch pull & run (expect linux/arm64 -> aarch64 via MTTCG).
-        _, pull_arm64_ms = run_cmd(
-            [str(oskit_bin), "pull", "--platform", "linux/arm64", index_tag],
+        _, pull_native_ms = run_cmd([str(oskit_bin), "pull", index_tag], env=env, timeout=300)
+        nat_run, run_native_ms = run_cmd([str(oskit_bin), "run", "--rm", index_tag, "uname", "-m"], env=env, timeout=90)
+        nat_arch = nat_run.stdout.strip().splitlines()[-1].strip() if nat_run.stdout.strip() else ""
+        if nat_arch != expect_default_uname:
+            raise VerifyError(f"default multi-arch run expected {expect_default_uname}, got {nat_run.stdout!r}")
+
+        # Cross-arch pull & run via MTTCG.
+        _, pull_cross_ms = run_cmd(
+            [str(oskit_bin), "pull", "--platform", cross_platform, index_tag],
             env=env,
             timeout=300,
         )
-        arm_run, run_arm64_ms = run_cmd(
-            [str(oskit_bin), "run", "--rm", "--platform", "linux/arm64", index_tag, "uname", "-m"],
+        cross_run, run_cross_ms = run_cmd(
+            [str(oskit_bin), "run", "--rm", "--platform", cross_platform, index_tag, "uname", "-m"],
             env=env,
             timeout=180,
         )
-        arm_arch = arm_run.stdout.strip().splitlines()[-1].strip() if arm_run.stdout.strip() else ""
-        if arm_arch != "aarch64":
-            raise VerifyError(f"--platform linux/arm64 run expected aarch64, got {arm_run.stdout!r}")
+        cross_arch = cross_run.stdout.strip().splitlines()[-1].strip() if cross_run.stdout.strip() else ""
+        if cross_arch != expect_cross_uname:
+            raise VerifyError(f"--platform {cross_platform} run expected {expect_cross_uname}, got {cross_run.stdout!r}")
+
+        pull_amd64_ms = pull_cross_ms if HOST_IS_ARM64 else pull_native_ms
+        run_amd64_ms = run_cross_ms if HOST_IS_ARM64 else run_native_ms
+        amd_arch = cross_arch if HOST_IS_ARM64 else nat_arch
+        pull_arm64_ms = pull_native_ms if HOST_IS_ARM64 else pull_cross_ms
+        run_arm64_ms = run_native_ms if HOST_IS_ARM64 else run_cross_ms
+        arm_arch = nat_arch if HOST_IS_ARM64 else cross_arch
 
         metrics = {
             "registry": reg_host,
@@ -725,8 +751,8 @@ def suite_multiarch(
         }
         details = [
             f"index={index_tag} arches={arches} cmd=`{manifest_cmd_used}`",
-            f"default uname -m={amd_arch} ({run_amd64_ms:.0f}ms)",
-            f"linux/arm64 uname -m={arm_arch} ({run_arm64_ms:.0f}ms)",
+            f"default ({HOST_OCI_ARCH}) uname -m={nat_arch} ({run_native_ms:.0f}ms)",
+            f"{cross_platform} uname -m={cross_arch} ({run_cross_ms:.0f}ms)",
         ]
         return SuiteResult("multiarch", "PASS", metrics=metrics, details=details)
     finally:
@@ -1068,8 +1094,8 @@ def suite_fleet_dashboard(
     if runnerkit_bin is None or not runnerkit_bin.is_file():
         raise VerifyError("runnerkit binary not found; build RunnerKit or pass --runnerkit-bin")
 
-    tag = args.amd64_image
-    import_base_image(oskit_bin, env, tag, args.amd64_dir, "amd64")
+    native_arch, native_dir, tag = native_base_spec(args)
+    import_base_image(oskit_bin, env, tag, native_dir, native_arch)
     ensure_oskitd_ready(oskit_bin, env, args.oskit_endpoint)
 
     dashboard_port = pick_free_port()
@@ -1100,8 +1126,8 @@ def suite_fleet_dashboard(
             mock_gh_port=gh_port,
             image=tag,
             dashboard_port=dashboard_port,
-            pool_name="linux-amd64-hub",
-            pool_labels=["self-hosted", "linux", "x64", "p2-hub"],
+            pool_name=f"linux-{native_arch}-hub",
+            pool_labels=["self-hosted", "linux", HOST_RK_ARCH_LABEL, "p2-hub"],
             toolchain_volume=f"rk-p2-hub-tc-{os.getpid()}",
             job_marker=job_marker,
         ),
@@ -1116,8 +1142,8 @@ def suite_fleet_dashboard(
             mock_gh_port=gh_port,
             image=tag,
             dashboard_port=dashboard_port,
-            pool_name="linux-amd64-worker",
-            pool_labels=["self-hosted", "linux", "x64", "p2-worker"],
+            pool_name=f"linux-{native_arch}-worker",
+            pool_labels=["self-hosted", "linux", HOST_RK_ARCH_LABEL, "p2-worker"],
             toolchain_volume=f"rk-p2-worker-tc-{os.getpid()}",
             job_marker=job_marker,
         ),
@@ -1212,7 +1238,7 @@ def suite_fleet_dashboard(
             run_id=201,
             job_id=job_id,
             job_name="p2-fleet-kernel-job",
-            labels=["self-hosted", "linux", "x64", "p2-hub"],
+            labels=["self-hosted", "linux", HOST_RK_ARCH_LABEL, "p2-hub"],
         )
         deadline = time.monotonic() + 180.0
         job_record: dict[str, Any] | None = None

@@ -117,6 +117,9 @@ enum Commands {
         /// Linux runtime directory (defaults to .tmp/runtime)
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
+        /// Linux ARM64 runtime directory (defaults to .tmp/runtime-linux-arm64 when present)
+        #[arg(long)]
+        arm64_runtime_dir: Option<PathBuf>,
         /// Windows WHPX runtime directory (defaults to .tmp/runtime-windows)
         #[arg(long)]
         windows_runtime_dir: Option<PathBuf>,
@@ -523,12 +526,28 @@ fn cmd_collect_firmware(output: Option<PathBuf>) -> Result<()> {
     ];
 
     let mut collected = 0usize;
+    const AAVMF_PFLASH_BYTES: u64 = 64 * 1024 * 1024;
     for &(dest_name, candidates) in groups {
         let Some(src) = candidates.iter().map(Path::new).find(|p| p.is_file()) else {
+            if dest_name == "AAVMF_VARS.fd" && out_dir.join("AAVMF_CODE.fd").is_file() {
+                let dst = out_dir.join(dest_name);
+                File::create(&dst)
+                    .and_then(|f| f.set_len(AAVMF_PFLASH_BYTES))
+                    .with_context(|| format!("create 64 MiB {}", dst.display()))?;
+                set_mode(&dst, 0o644)?;
+                collected += 1;
+            }
             continue;
         };
         let dst = out_dir.join(dest_name);
         copy_file_with_mode(src, &dst, 0o644)?;
+        if dest_name.starts_with("AAVMF_") && fs::metadata(&dst)?.len() != AAVMF_PFLASH_BYTES {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&dst)
+                .and_then(|f| f.set_len(AAVMF_PFLASH_BYTES))
+                .with_context(|| format!("pad {} to 64 MiB", dst.display()))?;
+        }
         let (size_bytes, sha256) = sha256_file(&dst)?;
         println!(
             "collected {} -> {} ({} bytes, sha256:{})",
@@ -1454,6 +1473,7 @@ fn record_dist_file(
 fn cmd_dist(
     out_dir: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
+    arm64_runtime_dir: Option<PathBuf>,
     windows_runtime_dir: Option<PathBuf>,
     bin: Option<PathBuf>,
     skip_build: bool,
@@ -1462,6 +1482,8 @@ fn cmd_dist(
     let root = workspace_root();
     let out_dir = out_dir.unwrap_or_else(|| root.join(".tmp/dist"));
     let linux_rt_dir = runtime_dir.unwrap_or_else(|| root.join(".tmp/runtime"));
+    let linux_arm64_rt_dir =
+        arm64_runtime_dir.unwrap_or_else(|| root.join(".tmp/runtime-linux-arm64"));
     let win_rt_dir = windows_runtime_dir.unwrap_or_else(|| root.join(".tmp/runtime-windows"));
     let cargo_tmp = ensure_cargo_tmp_dir(&root)?;
     let target_root = env::var_os("CARGO_TARGET_DIR")
@@ -1474,16 +1496,15 @@ fn cmd_dist(
     }
     fs::create_dir_all(&out_dir).with_context(|| format!("mkdir {}", out_dir.display()))?;
 
-    // 1. Build host CLI/daemon binaries for Linux x86_64 (fast), Linux aarch64-musl (release via zigbuild),
-    //    and Windows x86_64-gnu (release).
+    // 1. Build host CLI/daemon binaries for Linux x86_64, Linux aarch64-musl, and Windows x86_64-gnu.
     let linux_x64_bin = match bin {
         Some(p) => {
             if !p.is_file() {
                 bail!("oskit binary not found: {}", p.display());
             }
-            p
+            Some(p)
         }
-        None => {
+        None if env::consts::ARCH == "x86_64" => {
             if !skip_build {
                 eprintln!("building oskit for Linux x86_64 (--profile fast)...");
                 let mut cmd = Command::new("cargo");
@@ -1493,11 +1514,15 @@ fn cmd_dist(
                 ensure_success(&mut cmd, "cargo build --profile fast -p oskit")?;
             }
             let p = target_root.join("fast/oskit");
-            if p.is_file() {
+            Some(if p.is_file() {
                 p
             } else {
                 find_oskit_bin(&root, None)?
-            }
+            })
+        }
+        None => {
+            let p = target_root.join("x86_64-unknown-linux-musl/release/oskit");
+            p.is_file().then_some(p)
         }
     };
 
@@ -1552,15 +1577,17 @@ fn cmd_dist(
     let mut files = Vec::<DistFileEntry>::new();
 
     // Archive host CLI/daemon binaries
-    record_dist_file(
-        &linux_x64_bin,
-        &out_dir.join("bin/linux-x86_64/oskit"),
-        &out_dir,
-        "oskit-bin",
-        Some("x86_64-unknown-linux-gnu"),
-        0o755,
-        &mut files,
-    )?;
+    if let Some(ref x64_bin) = linux_x64_bin {
+        record_dist_file(
+            x64_bin,
+            &out_dir.join("bin/linux-x86_64/oskit"),
+            &out_dir,
+            "oskit-bin",
+            Some("x86_64-unknown-linux-gnu"),
+            0o755,
+            &mut files,
+        )?;
+    }
     record_dist_file(
         &linux_arm64_bin,
         &out_dir.join("bin/linux-aarch64-musl/oskit"),
@@ -1673,6 +1700,17 @@ fn cmd_dist(
         eprintln!("warning: no Linux runtime files found in {}", linux_rt_dir.display());
     }
 
+    // 4b. Archive Linux ARM64 static QEMU runtime (.tmp/runtime-linux-arm64) when built
+    if linux_arm64_rt_dir.is_dir() {
+        let _ = copy_tree_recursive(
+            &linux_arm64_rt_dir,
+            &out_dir.join("runtime-linux-arm64"),
+            &out_dir,
+            "runtime-linux-arm64",
+            &mut files,
+        )?;
+    }
+
     // 5. Archive Windows WHPX QEMU runtime (.tmp/runtime-windows, exe + 15 DLLs + firmware + keymaps)
     let win_rt_count = copy_tree_recursive(
         &win_rt_dir,
@@ -1727,13 +1765,25 @@ fn cmd_dist(
             env::consts::ARCH
         );
         let archive_path = out_dir.join(format!("{bundle_name}.tar.gz"));
+        let host_bin_rel = if env::consts::ARCH == "aarch64" {
+            "bin/linux-aarch64-musl"
+        } else {
+            "bin/linux-x86_64"
+        };
+        let host_rt_rel = if env::consts::ARCH == "aarch64"
+            && out_dir.join("runtime-linux-arm64").is_dir()
+        {
+            "runtime-linux-arm64"
+        } else {
+            "runtime-linux"
+        };
         ensure_success(
             Command::new("tar")
                 .args(["-czf"])
                 .arg(&archive_path)
                 .args(["-C"])
                 .arg(&out_dir)
-                .args(["bin/linux-x86_64", "agents", "kernels", "runtime-linux", "dist-manifest.json"]),
+                .args([host_bin_rel, "agents", "kernels", host_rt_rel, "dist-manifest.json"]),
             "tar -czf",
         )?;
         let (archive_size, archive_sha) = sha256_file(&archive_path)?;
@@ -1775,10 +1825,19 @@ fn main() -> Result<()> {
         Commands::Dist {
             out_dir,
             runtime_dir,
+            arm64_runtime_dir,
             windows_runtime_dir,
             bin,
             skip_build,
             archive,
-        } => cmd_dist(out_dir, runtime_dir, windows_runtime_dir, bin, skip_build, archive),
+        } => cmd_dist(
+            out_dir,
+            runtime_dir,
+            arm64_runtime_dir,
+            windows_runtime_dir,
+            bin,
+            skip_build,
+            archive,
+        ),
     }
 }

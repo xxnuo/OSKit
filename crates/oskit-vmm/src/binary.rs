@@ -135,6 +135,9 @@ impl QemuRuntimePaths {
                 d.join("bios-256k.bin").is_file()
                     || d.join("kvmvapic.bin").is_file()
                     || d.join("efi-virtio.rom").is_file()
+                    || d.join("AAVMF_CODE.fd").is_file()
+                    || d.join("edk2-aarch64-code.fd").is_file()
+                    || d.join("keymaps").join("en-us").is_file()
             })
         } else {
             None
@@ -385,7 +388,7 @@ fn discover_uefi_pair(
             ("QEMU_EFI.fd", &["QEMU_VARS.fd", "AAVMF_VARS.fd"]),
             (
                 "edk2-aarch64-code.fd",
-                &["edk2-arm-vars.fd", "AAVMF_VARS.fd"],
+                &["edk2-aarch64-vars.fd", "edk2-arm-vars.fd", "AAVMF_VARS.fd"],
             ),
         ],
     };

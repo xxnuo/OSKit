@@ -38,10 +38,11 @@ pub use platform::{
 };
 pub use qmp::{QmpClient, QmpError, QmpEvent, QmpStatus, QmpVersion};
 pub use snapshot::{
-    AttachedVolumeSpec, RAM_BIN_FILENAME, RestoreSnapshotRequest, RestoreTimings,
-    RestoredVmBundle, SNAPSHOT_DEVICE_LAYOUT_REV, SNAPSHOT_META_FILENAME, SnapshotArtifacts,
-    SnapshotBootRecord, SnapshotError, SnapshotKey, SnapshotManager, SnapshotMetadata,
-    UEFI_VARS_FILENAME, VMSTATE_BIN_FILENAME, WarmupSnapshotRequest, generate_entropy_seed,
+    ARM64_PFLASH_SIZE_BYTES, AttachedVolumeSpec, RAM_BIN_FILENAME, RestoreSnapshotRequest,
+    RestoreTimings, RestoredVmBundle, SNAPSHOT_DEVICE_LAYOUT_REV, SNAPSHOT_META_FILENAME,
+    SnapshotArtifacts, SnapshotBootRecord, SnapshotError, SnapshotKey, SnapshotManager,
+    SnapshotMetadata, UEFI_VARS_FILENAME, VMSTATE_BIN_FILENAME, WarmupSnapshotRequest,
+    ensure_arm64_pflash_code, generate_entropy_seed, stage_writable_uefi_vars,
     validate_snapshot_dir,
 };
 pub use vm::{

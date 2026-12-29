@@ -445,6 +445,7 @@ impl SnapshotManager {
 
         // Stage writable UEFI vars copy when booting via UEFI.
         let (effective_boot, boot_record, staged_vars_path) = prepare_boot_for_run(
+            req.plan.effective_guest.arch(),
             &req.boot,
             req.opencore_esp.as_deref(),
             req.share_dir.as_deref(),
@@ -658,6 +659,7 @@ impl SnapshotManager {
         let disk_clone_ms = t_clone.elapsed().as_millis() as u64;
 
         let (boot, recorded_oc_esp) = reconstruct_boot_for_restore(
+            meta.key.guest_platform.arch(),
             &meta.boot_record,
             &artifacts,
             req.share_dir.as_deref(),
@@ -1282,7 +1284,34 @@ fn read_tail(path: &Path, max_bytes: usize) -> String {
     String::from_utf8_lossy(slice).trim().to_string()
 }
 
-pub(crate) fn stage_writable_uefi_vars(
+/// Required `pflash` image size (`64 MiB`) for each flash unit (`pflash0`, `pflash1`) on ARM `virt`.
+pub const ARM64_PFLASH_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Ensures an ARM64 UEFI `pflash0` code image is padded to [`ARM64_PFLASH_SIZE_BYTES`] (`64 MiB`)
+/// when a distro firmware blob (such as 2 MiB `QEMU_EFI.fd`) is smaller than `virt.flash0`.
+pub fn ensure_arm64_pflash_code(code: &Path, work_dir: &Path) -> VmmResult<PathBuf> {
+    let len = fs::metadata(code)
+        .map_err(|e| VmmError::io_path(code, e))?
+        .len();
+    if len == ARM64_PFLASH_SIZE_BYTES || work_dir.as_os_str().is_empty() {
+        return Ok(code.to_path_buf());
+    }
+    let staged = work_dir.join("uefi_code.fd");
+    if code != staged {
+        let _ = unseal_writable(&staged);
+        fs::copy(code, &staged).map_err(|e| VmmError::io_path(&staged, e))?;
+    }
+    let _ = unseal_writable(&staged);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&staged)
+        .and_then(|f| f.set_len(ARM64_PFLASH_SIZE_BYTES))
+        .map_err(|e| VmmError::io_path(&staged, e))?;
+    Ok(staged)
+}
+
+pub fn stage_writable_uefi_vars(
+    arch: crate::platform::Arch,
     preferred_template: Option<&Path>,
     share_dir: Option<&Path>,
     dst: &Path,
@@ -1291,29 +1320,59 @@ pub(crate) fn stage_writable_uefi_vars(
     if let Some(p) = preferred_template.filter(|p| p.is_file()) {
         candidates.push(p.to_path_buf());
     }
-    if let Some(sd) = share_dir {
-        for rel in [
-            "OVMF_VARS.fd",
-            "OVMF_VARS.4m.fd",
-            "firmware/OVMF_VARS.4m.fd",
-            "firmware/OVMF_VARS.fd",
-            "edk2-i386-vars.fd",
-        ] {
-            let c = sd.join(rel);
-            if c.is_file() {
-                candidates.push(c);
+    match arch {
+        crate::platform::Arch::Amd64 => {
+            if let Some(sd) = share_dir {
+                for rel in [
+                    "OVMF_VARS.fd",
+                    "OVMF_VARS.4m.fd",
+                    "firmware/OVMF_VARS.4m.fd",
+                    "firmware/OVMF_VARS.fd",
+                    "edk2-i386-vars.fd",
+                ] {
+                    let c = sd.join(rel);
+                    if c.is_file() {
+                        candidates.push(c);
+                    }
+                }
+            }
+            for sys in [
+                "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+                "/usr/share/OVMF/OVMF_VARS_4M.fd",
+                "/usr/share/OVMF/OVMF_VARS.fd",
+                "/usr/share/edk2-ovmf/x64/OVMF_VARS.fd",
+            ] {
+                let p = Path::new(sys);
+                if p.is_file() {
+                    candidates.push(p.to_path_buf());
+                }
             }
         }
-    }
-    for sys in [
-        "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
-        "/usr/share/OVMF/OVMF_VARS_4M.fd",
-        "/usr/share/OVMF/OVMF_VARS.fd",
-        "/usr/share/edk2-ovmf/x64/OVMF_VARS.fd",
-    ] {
-        let p = Path::new(sys);
-        if p.is_file() {
-            candidates.push(p.to_path_buf());
+        crate::platform::Arch::Arm64 => {
+            if let Some(sd) = share_dir {
+                for rel in [
+                    "AAVMF_VARS.fd",
+                    "QEMU_VARS.fd",
+                    "firmware/AAVMF_VARS.fd",
+                    "edk2-aarch64-vars.fd",
+                    "edk2-arm-vars.fd",
+                ] {
+                    let c = sd.join(rel);
+                    if c.is_file() {
+                        candidates.push(c);
+                    }
+                }
+            }
+            for sys in [
+                "/usr/share/AAVMF/AAVMF_VARS.fd",
+                "/usr/share/edk2/aarch64/QEMU_VARS.fd",
+                "/usr/share/edk2/aarch64/AAVMF_VARS.fd",
+            ] {
+                let p = Path::new(sys);
+                if p.is_file() {
+                    candidates.push(p.to_path_buf());
+                }
+            }
         }
     }
     if let Some(src) = candidates.first() {
@@ -1321,13 +1380,30 @@ pub(crate) fn stage_writable_uefi_vars(
             fs::copy(src, dst).map_err(|e| VmmError::io_path(dst, e))?;
         }
         let _ = unseal_writable(dst);
+        if arch == crate::platform::Arch::Arm64 {
+            let cur_len = fs::metadata(dst)
+                .map_err(|e| VmmError::io_path(dst, e))?
+                .len();
+            if cur_len != ARM64_PFLASH_SIZE_BYTES {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(dst)
+                    .and_then(|f| f.set_len(ARM64_PFLASH_SIZE_BYTES))
+                    .map_err(|e| VmmError::io_path(dst, e))?;
+            }
+        }
     } else {
-        create_sparse_raw(dst, 540_672)?;
+        let fallback_bytes = match arch {
+            crate::platform::Arch::Amd64 => 540_672,
+            crate::platform::Arch::Arm64 => ARM64_PFLASH_SIZE_BYTES,
+        };
+        create_sparse_raw(dst, fallback_bytes)?;
     }
     Ok(())
 }
 
 fn prepare_boot_for_run(
+    arch: crate::platform::Arch,
     boot: &BootConfig,
     opencore_esp: Option<&Path>,
     share_dir: Option<&Path>,
@@ -1349,12 +1425,17 @@ fn prepare_boot_for_run(
             None,
         )),
         BootConfig::Uefi { code, vars } => {
+            let effective_code = if arch == crate::platform::Arch::Arm64 {
+                ensure_arm64_pflash_code(code, run_dir)?
+            } else {
+                code.clone()
+            };
             let instance_vars = run_dir.join(UEFI_VARS_FILENAME);
             let preferred = (!vars.as_os_str().is_empty() && vars.is_file()).then_some(vars.as_path());
-            stage_writable_uefi_vars(preferred, share_dir, &instance_vars)?;
+            stage_writable_uefi_vars(arch, preferred, share_dir, &instance_vars)?;
             Ok((
                 BootConfig::Uefi {
-                    code: code.clone(),
+                    code: effective_code,
                     vars: instance_vars.clone(),
                 },
                 SnapshotBootRecord::Uefi {
@@ -1369,6 +1450,7 @@ fn prepare_boot_for_run(
 }
 
 fn reconstruct_boot_for_restore(
+    arch: crate::platform::Arch,
     record: &SnapshotBootRecord,
     artifacts: &SnapshotArtifacts,
     share_dir: Option<&Path>,
@@ -1393,13 +1475,18 @@ fn reconstruct_boot_for_restore(
             has_vars,
             opencore_esp,
         } => {
+            let effective_code = if arch == crate::platform::Arch::Arm64 {
+                ensure_arm64_pflash_code(code, instance_dir)?
+            } else {
+                code.clone()
+            };
             let instance_vars = instance_dir.join(UEFI_VARS_FILENAME);
             let preferred = (*has_vars && artifacts.uefi_vars.is_file())
                 .then_some(artifacts.uefi_vars.as_path());
-            stage_writable_uefi_vars(preferred, share_dir, &instance_vars)?;
+            stage_writable_uefi_vars(arch, preferred, share_dir, &instance_vars)?;
             Ok((
                 BootConfig::Uefi {
-                    code: code.clone(),
+                    code: effective_code,
                     vars: instance_vars,
                 },
                 opencore_esp.clone(),

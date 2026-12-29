@@ -25,6 +25,7 @@ import http.client
 import json
 import os
 import pathlib
+import platform
 import secrets
 import shutil
 import signal
@@ -42,6 +43,10 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = REPO_ROOT.parent
 DEFAULT_WORK_DIR = REPO_ROOT / ".tmp" / "e2e-bench"
 REGISTRY_SCRIPT = pathlib.Path(__file__).resolve().parent / "local_oci_registry.py"
+HOST_IS_ARM64 = platform.machine().lower() in ("aarch64", "arm64")
+HOST_OCI_ARCH = "arm64" if HOST_IS_ARM64 else "amd64"
+HOST_RK_ARCH_LABEL = "arm64" if HOST_IS_ARM64 else "x64"
+DEFAULT_BASE_DIR = REPO_ROOT / ".tmp" / f"base-linux-{HOST_OCI_ARCH}"
 
 ALL_SUITES = ("boot", "fio", "docker", "oci", "runnerkit")
 
@@ -1054,10 +1059,10 @@ def generate_runnerkit_config(
         'token_env = "RUNNERKIT_TOKEN"\n'
         "\n"
         "[[pools]]\n"
-        'name = "linux-x64-bench"\n'
+        f'name = "linux-{HOST_RK_ARCH_LABEL}-bench"\n'
         'platform = "linux"\n'
         f'image = "{image}"\n'
-        'labels = ["self-hosted", "linux", "x64"]\n'
+        f'labels = ["self-hosted", "linux", "{HOST_RK_ARCH_LABEL}"]\n'
         f"cpus = {cpus}\n"
         f"memory_mib = {memory_mib}\n"
         "max_concurrency = 1\n"
@@ -1115,7 +1120,7 @@ def suite_runnerkit(
     rk_cfg = rk_home / "config.toml"
     node_name = f"oskit-bench-{os.getpid()}"
 
-    gh_state = MockGitHubState("oskit-bench/ci-test", ["self-hosted", "linux", "x64"])
+    gh_state = MockGitHubState("oskit-bench/ci-test", ["self-hosted", "linux", HOST_RK_ARCH_LABEL])
     gh_srv, gh_port, gh_thread = start_mock_github_server(gh_state)
 
     rk_cfg.write_text(
@@ -1240,8 +1245,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--docker-bin", type=pathlib.Path, default=pathlib.Path("/usr/bin/docker"))
     parser.add_argument("--work-dir", type=pathlib.Path, default=DEFAULT_WORK_DIR)
     parser.add_argument("--base-image", default="oskit/linux-base:24.04", help="Base Linux OSKit VM image reference for guest suites")
-    parser.add_argument("--import-disk", type=pathlib.Path, default=REPO_ROOT / ".tmp" / "base-linux-amd64" / "base.raw", help="Optional local base.raw to import into isolated OSKIT_HOME")
-    parser.add_argument("--import-kernel", type=pathlib.Path, default=REPO_ROOT / ".tmp" / "base-linux-amd64" / "vmlinuz", help="Optional local vmlinuz to import into isolated OSKIT_HOME")
+    parser.add_argument("--import-disk", type=pathlib.Path, default=DEFAULT_BASE_DIR / "base.raw", help="Optional local base.raw to import into isolated OSKIT_HOME")
+    parser.add_argument("--import-kernel", type=pathlib.Path, default=DEFAULT_BASE_DIR / "vmlinuz", help="Optional local vmlinuz to import into isolated OSKIT_HOME")
     parser.add_argument("--oskit-endpoint", default=None, help="Optional oskitd endpoint (e.g. unix:///path/oskit.sock)")
     parser.add_argument("--suites", default="all", help="Comma-separated suites: all,boot,fio,docker,oci,runnerkit")
     parser.add_argument("--cold-runs", type=int, default=1)
@@ -1340,6 +1345,10 @@ def main() -> int:
             raise BenchError("oskit binary not found; build OSKit or pass --oskit-bin")
 
         if oskit_bin is not None and args.base_image and args.import_disk and args.import_disk.is_file():
+            disk_str = str(args.import_disk).lower()
+            import_arch = "arm64" if "arm64" in disk_str or "aarch64" in disk_str else (
+                "amd64" if "amd64" in disk_str or "x86_64" in disk_str else HOST_OCI_ARCH
+            )
             import_cmd = [
                 str(oskit_bin),
                 "image",
@@ -1348,6 +1357,8 @@ def main() -> int:
                 args.base_image,
                 "--disk",
                 str(args.import_disk.resolve()),
+                "--arch",
+                import_arch,
             ]
             if args.import_kernel and args.import_kernel.is_file():
                 import_cmd.extend(["--kernel", str(args.import_kernel.resolve())])

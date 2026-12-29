@@ -534,7 +534,8 @@ pub enum ImageCommand {
         initrd: Option<PathBuf>,
         #[arg(long, default_value = "linux")]
         os: String,
-        #[arg(long, default_value = "amd64")]
+        #[cfg_attr(target_arch = "aarch64", arg(long, default_value = "arm64"))]
+        #[cfg_attr(not(target_arch = "aarch64"), arg(long, default_value = "amd64"))]
         arch: String,
         #[arg(long)]
         cmdline: Option<String>,
