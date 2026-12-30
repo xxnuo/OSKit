@@ -981,6 +981,25 @@ async fn tcp_stream_transport_roundtrip() {
     assert_eq!(&reply[22..28], &GATEWAY_MAC);
 
     handle.shutdown().await;
+
+    // Verify `VmAttachment` returns `rx` on clean `shutdown()` so warm->cold fallback can re-bind.
+    let (backend2, handle2) = att.serve_tcp_stream(0).await.unwrap();
+    let addr2 = match backend2 {
+        NetBackendAttachment::StreamTcp { addr, .. } => addr,
+        other => panic!("expected StreamTcp on rebind, got {other:?}"),
+    };
+    let mut client2 = tokio::net::TcpStream::connect(addr2).await.unwrap();
+    write_frame(&mut client2, &build_arp_request(att.mac(), att.ip(), DEFAULT_BRIDGE_GATEWAY))
+        .await
+        .unwrap();
+    let reply2 = tokio::time::timeout(Duration::from_secs(1), read_frame(&mut client2))
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("ARP reply after rebind");
+    assert_eq!(eth_type_and_offset(&reply2), Some((ETH_P_ARP, 14)));
+
+    handle2.shutdown().await;
     att.detach().await;
     mgr.shutdown_all().await;
 }

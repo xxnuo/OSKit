@@ -1130,7 +1130,7 @@ pub async fn cmd_image(
                         let mut opts = MacosArm64BootstrapOpts::new(&resolved_work_dir);
                         opts.disk_size_bytes = parsed_disk_bytes;
                         opts.ipsw_path = resolved_ipsw.clone();
-                        opts.agent_binary = agent_binary;
+                        opts.agent_binary = agent_binary.clone();
                         opts.recovery_preset = Some(preset);
                         let ws = prepare_macos_arm64_bootstrap(&opts)?;
 
@@ -1147,7 +1147,7 @@ pub async fn cmd_image(
                                 }
                                 if resolved_ipsw.is_none() && !prepare_only {
                                     eprintln!(
-                                        "Hint: pass `--ipsw <restore.ipsw>` or `--fetch-ipsw` on Apple Silicon to install via Virtualization.framework."
+                                        "Hint: pass `--ipsw <restore.ipsw>` to bootstrap offline via `oskit-ipsw-restore` (all 6 hosts) or via `Virtualization.framework` (Apple Silicon)."
                                     );
                                 }
                             }
@@ -1155,39 +1155,67 @@ pub async fn cmd_image(
                         }
 
                         let ipsw_path = resolved_ipsw.expect("checked Some");
-                        let mut inst_cfg = AppleVzInstallConfig::new(ipsw_path, &resolved_work_dir);
-                        if parsed_disk_bytes > 0 {
-                            inst_cfg.disk_size_bytes = parsed_disk_bytes;
-                        }
-                        let artifacts = AppleVzMacDriver::install_macos_from_ipsw(inst_cfg).await?;
-                        let resp = invoke_import_local(
-                            paths,
-                            host_override,
-                            LocalImageImportRequest {
-                                tag: target_tag.clone(),
-                                base_raw_path: canonical_str(&artifacts.base_raw_path)?,
-                                auxiliary_img_path: artifacts
-                                    .auxiliary_storage_path
-                                    .is_file()
-                                    .then(|| canonical_str(&artifacts.auxiliary_storage_path))
-                                    .transpose()?,
-                                hardware_model_path: artifacts
-                                    .hardware_model_path
-                                    .is_file()
-                                    .then(|| canonical_str(&artifacts.hardware_model_path))
-                                    .transpose()?,
-                                machine_id_path: artifacts
-                                    .machine_identifier_path
-                                    .is_file()
-                                    .then(|| canonical_str(&artifacts.machine_identifier_path))
-                                    .transpose()?,
-                                os: Some("macos".to_string()),
-                                arch: Some("arm64".to_string()),
-                                auto_warmup: warmup,
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
+                        let force_vmapple = std::env::var("OSKIT_MACOS_BOOTSTRAP_BACKEND")
+                            .ok()
+                            .is_some_and(|v| v.eq_ignore_ascii_case("vmapple"));
+                        let use_vmapple =
+                            !cfg!(all(target_os = "macos", target_arch = "aarch64")) || force_vmapple;
+
+                        let resp = if use_vmapple {
+                            let req = bootstrap_macos_arm64_via_vmapple(
+                                &ipsw_path,
+                                &resolved_work_dir,
+                                parsed_disk_bytes,
+                                4,
+                                8192,
+                                agent_binary.as_deref(),
+                                &target_tag,
+                                warmup,
+                                json,
+                            )
+                            .await?;
+                            invoke_import_local(paths, host_override, req).await?
+                        } else {
+                            let mut inst_cfg =
+                                AppleVzInstallConfig::new(ipsw_path, &resolved_work_dir);
+                            if parsed_disk_bytes > 0 {
+                                inst_cfg.disk_size_bytes = parsed_disk_bytes;
+                            }
+                            inst_cfg.cpus = 4;
+                            inst_cfg.memory_mib = 8192;
+                            inst_cfg.agent_binary_path = agent_binary;
+                            let artifacts =
+                                AppleVzMacDriver::install_macos_from_ipsw(inst_cfg).await?;
+                            invoke_import_local(
+                                paths,
+                                host_override,
+                                LocalImageImportRequest {
+                                    tag: target_tag.clone(),
+                                    base_raw_path: canonical_str(&artifacts.base_raw_path)?,
+                                    auxiliary_img_path: artifacts
+                                        .auxiliary_storage_path
+                                        .is_file()
+                                        .then(|| canonical_str(&artifacts.auxiliary_storage_path))
+                                        .transpose()?,
+                                    hardware_model_path: artifacts
+                                        .hardware_model_path
+                                        .is_file()
+                                        .then(|| canonical_str(&artifacts.hardware_model_path))
+                                        .transpose()?,
+                                    machine_id_path: artifacts
+                                        .machine_identifier_path
+                                        .is_file()
+                                        .then(|| canonical_str(&artifacts.machine_identifier_path))
+                                        .transpose()?,
+                                    boot_mode: Some("apple-vz".to_string()),
+                                    os: Some("macos".to_string()),
+                                    arch: Some("arm64".to_string()),
+                                    auto_warmup: warmup,
+                                    ..Default::default()
+                                },
+                            )
+                            .await?
+                        };
                         if json {
                             println!("{}", serde_json::to_string_pretty(&resp)?);
                         } else {
@@ -2175,6 +2203,313 @@ async fn run_macos_amd64_qemu_bootstrap(
         vnc_uri.as_deref(),
     )
     .await
+}
+
+fn discover_ipsw_restore_binary() -> Result<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "oskit-ipsw-restore.exe"
+    } else {
+        "oskit-ipsw-restore"
+    };
+    let mut candidates = Vec::new();
+    if let Some(rt) = std::env::var_os("OSKIT_RUNTIME_DIR") {
+        let rt_dir = PathBuf::from(rt);
+        candidates.push(rt_dir.join("bin").join(exe_name));
+        candidates.push(rt_dir.join(exe_name));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(exe_name));
+        for anc in dir.ancestors().take(4) {
+            candidates.push(anc.join(".tmp/runtime/bin").join(exe_name));
+            candidates.push(anc.join("tools/oskit-ipsw-restore/target/release").join(exe_name));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors().take(4) {
+            candidates.push(anc.join(".tmp/runtime/bin").join(exe_name));
+            candidates.push(anc.join("tools/oskit-ipsw-restore/target/release").join(exe_name));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let h = PathBuf::from(home);
+        candidates.push(h.join(".oskit/runtime/bin").join(exe_name));
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    anyhow::bail!(
+        "`{exe_name}` binary not found (checked OSKIT_RUNTIME_DIR/bin, .tmp/runtime/bin, ~/.oskit/runtime/bin, PATH)"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bootstrap_macos_arm64_via_vmapple(
+    ipsw_path: &Path,
+    work_dir: &Path,
+    disk_size_bytes: u64,
+    cpus: u32,
+    memory_mib: u64,
+    agent_binary: Option<&Path>,
+    target_tag: &str,
+    warmup: bool,
+    quiet_json: bool,
+) -> Result<LocalImageImportRequest> {
+    use oskit_store::{AioBackend, DiskCacheConfig, DiskCachePolicy, DiskFormat};
+    use oskit_vmm::{
+        AccelBackend, AccelPlan, Arch, BootConfig, GuestPlatform, HostPlatform, MacosArm64Policy,
+        MemoryBackendMode, QemuCommandBuilder, QemuRuntimePaths, SerialConsole, StorageLayout,
+    };
+
+    let restore_bin = discover_ipsw_restore_binary()?;
+    let restore_dir = work_dir.join("vmapple-restore");
+    if restore_dir.exists() {
+        std::fs::remove_dir_all(&restore_dir)
+            .with_context(|| format!("failed cleaning {}", restore_dir.display()))?;
+    }
+    std::fs::create_dir_all(&restore_dir)?;
+
+    let effective_disk_bytes = if disk_size_bytes >= 32 * 1024 * 1024 * 1024 {
+        disk_size_bytes
+    } else {
+        64 * 1024 * 1024 * 1024
+    };
+
+    if !quiet_json {
+        eprintln!(
+            "Restoring IPSW {} -> {} via oskit-ipsw-restore ...",
+            ipsw_path.display(),
+            restore_dir.display()
+        );
+    }
+
+    let mut cmd = tokio::process::Command::new(&restore_bin);
+    cmd.arg("restore")
+        .arg("--ipsw")
+        .arg(ipsw_path)
+        .arg("--out-dir")
+        .arg(&restore_dir)
+        .arg("--disk-size-bytes")
+        .arg(effective_disk_bytes.to_string())
+        .arg("--skip-setup-assistant")
+        .arg("--json");
+    if let Some(agent) = agent_binary.filter(|p| p.is_file()) {
+        cmd.arg("--agent-bin").arg(agent);
+    }
+    let out = cmd
+        .output()
+        .await
+        .with_context(|| format!("failed invoking {}", restore_bin.display()))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "oskit-ipsw-restore failed (exit {:?}):\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .context("failed parsing oskit-ipsw-restore JSON metadata")?;
+
+    let ecid = meta
+        .get("ecid")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0x1234_5678_9abc_def0);
+    let disk_path = PathBuf::from(
+        meta.get("disk_path")
+            .and_then(serde_json::Value::as_str)
+            .context("missing disk_path in restore metadata")?,
+    );
+    let aux_trimmed_path = PathBuf::from(
+        meta.get("aux_trimmed_path")
+            .and_then(serde_json::Value::as_str)
+            .context("missing aux_trimmed_path in restore metadata")?,
+    );
+    let bundle_tcg = PathBuf::from(
+        meta.get("bundle_tcg")
+            .and_then(serde_json::Value::as_str)
+            .context("missing bundle_tcg in restore metadata")?,
+    );
+    let bundle_kvm = PathBuf::from(
+        meta.get("bundle_kvm")
+            .and_then(serde_json::Value::as_str)
+            .context("missing bundle_kvm in restore metadata")?,
+    );
+    let bundle_firstboot_tcg = PathBuf::from(
+        meta.get("bundle_firstboot_tcg")
+            .and_then(serde_json::Value::as_str)
+            .context("missing bundle_firstboot_tcg in restore metadata")?,
+    );
+    let bundle_firstboot_kvm = PathBuf::from(
+        meta.get("bundle_firstboot_kvm")
+            .and_then(serde_json::Value::as_str)
+            .context("missing bundle_firstboot_kvm in restore metadata")?,
+    );
+
+    let host = HostPlatform::current().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let runtime = QemuRuntimePaths::discover();
+    let qemu_bin = runtime
+        .binary_for(Arch::Arm64)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        .path
+        .clone();
+    let ambrosia_bios = runtime
+        .share_dir
+        .as_ref()
+        .map(|d| d.join("ambrosia.bin"))
+        .filter(|p| p.is_file())
+        .context("`ambrosia.bin` not found in runtime share directory")?;
+
+    let rootstock_supported = host == HostPlatform::LinuxAmd64
+        && std::env::var("OSKIT_DISABLE_ROOTSTOCK").is_err()
+        && !std::env::var("OSKIT_MACOS_ARM64_ACCEL")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("tcg") || v.eq_ignore_ascii_case("mttcg"))
+        && runtime
+            .share_dir
+            .as_ref()
+            .is_some_and(|d| d.join("rootstock.bin").is_file())
+        && std::process::Command::new(&qemu_bin)
+            .arg("-L")
+            .arg(runtime.share_dir.as_ref().unwrap())
+            .args(["-machine", "none", "-accel", "rootstock,check=26.6.2"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+    let policy = if rootstock_supported {
+        MacosArm64Policy::PreferRootstock
+    } else {
+        MacosArm64Policy::UniversalVmapple
+    };
+    let plan = AccelPlan::resolve_with_policy(host, GuestPlatform::MacosArm64, policy)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let firstboot_bundle = if matches!(plan.backend, AccelBackend::Kvm | AccelBackend::Whpx { .. })
+    {
+        bundle_firstboot_kvm.clone()
+    } else {
+        bundle_firstboot_tcg.clone()
+    };
+
+    // Run automated EACS first-boot + `finish-eacs` loop (max 3 attempts).
+    for attempt in 1..=3 {
+        if !quiet_json {
+            eprintln!(
+                "Running EACS first-boot (attempt {attempt}/3, accel={}) to initialize APFS Data volume ...",
+                plan.backend.label()
+            );
+        }
+        let cache_cfg = DiskCacheConfig::for_target(false, DiskCachePolicy::Persistent);
+        let root_att = oskit_store::DiskAttachment {
+            path: disk_path.clone(),
+            format: DiskFormat::Raw,
+            backing_path: None,
+            virtual_size_bytes: effective_disk_bytes,
+            iothread_id: oskit_store::ROOT_IOTHREAD_ID.to_string(),
+            num_queues: 1,
+            queue_size: 256,
+            aio: AioBackend::Threads,
+            cache_policy: DiskCachePolicy::Persistent,
+            cache_config: cache_cfg,
+            readonly: false,
+            serial: oskit_store::ROOT_DISK_SERIAL.to_string(),
+            write_cache: true,
+            reflink_used: false,
+        };
+        let serial_log = restore_dir.join(format!("eacs-firstboot-{attempt}.serial.log"));
+        let stderr_log = restore_dir.join(format!("eacs-firstboot-{attempt}.stderr.log"));
+        let rs_store = rootstock_supported.then(|| restore_dir.join("rootstock-firstboot.cache"));
+        let args = QemuCommandBuilder::new(plan.clone(), cpus.max(2), memory_mib.max(6144))
+            .memory_mode(MemoryBackendMode::ColdRam)
+            .storage(StorageLayout::Direct {
+                root: Some(root_att),
+                volumes: Vec::new(),
+            })
+            .boot(BootConfig::Vmapple {
+                bios: ambrosia_bios.clone(),
+                aux: aux_trimmed_path.clone(),
+                config_bundle: Some(firstboot_bundle.clone()),
+                ecid,
+                serial: None,
+            })
+            .rootstock_store_path(rs_store)
+            .serial_console(SerialConsole::File(serial_log.clone()))
+            .share_dir(runtime.share_dir.clone())
+            .no_reboot(true)
+            .build()
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+        let boot_res = run_qemu_bootstrap_until_exit(
+            &qemu_bin,
+            &args,
+            &stderr_log,
+            "macos-arm64 vmapple EACS first boot",
+            None,
+        )
+        .await;
+        let cut_short = boot_res.is_err();
+
+        let fin_out = tokio::process::Command::new(&restore_bin)
+            .arg("finish-eacs")
+            .arg("--dir")
+            .arg(&restore_dir)
+            .args(if cut_short {
+                vec!["--cut-short", "--json"]
+            } else {
+                vec!["--json"]
+            })
+            .output()
+            .await
+            .context("failed running `oskit-ipsw-restore finish-eacs`")?;
+        if !fin_out.status.success() {
+            anyhow::bail!(
+                "`oskit-ipsw-restore finish-eacs` failed:\n{}",
+                String::from_utf8_lossy(&fin_out.stderr).trim()
+            );
+        }
+        let fin_json: serde_json::Value = serde_json::from_slice(&fin_out.stdout)
+            .context("failed parsing finish-eacs JSON output")?;
+        let status = fin_json
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        if status == "ready" {
+            if !quiet_json {
+                eprintln!("EACS Data volume initialized and LocalPolicy finalized.");
+            }
+            break;
+        }
+        if attempt == 3 {
+            anyhow::bail!(
+                "EACS first boot did not reach ready state after 3 attempts (last status: {status})"
+            );
+        }
+    }
+
+    Ok(LocalImageImportRequest {
+        tag: target_tag.to_string(),
+        base_raw_path: canonical_str(&disk_path)?,
+        auxiliary_img_path: Some(canonical_str(&aux_trimmed_path)?),
+        ambrosia_bundle_tcg_path: Some(canonical_str(&bundle_tcg)?),
+        ambrosia_bundle_kvm_path: Some(canonical_str(&bundle_kvm)?),
+        ecid: Some(ecid),
+        boot_mode: Some("vmapple".to_string()),
+        os: Some("macos".to_string()),
+        arch: Some("arm64".to_string()),
+        cpus: Some(cpus.max(2)),
+        memory_mib: Some(memory_mib.max(6144)),
+        auto_warmup: warmup,
+        ..Default::default()
+    })
 }
 
 pub async fn cmd_registry(

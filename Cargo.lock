@@ -1040,6 +1040,7 @@ dependencies = [
  "block2",
  "bytes",
  "dispatch2",
+ "flate2",
  "futures-util",
  "hex",
  "libc",

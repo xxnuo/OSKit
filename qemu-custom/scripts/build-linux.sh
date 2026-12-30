@@ -137,6 +137,9 @@ run_qemu_build() {
     fi
 
     local extra_cfg=()
+    if [[ "$host_arch" == "x86_64" ]]; then
+        extra_cfg+=(--enable-rootstock)
+    fi
     if [[ "$static_flag" == "1" ]]; then
         extra_cfg+=(--static)
     fi

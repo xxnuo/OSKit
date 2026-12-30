@@ -5,9 +5,11 @@
 # Based on `minimal.mak`: keeps only ARM `virt` (`virt` + `none`) and OSKit's
 # PCIe/VirtIO whitelist, stripping 40+ default-y embedded 32/64-bit boards.
 
-# Boards: keep ARM virt only
+# Boards: keep ARM virt and headless vmapple
 CONFIG_ARM_VIRT=y
-CONFIG_VMAPPLE=n
+CONFIG_VMAPPLE=y
+CONFIG_UNIMP=y
+CONFIG_PVPANIC_MMIO=y
 CONFIG_SBSA_REF=n
 CONFIG_XLNX_ZYNQMP_ARM=n
 CONFIG_XLNX_VERSAL=n

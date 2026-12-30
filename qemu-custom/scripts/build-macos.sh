@@ -17,11 +17,16 @@ BUILD_DIR="${BUILD_DIR:-$OSKIT_ROOT/.tmp/qemu-build/macos}"
 RUNTIME_DIR="${RUNTIME_DIR:-$OSKIT_ROOT/.tmp/runtime}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN || echo 8)}"
 ENABLE_LTO=1
+RECONFIGURE=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-lto)
             ENABLE_LTO=0
+            shift
+            ;;
+        --reconfigure)
+            RECONFIGURE=1
             shift
             ;;
         --build-dir=*)
@@ -58,9 +63,9 @@ cp "$CUSTOM_DIR/configs/aarch64-oskit.mak" "$ARM_MAK"
 
 HOST_ARCH="$(uname -m)"
 if [[ "$HOST_ARCH" == "arm64" || "$HOST_ARCH" == "aarch64" ]]; then
-    ARCH_CFLAGS="-O3 -fno-plt -mcpu=apple-m1"
+    ARCH_CFLAGS="-O3 -mcpu=apple-m1"
 else
-    ARCH_CFLAGS="-O3 -fno-plt -march=x86-64-v2"
+    ARCH_CFLAGS="-O3 -march=x86-64-v2"
 fi
 
 LTO_ARGS=()
@@ -68,21 +73,19 @@ if [[ "$ENABLE_LTO" -eq 1 ]]; then
     LTO_ARGS+=(--enable-lto)
 fi
 
-VHOST_USER_ARGS=()
-if [[ -e /usr/include/sys/un.h || -d "$(xcrun --show-sdk-path 2>/dev/null)/usr/include" ]]; then
-    VHOST_USER_ARGS+=(--enable-vhost-user)
-fi
+VHOST_USER_ARGS=(--disable-vhost-user)
 
 cd "$BUILD_DIR"
+if [[ "$RECONFIGURE" -eq 1 || ! -f "$BUILD_DIR/build.ninja" ]]; then
 "$QEMU_SRC/configure" \
     --target-list=x86_64-softmmu,aarch64-softmmu \
     --with-devices-x86_64=oskit \
     --with-devices-aarch64=oskit \
     --audio-drv-list= \
     --extra-cflags="$ARCH_CFLAGS" \
-    "${LTO_ARGS[@]}" \
+    ${LTO_ARGS[@]+"${LTO_ARGS[@]}"} \
     --enable-hvf \
-    "${VHOST_USER_ARGS[@]}" \
+    ${VHOST_USER_ARGS[@]+"${VHOST_USER_ARGS[@]}"} \
     --enable-fdt \
     --enable-slirp \
     --enable-zstd \
@@ -133,6 +136,7 @@ cd "$BUILD_DIR"
     --disable-lzo \
     --disable-snappy \
     --disable-werror
+fi
 
 ninja -j"$JOBS" qemu-system-x86_64 qemu-system-aarch64
 

@@ -369,7 +369,7 @@ impl VirtualNetwork {
             name: cfg.name,
             mac: cfg.mac,
             ip,
-            rx: Mutex::new(Some(rx)),
+            rx: Arc::new(Mutex::new(Some(rx))),
         })
     }
 
@@ -603,7 +603,7 @@ pub struct VmAttachment {
     name: String,
     mac: [u8; 6],
     ip: Ipv4Addr,
-    rx: Mutex<Option<mpsc::Receiver<Bytes>>>,
+    rx: Arc<Mutex<Option<mpsc::Receiver<Bytes>>>>,
 }
 
 impl VmAttachment {
@@ -698,11 +698,13 @@ impl VmAttachment {
         let network = Arc::clone(&self.network);
         let port_id = self.port_id;
         let path_owned = socket_path.to_path_buf();
+        let rx_slot = Arc::clone(&self.rx);
         let task = tokio::spawn(run_unix_accept_loop(
             listener,
             network,
             port_id,
             rx,
+            rx_slot,
             stop_rx,
             path_owned.clone(),
         ));
@@ -712,7 +714,10 @@ impl VmAttachment {
                 mac: self.mac,
                 mtu: self.network.mtu(),
             },
-            StreamServerHandle { stop_tx, task },
+            StreamServerHandle {
+                stop_tx,
+                task: Some(task),
+            },
         ))
     }
 
@@ -729,14 +734,20 @@ impl VmAttachment {
         let (stop_tx, stop_rx) = watch::channel(false);
         let network = Arc::clone(&self.network);
         let port_id = self.port_id;
-        let task = tokio::spawn(run_tcp_accept_loop(listener, network, port_id, rx, stop_rx));
+        let rx_slot = Arc::clone(&self.rx);
+        let task = tokio::spawn(run_tcp_accept_loop(
+            listener, network, port_id, rx, rx_slot, stop_rx,
+        ));
         Ok((
             NetBackendAttachment::StreamTcp {
                 addr,
                 mac: self.mac,
                 mtu: self.network.mtu(),
             },
-            StreamServerHandle { stop_tx, task },
+            StreamServerHandle {
+                stop_tx,
+                task: Some(task),
+            },
         ))
     }
 
@@ -749,14 +760,25 @@ impl VmAttachment {
 /// Handle controlling a running QEMU `-netdev stream` listener task.
 pub struct StreamServerHandle {
     stop_tx: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl StreamServerHandle {
     /// Cleanly stops the stream listener task and removes any Unix socket file.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.stop_tx.send(true);
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for StreamServerHandle {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -790,6 +812,7 @@ async fn run_unix_accept_loop(
     network: Arc<VirtualNetwork>,
     port_id: PortId,
     mut rx: mpsc::Receiver<Bytes>,
+    rx_slot: Arc<Mutex<Option<mpsc::Receiver<Bytes>>>>,
     mut stop_rx: watch::Receiver<bool>,
     socket_path: std::path::PathBuf,
 ) {
@@ -798,8 +821,8 @@ async fn run_unix_accept_loop(
             break;
         }
         tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
@@ -817,6 +840,9 @@ async fn run_unix_accept_loop(
         }
     }
     let _ = std::fs::remove_file(&socket_path);
+    if let Ok(mut guard) = rx_slot.lock() {
+        *guard = Some(rx);
+    }
 }
 
 async fn run_tcp_accept_loop(
@@ -824,6 +850,7 @@ async fn run_tcp_accept_loop(
     network: Arc<VirtualNetwork>,
     port_id: PortId,
     mut rx: mpsc::Receiver<Bytes>,
+    rx_slot: Arc<Mutex<Option<mpsc::Receiver<Bytes>>>>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -831,8 +858,8 @@ async fn run_tcp_accept_loop(
             break;
         }
         tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
@@ -849,6 +876,9 @@ async fn run_tcp_accept_loop(
                 }
             }
         }
+    }
+    if let Ok(mut guard) = rx_slot.lock() {
+        *guard = Some(rx);
     }
 }
 
@@ -868,8 +898,8 @@ async fn pump_framed_stream<S>(
             break;
         }
         tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }

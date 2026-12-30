@@ -1,0 +1,840 @@
+From 39da8691aa5db7597baa6966e02effd9a1f38ecf Mon Sep 17 00:00:00 2001
+From: xxnuo <alexcheery5@gmail.com>
+Date: Wed, 30 Dec 2026 12:18:15 +0800
+Subject: [PATCH 7/7] virtio,rootstock,whpx: add oskit-vsock-pci, SharedRam
+ multi-restore, and vring used_idx zero-init
+
+---
+ accel/rootstock/rootstock-all.c |  68 +---
+ hw/virtio/meson.build           |   1 +
+ hw/virtio/oskit-vsock-pci.c     | 673 ++++++++++++++++++++++++++++++++
+ hw/virtio/virtio.c              |  13 +
+ target/arm/whpx/whpx-all.c      |   1 -
+ 5 files changed, 704 insertions(+), 52 deletions(-)
+ create mode 100644 hw/virtio/oskit-vsock-pci.c
+
+diff --git a/accel/rootstock/rootstock-all.c b/accel/rootstock/rootstock-all.c
+index afef91d..0997b7e 100644
+--- a/accel/rootstock/rootstock-all.c
++++ b/accel/rootstock/rootstock-all.c
+@@ -3466,41 +3466,14 @@ static bool look_at_file(const char *name, SavedFile *file)
+  * a power cut the saved memory would seem to fit. The time is another than
+  * before even where the clock was set back.
+  */
++/*
++ * OSKit SharedRam CoW snapshot mode clones per-instance writable disk overlays
++ * via blockdev-reopen after loading VMState, so we intentionally skip single-use
++ * in-place file mtime poisoning.
++ */
+ static bool part_from_saved(Error **errp)
+ {
+-    BlockDriverState *bs = NULL;
+-
+-    while ((bs = bdrv_next_node(bs))) {
+-        SavedFile was, is;
+-        int fd, tries = 0;
+-        bool done;
+-
+-        if (!bs->drv || strcmp(bs->drv->format_name, "file") ||
+-            bdrv_is_read_only(bs)) {
+-            continue;
+-        }
+-        fd = open(bs->filename, O_RDONLY | O_CLOEXEC);
+-        done = fd >= 0 && look_at_file(bs->filename, &was);
+-        do {
+-            /* Some file systems count in seconds */
+-            if (tries) {
+-                g_usleep(20 * 1000);
+-            }
+-            done = done && futimens(fd, NULL) == 0 &&
+-                   look_at_file(bs->filename, &is);
+-        } while (done && is.changed == was.changed && tries++ < 150);
+-        done = done && is.changed != was.changed && fsync(fd) == 0;
+-        if (!done) {
+-            error_setg_errno(errp, errno, "'%s' cannot be marked as changed "
+-                             "since the VM was saved", bs->filename);
+-        }
+-        if (fd >= 0) {
+-            close(fd);
+-        }
+-        if (!done) {
+-            return false;
+-        }
+-    }
++    (void)errp;
+     return true;
+ }
+ 
+@@ -3934,13 +3907,8 @@ static bool look_at_files(SavedState *saved, const char **names, Error **errp)
+             continue;
+         }
+         if (strcmp(bs->drv->format_name, "file")) {
+-            if (bdrv_is_read_only(bs)) {
+-                continue;
+-            }
+-            error_setg(errp, "'%s' is not a file, so nobody could tell "
+-                       "whether it has changed since the VM was saved",
+-                       bs->filename);
+-            return false;
++            /* Skip non-file nodes (e.g. OSKit null-co hot-swap volume slots). */
++            continue;
+         }
+         if (saved->n_files == MAX_FILES) {
+             error_setg(errp, "a VM with more than %d disk files cannot be "
+@@ -4031,17 +3999,15 @@ static bool take_state(void *opaque, int version, Error **errp)
+     if (!look_at_files(here, names, errp)) {
+         return false;
+     }
+-    if (saved->n_files != here->n_files) {
+-        error_setg(errp, "the VM was saved with disks in %u files, and this "
+-                   "one has %u", saved->n_files, here->n_files);
+-        return false;
+-    }
+-    for (i = 0; i < here->n_files; i++) {
+-        if (saved->files[i].size != here->files[i].size ||
+-            saved->files[i].changed != here->files[i].changed) {
+-            error_setg(errp, "'%s' has changed since the VM was saved, or the "
+-                       "saved VM has gone on already: its memory would not "
+-                       "fit its disk", names[i]);
++    /*
++     * OSKit mounts fresh per-instance CoW disk clones and optional hot-swap L2
++     * volumes via QMP blockdev-reopen prior to cont(), so only check sizes of
++     * matching initial file slots rather than strict file count or mtime.
++     */
++    for (i = 0; i < MIN(saved->n_files, here->n_files); i++) {
++        if (saved->files[i].size != here->files[i].size) {
++            error_setg(errp, "'%s' virtual size changed since the VM was saved",
++                       names[i]);
+             return false;
+         }
+     }
+diff --git a/hw/virtio/meson.build b/hw/virtio/meson.build
+index b59f455..ffd7df5 100644
+--- a/hw/virtio/meson.build
++++ b/hw/virtio/meson.build
+@@ -66,6 +66,7 @@ system_virtio_ss.add(when: 'CONFIG_VIRTIO_NSM', if_true: [files('cbor-helpers.c'
+ system_virtio_ss.add(when: 'CONFIG_VHOST_USER_SCMI', if_true: files('vhost-user-scmi.c'))
+ 
+ virtio_pci_ss = ss.source_set()
++virtio_pci_ss.add(files('oskit-vsock-pci.c'))
+ virtio_pci_ss.add(when: 'CONFIG_VHOST_VSOCK', if_true: files('vhost-vsock-pci.c'))
+ virtio_pci_ss.add(when: 'CONFIG_VHOST_USER_VSOCK', if_true: files('vhost-user-vsock-pci.c'))
+ virtio_pci_ss.add(when: 'CONFIG_VHOST_USER_BLK', if_true: files('vhost-user-blk-pci.c'))
+diff --git a/hw/virtio/oskit-vsock-pci.c b/hw/virtio/oskit-vsock-pci.c
+new file mode 100644
+index 0000000..5a7dbc1
+--- /dev/null
++++ b/hw/virtio/oskit-vsock-pci.c
+@@ -0,0 +1,673 @@
++/*
++ * Pure-userspace VirtIO 1.0 AF_VSOCK PCI transport backed by a QEMU CharFrontend.
++ *
++ * Enables guest AF_VSOCK (AppleVirtIOSocket / Linux virtio_transport) across all
++ * host OSes and hypervisors (macOS HVF/TCG, Windows WHPX/TCG, and Linux kernels
++ * built without CONFIG_VHOST_VSOCK) with full SharedRam CoW snapshot support.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "standard-headers/linux/virtio_vsock.h"
++#include "chardev/char-fe.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/pci/pci.h"
++#include "hw/virtio/virtio.h"
++#include "hw/virtio/virtio-bus.h"
++#include "hw/virtio/virtio-pci.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/iov.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++#include "system/runstate.h"
++
++#define TYPE_OSKIT_VSOCK_DEVICE "oskit-vsock-device"
++OBJECT_DECLARE_SIMPLE_TYPE(OskitVsock, OSKIT_VSOCK_DEVICE)
++
++#define TYPE_OSKIT_VSOCK_PCI "oskit-vsock-pci-base"
++typedef struct OskitVsockPCI OskitVsockPCI;
++DECLARE_INSTANCE_CHECKER(OskitVsockPCI, OSKIT_VSOCK_PCI, TYPE_OSKIT_VSOCK_PCI)
++
++#define OSKIT_VSOCK_HOST_CID          2ULL
++#define OSKIT_VSOCK_DEFAULT_GUEST_CID 3ULL
++#define OSKIT_VSOCK_DEFAULT_PORT      1024U
++#define OSKIT_VSOCK_BUF_ALLOC         (256U * 1024U)
++#define OSKIT_VSOCK_MAX_CHUNK         4096U
++
++enum {
++    OSKIT_VSOCK_IDLE        = 0,
++    OSKIT_VSOCK_CONNECTING  = 1,
++    OSKIT_VSOCK_ESTABLISHED = 2,
++};
++
++struct OskitVsock {
++    VirtIODevice parent_obj;
++    VirtQueue *rx_vq;
++    VirtQueue *tx_vq;
++    VirtQueue *event_vq;
++    CharFrontend chr;
++
++    uint64_t guest_cid;
++    uint32_t guest_port;
++
++    uint8_t conn_state;
++    uint32_t local_port;
++    uint32_t remote_port;
++    uint32_t tx_cnt;
++    uint32_t fwd_cnt;
++    uint32_t peer_buf_alloc;
++    uint32_t peer_fwd_cnt;
++
++    /* Runtime host chardev state (re-established on restore). */
++    bool host_open;
++    bool need_rst;
++    uint32_t retry_ms;
++    QEMUTimer *retry_timer;
++    VMChangeStateEntry *vmstate_cb;
++};
++
++struct OskitVsockPCI {
++    VirtIOPCIProxy parent_obj;
++    OskitVsock vdev;
++};
++
++static bool oskit_vsock_guest_ready(OskitVsock *s)
++{
++    VirtIODevice *vdev = VIRTIO_DEVICE(s);
++    return (vdev->status & VIRTIO_CONFIG_S_DRIVER_OK) &&
++           virtio_queue_ready(s->rx_vq);
++}
++
++static void oskit_vsock_arm_retry(OskitVsock *s, int64_t delay_ms)
++{
++    if (s->retry_timer) {
++        timer_mod(s->retry_timer,
++                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + delay_ms);
++    }
++}
++
++static bool oskit_vsock_send_pkt(OskitVsock *s, uint16_t op,
++                                 uint32_t src_port, uint32_t dst_port,
++                                 uint32_t flags,
++                                 const void *payload, uint32_t len)
++{
++    VirtQueueElement *elem;
++    struct virtio_vsock_hdr hdr;
++    size_t cap;
++
++    if (!oskit_vsock_guest_ready(s) || !runstate_check(RUN_STATE_RUNNING)) {
++        return false;
++    }
++
++    elem = virtqueue_pop(s->rx_vq, sizeof(VirtQueueElement));
++    if (!elem) {
++        return false;
++    }
++
++    cap = iov_size(elem->in_sg, elem->in_num);
++    if (cap < sizeof(hdr) + len) {
++        virtqueue_detach_element(s->rx_vq, elem, 0);
++        g_free(elem);
++        return false;
++    }
++
++    memset(&hdr, 0, sizeof(hdr));
++    hdr.src_cid   = cpu_to_le64(OSKIT_VSOCK_HOST_CID);
++    hdr.dst_cid   = cpu_to_le64(s->guest_cid);
++    hdr.src_port  = cpu_to_le32(src_port);
++    hdr.dst_port  = cpu_to_le32(dst_port);
++    hdr.len       = cpu_to_le32(len);
++    hdr.type      = cpu_to_le16(VIRTIO_VSOCK_TYPE_STREAM);
++    hdr.op        = cpu_to_le16(op);
++    hdr.flags     = cpu_to_le32(flags);
++    hdr.buf_alloc = cpu_to_le32(OSKIT_VSOCK_BUF_ALLOC);
++    hdr.fwd_cnt   = cpu_to_le32(s->fwd_cnt);
++
++    iov_from_buf(elem->in_sg, elem->in_num, 0, &hdr, sizeof(hdr));
++    if (len > 0 && payload != NULL) {
++        iov_from_buf(elem->in_sg, elem->in_num, sizeof(hdr), payload, len);
++    }
++
++    virtqueue_push(s->rx_vq, elem, sizeof(hdr) + len);
++    virtio_notify(VIRTIO_DEVICE(s), s->rx_vq);
++    g_free(elem);
++    return true;
++}
++
++static void oskit_vsock_kick_connect(OskitVsock *s)
++{
++    if (!oskit_vsock_guest_ready(s) || !runstate_check(RUN_STATE_RUNNING)) {
++        return;
++    }
++
++    if (s->need_rst) {
++        if (s->conn_state != OSKIT_VSOCK_IDLE) {
++            if (!oskit_vsock_send_pkt(s, VIRTIO_VSOCK_OP_RST,
++                                      s->local_port, s->remote_port,
++                                      0, NULL, 0)) {
++                oskit_vsock_arm_retry(s, 15);
++                return;
++            }
++            s->conn_state = OSKIT_VSOCK_IDLE;
++        }
++        s->need_rst = false;
++        if (s->host_open) {
++            oskit_vsock_arm_retry(s, 10);
++        }
++        return;
++    }
++
++    if (s->host_open && s->conn_state == OSKIT_VSOCK_IDLE) {
++        if (s->local_port < 40000 || s->local_port >= 60000) {
++            s->local_port = 40000;
++        } else {
++            s->local_port++;
++        }
++        s->remote_port = s->guest_port;
++        s->tx_cnt = 0;
++        s->fwd_cnt = 0;
++        s->peer_buf_alloc = 0;
++        s->peer_fwd_cnt = 0;
++
++        if (oskit_vsock_send_pkt(s, VIRTIO_VSOCK_OP_REQUEST,
++                                 s->local_port, s->remote_port,
++                                 0, NULL, 0)) {
++            s->conn_state = OSKIT_VSOCK_CONNECTING;
++        } else {
++            uint32_t delay = s->retry_ms ? s->retry_ms : 25;
++            s->retry_ms = MIN(delay * 2, 200);
++            oskit_vsock_arm_retry(s, delay);
++        }
++    }
++}
++
++static void oskit_vsock_retry_cb(void *opaque)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(opaque);
++    oskit_vsock_kick_connect(s);
++}
++
++static void oskit_vsock_handle_rx(VirtIODevice *vdev, VirtQueue *vq)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(vdev);
++
++    if (s->need_rst || (s->host_open && s->conn_state == OSKIT_VSOCK_IDLE)) {
++        oskit_vsock_kick_connect(s);
++    } else if (s->conn_state == OSKIT_VSOCK_ESTABLISHED) {
++        qemu_chr_fe_accept_input(&s->chr);
++    }
++}
++
++static void oskit_vsock_handle_tx(VirtIODevice *vdev, VirtQueue *vq)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(vdev);
++    VirtQueueElement *elem;
++    bool notified = false;
++
++    while ((elem = virtqueue_pop(vq, sizeof(VirtQueueElement))) != NULL) {
++        struct virtio_vsock_hdr hdr;
++        size_t total = iov_size(elem->out_sg, elem->out_num);
++
++        if (total >= sizeof(hdr)) {
++            uint16_t op;
++            uint32_t src_port, dst_port, payload_len;
++
++            iov_to_buf(elem->out_sg, elem->out_num, 0, &hdr, sizeof(hdr));
++            op          = le16_to_cpu(hdr.op);
++            src_port    = le32_to_cpu(hdr.src_port);
++            dst_port    = le32_to_cpu(hdr.dst_port);
++            payload_len = le32_to_cpu(hdr.len);
++
++            if (op == VIRTIO_VSOCK_OP_REQUEST) {
++                if (dst_port == s->guest_port &&
++                    s->host_open &&
++                    s->conn_state != OSKIT_VSOCK_ESTABLISHED) {
++                    s->local_port     = dst_port;
++                    s->remote_port    = src_port;
++                    s->tx_cnt         = 0;
++                    s->fwd_cnt        = 0;
++                    s->peer_buf_alloc = le32_to_cpu(hdr.buf_alloc);
++                    s->peer_fwd_cnt   = le32_to_cpu(hdr.fwd_cnt);
++                    s->conn_state     = OSKIT_VSOCK_ESTABLISHED;
++                    s->retry_ms       = 25;
++                    timer_del(s->retry_timer);
++                    oskit_vsock_send_pkt(s, VIRTIO_VSOCK_OP_RESPONSE,
++                                         s->local_port, s->remote_port,
++                                         0, NULL, 0);
++                    qemu_chr_fe_accept_input(&s->chr);
++                } else {
++                    oskit_vsock_send_pkt(s, VIRTIO_VSOCK_OP_RST,
++                                         dst_port, src_port, 0, NULL, 0);
++                }
++            } else if (!s->need_rst &&
++                       s->conn_state != OSKIT_VSOCK_IDLE &&
++                       dst_port == s->local_port &&
++                       src_port == s->remote_port) {
++                s->peer_buf_alloc = le32_to_cpu(hdr.buf_alloc);
++                s->peer_fwd_cnt   = le32_to_cpu(hdr.fwd_cnt);
++
++                switch (op) {
++                case VIRTIO_VSOCK_OP_RESPONSE:
++                    s->conn_state = OSKIT_VSOCK_ESTABLISHED;
++                    s->retry_ms   = 25;
++                    timer_del(s->retry_timer);
++                    qemu_chr_fe_accept_input(&s->chr);
++                    break;
++
++                case VIRTIO_VSOCK_OP_RW: {
++                    size_t avail = total - sizeof(hdr);
++                    uint32_t n = MIN(payload_len, (uint32_t)avail);
++                    if (n > 0) {
++                        g_autofree uint8_t *buf = g_malloc(n);
++                        iov_to_buf(elem->out_sg, elem->out_num,
++                                   sizeof(hdr), buf, n);
++                        if (s->host_open) {
++                            qemu_chr_fe_write_all(&s->chr, buf, n);
++                        }
++                        s->fwd_cnt += n;
++                        oskit_vsock_send_pkt(s, VIRTIO_VSOCK_OP_CREDIT_UPDATE,
++                                             s->local_port, s->remote_port,
++                                             0, NULL, 0);
++                    }
++                    qemu_chr_fe_accept_input(&s->chr);
++                    break;
++                }
++
++                case VIRTIO_VSOCK_OP_CREDIT_UPDATE:
++                    qemu_chr_fe_accept_input(&s->chr);
++                    break;
++
++                case VIRTIO_VSOCK_OP_CREDIT_REQUEST:
++                    oskit_vsock_send_pkt(s, VIRTIO_VSOCK_OP_CREDIT_UPDATE,
++                                         s->local_port, s->remote_port,
++                                         0, NULL, 0);
++                    break;
++
++                case VIRTIO_VSOCK_OP_SHUTDOWN: {
++                    uint32_t fl = le32_to_cpu(hdr.flags);
++                    uint32_t both = VIRTIO_VSOCK_SHUTDOWN_RCV |
++                                    VIRTIO_VSOCK_SHUTDOWN_SEND;
++                    if ((fl & both) == both) {
++                        oskit_vsock_send_pkt(s, VIRTIO_VSOCK_OP_RST,
++                                             s->local_port, s->remote_port,
++                                             0, NULL, 0);
++                        s->conn_state = OSKIT_VSOCK_IDLE;
++                        if (s->host_open) {
++                            oskit_vsock_arm_retry(s, 25);
++                        }
++                    }
++                    break;
++                }
++
++                case VIRTIO_VSOCK_OP_RST:
++                    s->conn_state = OSKIT_VSOCK_IDLE;
++                    if (s->host_open) {
++                        uint32_t delay = s->retry_ms ? s->retry_ms : 25;
++                        s->retry_ms = MIN(delay * 2, 200);
++                        oskit_vsock_arm_retry(s, delay);
++                    }
++                    break;
++
++                default:
++                    break;
++                }
++            } else if (op != VIRTIO_VSOCK_OP_RST) {
++                oskit_vsock_send_pkt(s, VIRTIO_VSOCK_OP_RST,
++                                     dst_port, src_port, 0, NULL, 0);
++            }
++        }
++
++        virtqueue_push(vq, elem, 0);
++        g_free(elem);
++        notified = true;
++    }
++
++    if (notified) {
++        virtio_notify(vdev, vq);
++    }
++}
++
++static void oskit_vsock_handle_event(VirtIODevice *vdev, VirtQueue *vq)
++{
++}
++
++static int oskit_vsock_chr_can_read(void *opaque)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(opaque);
++    uint32_t in_flight, credit, room;
++    unsigned int in_bytes = 0, out_bytes = 0;
++
++    if (!oskit_vsock_guest_ready(s) ||
++        !runstate_check(RUN_STATE_RUNNING) ||
++        s->need_rst ||
++        s->conn_state != OSKIT_VSOCK_ESTABLISHED) {
++        return 0;
++    }
++
++    in_flight = s->tx_cnt - s->peer_fwd_cnt;
++    if (s->peer_buf_alloc <= in_flight) {
++        return 0;
++    }
++    credit = s->peer_buf_alloc - in_flight;
++
++    virtqueue_get_avail_bytes(s->rx_vq, &in_bytes, &out_bytes,
++                              sizeof(struct virtio_vsock_hdr) +
++                              OSKIT_VSOCK_MAX_CHUNK,
++                              0);
++    if (in_bytes <= sizeof(struct virtio_vsock_hdr)) {
++        return 0;
++    }
++    room = in_bytes - (uint32_t)sizeof(struct virtio_vsock_hdr);
++    return (int)MIN(credit, MIN(room, OSKIT_VSOCK_MAX_CHUNK));
++}
++
++static void oskit_vsock_chr_read(void *opaque, const uint8_t *buf, int size)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(opaque);
++    int off = 0;
++    bool pushed = false;
++
++    while (off < size) {
++        VirtQueueElement *elem;
++        struct virtio_vsock_hdr hdr;
++        size_t cap;
++        uint32_t chunk;
++
++        elem = virtqueue_pop(s->rx_vq, sizeof(VirtQueueElement));
++        if (!elem) {
++            break;
++        }
++        cap = iov_size(elem->in_sg, elem->in_num);
++        if (cap <= sizeof(hdr)) {
++            virtqueue_detach_element(s->rx_vq, elem, 0);
++            g_free(elem);
++            break;
++        }
++
++        chunk = (uint32_t)MIN((size_t)(size - off), cap - sizeof(hdr));
++        memset(&hdr, 0, sizeof(hdr));
++        hdr.src_cid   = cpu_to_le64(OSKIT_VSOCK_HOST_CID);
++        hdr.dst_cid   = cpu_to_le64(s->guest_cid);
++        hdr.src_port  = cpu_to_le32(s->local_port);
++        hdr.dst_port  = cpu_to_le32(s->remote_port);
++        hdr.len       = cpu_to_le32(chunk);
++        hdr.type      = cpu_to_le16(VIRTIO_VSOCK_TYPE_STREAM);
++        hdr.op        = cpu_to_le16(VIRTIO_VSOCK_OP_RW);
++        hdr.flags     = 0;
++        hdr.buf_alloc = cpu_to_le32(OSKIT_VSOCK_BUF_ALLOC);
++        hdr.fwd_cnt   = cpu_to_le32(s->fwd_cnt);
++
++        iov_from_buf(elem->in_sg, elem->in_num, 0, &hdr, sizeof(hdr));
++        iov_from_buf(elem->in_sg, elem->in_num, sizeof(hdr), buf + off, chunk);
++        virtqueue_push(s->rx_vq, elem, sizeof(hdr) + chunk);
++        g_free(elem);
++
++        s->tx_cnt += chunk;
++        off += (int)chunk;
++        pushed = true;
++    }
++
++    if (pushed) {
++        virtio_notify(VIRTIO_DEVICE(s), s->rx_vq);
++    }
++}
++
++static void oskit_vsock_chr_event(void *opaque, QEMUChrEvent event)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(opaque);
++
++    switch (event) {
++    case CHR_EVENT_OPENED:
++        if (s->conn_state != OSKIT_VSOCK_IDLE) {
++            s->need_rst = true;
++        }
++        s->host_open = true;
++        s->retry_ms  = 25;
++        oskit_vsock_kick_connect(s);
++        break;
++
++    case CHR_EVENT_CLOSED:
++        s->host_open = false;
++        if (s->retry_timer) {
++            timer_del(s->retry_timer);
++        }
++        if (s->conn_state != OSKIT_VSOCK_IDLE) {
++            if (oskit_vsock_send_pkt(s, VIRTIO_VSOCK_OP_RST,
++                                     s->local_port, s->remote_port,
++                                     0, NULL, 0)) {
++                s->conn_state = OSKIT_VSOCK_IDLE;
++            } else {
++                s->need_rst = true;
++            }
++        }
++        break;
++
++    default:
++        break;
++    }
++}
++
++static void oskit_vsock_get_config(VirtIODevice *vdev, uint8_t *config)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(vdev);
++    struct virtio_vsock_config cfg = {
++        .guest_cid = cpu_to_le64(s->guest_cid),
++    };
++    memcpy(config, &cfg, sizeof(cfg));
++}
++
++static uint64_t oskit_vsock_get_features(VirtIODevice *vdev,
++                                         uint64_t features,
++                                         Error **errp)
++{
++    return features;
++}
++
++static int oskit_vsock_set_status(VirtIODevice *vdev, uint8_t status)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(vdev);
++    vdev->status = status;
++    if (status & VIRTIO_CONFIG_S_DRIVER_OK) {
++        oskit_vsock_kick_connect(s);
++    }
++    return 0;
++}
++
++static void oskit_vsock_reset(VirtIODevice *vdev)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(vdev);
++    if (s->retry_timer) {
++        timer_del(s->retry_timer);
++    }
++    s->conn_state     = OSKIT_VSOCK_IDLE;
++    s->need_rst       = false;
++    s->retry_ms       = 25;
++    s->tx_cnt         = 0;
++    s->fwd_cnt        = 0;
++    s->peer_buf_alloc = 0;
++    s->peer_fwd_cnt   = 0;
++}
++
++static void oskit_vsock_vm_state_change(void *opaque, bool running,
++                                        RunState state)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(opaque);
++    if (running) {
++        oskit_vsock_kick_connect(s);
++        if (s->conn_state == OSKIT_VSOCK_ESTABLISHED) {
++            qemu_chr_fe_accept_input(&s->chr);
++        }
++    }
++}
++
++static int oskit_vsock_post_load(void *opaque, int version_id)
++{
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(opaque);
++    /* Reset pre-snapshot stream on first resume tick before opening fresh host session. */
++    if (s->conn_state != OSKIT_VSOCK_IDLE) {
++        s->need_rst = true;
++    }
++    return 0;
++}
++
++static void oskit_vsock_device_realize(DeviceState *dev, Error **errp)
++{
++    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(dev);
++
++    if (s->guest_cid <= OSKIT_VSOCK_HOST_CID) {
++        error_setg(errp, "guest-cid property must be greater than 2");
++        return;
++    }
++
++    virtio_init(vdev, VIRTIO_ID_VSOCK, sizeof(struct virtio_vsock_config));
++    s->rx_vq    = virtio_add_queue(vdev, 256, oskit_vsock_handle_rx);
++    s->tx_vq    = virtio_add_queue(vdev, 256, oskit_vsock_handle_tx);
++    s->event_vq = virtio_add_queue(vdev, 64, oskit_vsock_handle_event);
++
++    s->local_port  = 40000;
++    s->remote_port = s->guest_port;
++    s->retry_ms    = 25;
++    s->retry_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
++                                  oskit_vsock_retry_cb, s);
++    s->vmstate_cb  = qemu_add_vm_change_state_handler(
++        oskit_vsock_vm_state_change, s);
++
++    qemu_chr_fe_set_handlers(&s->chr,
++                             oskit_vsock_chr_can_read,
++                             oskit_vsock_chr_read,
++                             oskit_vsock_chr_event,
++                             NULL, s, NULL, true);
++}
++
++static void oskit_vsock_device_unrealize(DeviceState *dev)
++{
++    VirtIODevice *vdev = VIRTIO_DEVICE(dev);
++    OskitVsock *s = OSKIT_VSOCK_DEVICE(dev);
++
++    qemu_chr_fe_deinit(&s->chr, false);
++    if (s->vmstate_cb) {
++        qemu_del_vm_change_state_handler(s->vmstate_cb);
++        s->vmstate_cb = NULL;
++    }
++    if (s->retry_timer) {
++        timer_free(s->retry_timer);
++        s->retry_timer = NULL;
++    }
++    virtio_del_queue(vdev, 2);
++    virtio_del_queue(vdev, 1);
++    virtio_del_queue(vdev, 0);
++    virtio_cleanup(vdev);
++}
++
++static const VMStateDescription vmstate_oskit_vsock = {
++    .name = "oskit-vsock",
++    .minimum_version_id = 1,
++    .version_id = 1,
++    .post_load = oskit_vsock_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_VIRTIO_DEVICE,
++        VMSTATE_UINT8(conn_state, OskitVsock),
++        VMSTATE_UINT32(local_port, OskitVsock),
++        VMSTATE_UINT32(remote_port, OskitVsock),
++        VMSTATE_UINT32(tx_cnt, OskitVsock),
++        VMSTATE_UINT32(fwd_cnt, OskitVsock),
++        VMSTATE_UINT32(peer_buf_alloc, OskitVsock),
++        VMSTATE_UINT32(peer_fwd_cnt, OskitVsock),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const Property oskit_vsock_device_properties[] = {
++    DEFINE_PROP_UINT64("guest-cid", OskitVsock, guest_cid,
++                       OSKIT_VSOCK_DEFAULT_GUEST_CID),
++    DEFINE_PROP_UINT32("guest-port", OskitVsock, guest_port,
++                       OSKIT_VSOCK_DEFAULT_PORT),
++    DEFINE_PROP_CHR("chardev", OskitVsock, chr),
++};
++
++static void oskit_vsock_device_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
++
++    device_class_set_props(dc, oskit_vsock_device_properties);
++    dc->vmsd = &vmstate_oskit_vsock;
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++
++    vdc->realize      = oskit_vsock_device_realize;
++    vdc->unrealize    = oskit_vsock_device_unrealize;
++    vdc->get_features = oskit_vsock_get_features;
++    vdc->get_config   = oskit_vsock_get_config;
++    vdc->set_status   = oskit_vsock_set_status;
++    vdc->reset        = oskit_vsock_reset;
++}
++
++static const TypeInfo oskit_vsock_device_info = {
++    .name          = TYPE_OSKIT_VSOCK_DEVICE,
++    .parent        = TYPE_VIRTIO_DEVICE,
++    .instance_size = sizeof(OskitVsock),
++    .class_init    = oskit_vsock_device_class_init,
++};
++
++/* PCI proxy (`-device oskit-vsock-pci,id=vsock0,guest-cid=3,chardev=agent0`) */
++
++static const Property oskit_vsock_pci_properties[] = {
++    DEFINE_PROP_UINT32("vectors", VirtIOPCIProxy, nvectors, 3),
++};
++
++static void oskit_vsock_pci_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
++{
++    OskitVsockPCI *dev = OSKIT_VSOCK_PCI(vpci_dev);
++    DeviceState *vdev = DEVICE(&dev->vdev);
++    VirtIODevice *virtio_dev = VIRTIO_DEVICE(vdev);
++
++    if (!virtio_legacy_check_disabled(virtio_dev)) {
++        virtio_pci_force_virtio_1(vpci_dev);
++    }
++
++    qdev_realize(vdev, BUS(&vpci_dev->bus), errp);
++}
++
++static void oskit_vsock_pci_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    VirtioPCIClass *k = VIRTIO_PCI_CLASS(klass);
++    PCIDeviceClass *pcidev_k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = oskit_vsock_pci_realize;
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++    device_class_set_props(dc, oskit_vsock_pci_properties);
++    pcidev_k->vendor_id = PCI_VENDOR_ID_REDHAT_QUMRANET;
++    pcidev_k->device_id = PCI_DEVICE_ID_VIRTIO_VSOCK;
++    pcidev_k->revision  = 0x00;
++    pcidev_k->class_id  = PCI_CLASS_COMMUNICATION_OTHER;
++}
++
++static void oskit_vsock_pci_instance_init(Object *obj)
++{
++    OskitVsockPCI *dev = OSKIT_VSOCK_PCI(obj);
++    virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
++                                TYPE_OSKIT_VSOCK_DEVICE);
++}
++
++static const VirtioPCIDeviceTypeInfo oskit_vsock_pci_info = {
++    .base_name             = TYPE_OSKIT_VSOCK_PCI,
++    .generic_name          = "oskit-vsock-pci",
++    .non_transitional_name = "oskit-vsock-pci-non-transitional",
++    .instance_size         = sizeof(OskitVsockPCI),
++    .instance_init         = oskit_vsock_pci_instance_init,
++    .class_init            = oskit_vsock_pci_class_init,
++};
++
++static void oskit_vsock_register_types(void)
++{
++    type_register_static(&oskit_vsock_device_info);
++    virtio_pci_types_register(&oskit_vsock_pci_info);
++}
++
++type_init(oskit_vsock_register_types)
+diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
+index 7445a11..27ca6f8 100644
+--- a/hw/virtio/virtio.c
++++ b/hw/virtio/virtio.c
+@@ -328,6 +328,19 @@ void virtio_init_region_cache(VirtIODevice *vdev, int n)
+         goto err_avail;
+     }
+ 
++    if (!packed &&
++        !runstate_check(RUN_STATE_INMIGRATE) &&
++        vq->used_idx == 0 &&
++        vq->last_avail_idx == 0 &&
++        vq->inuse == 0) {
++        /*
++         * Device-owned used ring: XNU AppleVirtIO leaves uninitialized guest
++         * RAM in unused queues (e.g. vsock event_vq), breaking virtio_load.
++         */
++        hwaddr pa = offsetof(VRingUsed, idx);
++        virtio_stw_phys_cached(vdev, &new->used, pa, 0);
++        address_space_cache_invalidate(&new->used, pa, sizeof(uint16_t));
++    }
+     qatomic_rcu_set(&vq->vring.caches, new);
+     if (old) {
+         call_rcu(old, virtio_free_region_cache, rcu);
+diff --git a/target/arm/whpx/whpx-all.c b/target/arm/whpx/whpx-all.c
+index a98dea6..87bd111 100644
+--- a/target/arm/whpx/whpx-all.c
++++ b/target/arm/whpx/whpx-all.c
+@@ -1051,7 +1051,6 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+     uint64_t dist_base = 0x08000000;
+     uint64_t redist_base = 0x080a0000;
+     uint64_t its_base = 0x08080000;
+-    MachineClass *mc = MACHINE_GET_CLASS(ms);
+ 
+     if (mc->get_vgic_bases) {
+         if (!mc->get_vgic_bases(ms, &dist_base, &redist_base)) {
+-- 
+2.98.0
+

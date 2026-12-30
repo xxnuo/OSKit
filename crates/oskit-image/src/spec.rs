@@ -377,6 +377,7 @@ pub enum BootMode {
     DirectKernel,
     Uefi,
     AppleVz,
+    Vmapple,
 }
 
 /// Bootloader and hardware platform settings.
@@ -395,6 +396,10 @@ pub struct VmBootConfig {
     pub hyperv_enlightenments: bool,
     #[serde(default = "default_disk_bus")]
     pub disk_bus: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
 }
 
 fn default_disk_bus() -> String {
@@ -411,6 +416,8 @@ impl Default for VmBootConfig {
             cmdline: None,
             hyperv_enlightenments: false,
             disk_bus: default_disk_bus(),
+            ecid: None,
+            serial_number: None,
         }
     }
 }
@@ -503,6 +510,8 @@ impl VmImageConfig {
                     cmdline: None,
                     hyperv_enlightenments: architecture == "amd64",
                     disk_bus: default_disk_bus(),
+                    ecid: None,
+                    serial_number: None,
                 },
                 VmDefaultsConfig {
                     cpus: 4,
@@ -527,6 +536,8 @@ impl VmImageConfig {
                     cmdline: None,
                     hyperv_enlightenments: false,
                     disk_bus: default_disk_bus(),
+                    ecid: None,
+                    serial_number: None,
                 },
                 VmDefaultsConfig {
                     cpus: 4,
@@ -551,6 +562,8 @@ impl VmImageConfig {
                     }),
                     hyperv_enlightenments: false,
                     disk_bus: default_disk_bus(),
+                    ecid: None,
+                    serial_number: None,
                 },
                 VmDefaultsConfig::default(),
             ),

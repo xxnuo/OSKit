@@ -1,0 +1,101 @@
+# reims-restore: restores an IPSW onto an arm64 VM's disk without Apple's tools (docs/design.md).
+# The library reims-ctl makes arm64 VMs with, in a Cargo workspace of its own, like reims-ctl's, so
+# it builds without the rest of the tree. reims-apfs (apfs/) is the disk side: GPT and APFS.
+[package]
+name = "reims-restore"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+publish = false
+license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
+description = "Restore macOS from an IPSW onto an arm64 VM's disk, without Apple's tools"
+
+[workspace]
+resolver = "3"
+members = ["apfs"]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "oskit-ipsw-restore"
+path = "src/bin/oskit-ipsw-restore.rs"
+
+[features]
+# A restored VM of the tests' own containers (pipeline::testkit) and the local HTTP server
+# (test_server), for reims-ctl's tests.
+testkit = []
+
+[dependencies]
+# The disk side: APFS containers and the GPT (apfs/, lane R2).
+reims-apfs = { path = "apfs" }
+# Apple Encrypted Archive decryption, given the archive's key (aea.rs).
+aea-tools = "0.1.1"
+anyhow = "1.0.104"
+# The base64 of an AEA's fcs-response (aea.rs).
+base64 = "0.22.1"
+# UDIF chunks compressed with bzip2 (udif.rs).
+bzip2 = "0.6.1"
+# The CRC-32 of each IPSW member it streams (ipsw.rs), and the ean storage's (aux_storage.rs).
+crc32fast = "1.5.5"
+# UDIF chunks compressed with zlib, and the IPSW's deflated members (udif.rs, ipsw.rs).
+flate2 = "1.1.11"
+# Unwraps an AEA's key with the private key Apple's key service returns: HPKE, DHKEM(P-256), AES-GCM.
+hpke = { version = "0.15.1", default-features = false, features = ["alloc", "aes", "nistp"] }
+# UDIF chunks compressed with LZMA (xz), rare in IPSWs (udif.rs).
+lzma-rs = "0.3.0"
+# UDIF chunks compressed with LZFSE (udif.rs).
+lzfse_rust = "0.2.1"
+# The PEM private key Apple's key service returns for an AEA (aea.rs).
+p256 = { version = "0.14.0", features = ["pkcs8", "pem"] }
+# Signs the VM's LocalPolicies: ECDSA P-384 with SHA-384 (policy.rs).
+p384 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"] }
+# BuildManifest.plist, Restore.plist, the TSS request and response, UDIF's resource fork.
+plist = "1.10.3"
+getrandom = "0.4.3"
+# The SHA-1 Apple's catalog gives for an IPSW, checked as it downloads (download.rs).
+sha1 = "0.11.0"
+# The JSON of an AEA's fcs-response (aea.rs).
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+# HTTPS to Apple's TSS, key service and CDN, with rustls.
+ureq = "3.5.1"
+# Tells a certificate Apple's CDN answers with that isn't valid from an outage (download.rs): the
+# rustls ureq builds.
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
+uuid = { version = "1.29.2", features = ["v4"] }
+# The IPSW is a zip (ipsw.rs).
+zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(unix)'.dependencies]
+# statvfs, for the space free where the VM goes, and clones (src/sys/unix.rs).
+libc = "0.2.191"
+
+# The space free on a volume, sparse files and block clones (src/sys/windows.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }
+
+# The CPU's SHA-256 instructions under aea-tools' SHA-256 (aea.rs): sha2 0.10, which aea-tools
+# links, builds its aarch64 backend only with `asm`. Its x86-64 backend takes the instructions by
+# itself.
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+sha2_010 = { package = "sha2", version = "0.10.9", features = ["asm"] }
+
+[dev-dependencies]
+# Writes the tests' synthetic IPSWs.
+zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }
+# The download tests' HTTPS server, whose certificate no client trusts (download.rs), on the ring
+# provider ureq's rustls already builds.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+
+# compress256, whose code the test of sha2 0.10's asm feature reads (aea.rs).
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dev-dependencies]
+sha2_010 = { package = "sha2", version = "0.10.9", features = ["asm", "compress"] }
+
+[profile.release]
+debug = "line-tables-only"

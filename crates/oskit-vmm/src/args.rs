@@ -12,7 +12,8 @@ use serde_json::json;
 
 use crate::error::{VmmError, VmmResult};
 use crate::platform::{
-    AccelBackend, AccelPlan, Arch, GuestPlatform, HostPlatform, format_macos_smp_arg,
+    AccelBackend, AccelPlan, Arch, GuestPlatform, HostPlatform, clamp_tcg_vcpus,
+    format_macos_smp_arg,
 };
 
 /// Cold-boot block controller override for guests without VirtIO storage drivers.
@@ -238,6 +239,14 @@ pub enum BootConfig {
     },
     /// UEFI `pflash` pair (`unit=0` readonly code + `unit=1` per-instance writable vars).
     Uefi { code: PathBuf, vars: PathBuf },
+    /// QEMU 11.2 `-M vmapple` + `Ambrosia` firmware (`-bios ambrosia.bin`) for universal `macos/arm64`.
+    Vmapple {
+        bios: PathBuf,
+        aux: PathBuf,
+        config_bundle: Option<PathBuf>,
+        ecid: u64,
+        serial: Option<String>,
+    },
 }
 
 impl BootConfig {
@@ -492,6 +501,7 @@ pub struct QemuCommandBuilder {
     serial_console: SerialConsole,
     share_dir: Option<PathBuf>,
     shared_ram_path: Option<PathBuf>,
+    rootstock_store_path: Option<PathBuf>,
     start_paused: bool,
     no_reboot: bool,
     enable_ramfb: bool,
@@ -525,6 +535,7 @@ impl QemuCommandBuilder {
             serial_console: SerialConsole::Null,
             share_dir: None,
             shared_ram_path: None,
+            rootstock_store_path: None,
             start_paused: false,
             no_reboot: true,
             enable_ramfb,
@@ -618,6 +629,16 @@ impl QemuCommandBuilder {
         self
     }
 
+    pub fn rootstock_store_path(mut self, path: Option<PathBuf>) -> Self {
+        self.rootstock_store_path = path;
+        self
+    }
+
+    fn is_vmapple(&self) -> bool {
+        matches!(self.boot, BootConfig::Vmapple { .. })
+            || self.plan.effective_guest == GuestPlatform::MacosArm64
+    }
+
     pub fn start_paused(mut self, paused: bool) -> Self {
         self.start_paused = paused;
         self
@@ -675,10 +696,15 @@ impl QemuCommandBuilder {
         args.push("-cpu".to_string());
         args.push(self.plan.cpu_arg.clone());
         args.push("-smp".to_string());
-        if self.plan.effective_guest == GuestPlatform::MacosAmd64 {
-            args.push(format_macos_smp_arg(self.cpus));
+        let effective_cpus = if matches!(self.plan.backend, AccelBackend::Mttcg { .. }) {
+            clamp_tcg_vcpus(self.cpus)
         } else {
-            args.push(self.cpus.to_string());
+            self.cpus
+        };
+        if self.plan.effective_guest == GuestPlatform::MacosAmd64 {
+            args.push(format_macos_smp_arg(effective_cpus));
+        } else {
+            args.push(effective_cpus.to_string());
         }
 
         // 3. Guest RAM & MemoryBackend (ColdRam / WarmupCapture / WarmRestore CoW)
@@ -689,12 +715,22 @@ impl QemuCommandBuilder {
         if self.no_reboot {
             args.push("-no-reboot".to_string());
         }
-        args.extend([
-            "-rtc".to_string(),
-            "base=utc".to_string(),
-            "-device".to_string(),
-            "virtio-rng-pci".to_string(),
-        ]);
+        args.extend(["-rtc".to_string(), "base=utc".to_string()]);
+        if !self.is_vmapple() {
+            // Skip `virtio-rng-pci` on `-M vmapple`: `vmapple-cfg` provides boot entropy natively
+            // and macOS 27 `AppleVirtIO` hangs/leaks on generic `virtio-rng-pci`.
+            args.extend(["-device".to_string(), "virtio-rng-pci".to_string()]);
+        } else if let BootConfig::Vmapple {
+            serial: Some(ref hw_serial),
+            ..
+        } = self.boot
+            && !hw_serial.is_empty()
+        {
+            args.extend([
+                "-global".to_string(),
+                format!("vmapple-cfg.serial={hw_serial}"),
+            ]);
+        }
 
         if self.plan.effective_guest == GuestPlatform::MacosAmd64 {
             args.extend([
@@ -711,14 +747,15 @@ impl QemuCommandBuilder {
             ]);
         }
 
-        let need_ramfb = self.enable_ramfb
-            || matches!(
-                self.plan.effective_guest,
-                GuestPlatform::WindowsAmd64
-                    | GuestPlatform::WindowsArm64
-                    | GuestPlatform::MacosAmd64
-            )
-            || self.vnc.is_some();
+        let need_ramfb = !self.is_vmapple()
+            && (self.enable_ramfb
+                || matches!(
+                    self.plan.effective_guest,
+                    GuestPlatform::WindowsAmd64
+                        | GuestPlatform::WindowsArm64
+                        | GuestPlatform::MacosAmd64
+                )
+                || self.vnc.is_some());
         if need_ramfb {
             args.push("-device".to_string());
             args.push("ramfb".to_string());
@@ -759,6 +796,11 @@ impl QemuCommandBuilder {
         if self.networks.is_empty() {
             args.push("-nic".to_string());
             args.push("none".to_string());
+            if self.is_vmapple() {
+                // macOS 26/27 time sync & configd expect an `en0` Ethernet device even offline.
+                args.push("-device".to_string());
+                args.push("virtio-net-pci,id=net0,mac=02:4f:00:00:00:02,romfile=".to_string());
+            }
         } else {
             for (idx, net) in self.networks.iter().enumerate() {
                 let mut net_args = net.qemu_args(&format!("net{idx}"));
@@ -796,9 +838,10 @@ impl QemuCommandBuilder {
             }
         }
 
-        let skip_virtio_serial_for_macos_vsock = self.plan.effective_guest
-            == GuestPlatform::MacosAmd64
-            && self.vsock_cid.is_some()
+        let skip_virtio_serial_for_macos_vsock = matches!(
+            self.plan.effective_guest,
+            GuestPlatform::MacosAmd64 | GuestPlatform::MacosArm64
+        ) && self.vsock_cid.is_some()
             && self.agent_transport == AgentTransportKind::VirtioSerial;
         if let Some(ref serial_ep) = self.agent_serial
             && !skip_virtio_serial_for_macos_vsock
@@ -807,12 +850,20 @@ impl QemuCommandBuilder {
             args.push(serial_ep.to_chardev_arg("agent0"));
             match self.agent_transport {
                 AgentTransportKind::VirtioSerial => {
-                    args.push("-device".to_string());
-                    args.push("virtio-serial-pci,id=vser0".to_string());
-                    args.push("-device".to_string());
-                    args.push(format!(
-                        "virtserialport,bus=vser0.0,chardev=agent0,name={VIRTIO_SERIAL_NAME}"
-                    ));
+                    if self.is_vmapple() {
+                        args.push("-device".to_string());
+                        args.push(format!(
+                            "oskit-vsock-pci,id=vsock0,guest-cid=3,guest-port={},chardev=agent0",
+                            oskit_proto::MACOS_ARM64_VSOCK_PORT
+                        ));
+                    } else {
+                        args.push("-device".to_string());
+                        args.push("virtio-serial-pci,id=vser0".to_string());
+                        args.push("-device".to_string());
+                        args.push(format!(
+                            "virtserialport,bus=vser0.0,chardev=agent0,name={VIRTIO_SERIAL_NAME}"
+                        ));
+                    }
                 }
                 AgentTransportKind::IsaSerial => {
                     if self.plan.effective_guest.arch() == Arch::Arm64 {
@@ -869,13 +920,52 @@ impl QemuCommandBuilder {
     }
 
     fn append_machine_and_accel(&self, args: &mut Vec<String>) {
+        if self.is_vmapple() {
+            let ecid = match &self.boot {
+                BootConfig::Vmapple { ecid, .. } if *ecid != 0 => *ecid,
+                _ => 0x1234_5678_9abc_def0,
+            };
+            let mut machine = format!("vmapple,uuid=0x{ecid:016x}");
+            if self.plan.backend == AccelBackend::Kvm {
+                machine.push_str(",accel=kvm");
+            }
+            args.push("-M".to_string());
+            args.push(machine);
+
+            match self.plan.backend {
+                AccelBackend::Kvm | AccelBackend::AppleVz => {}
+                AccelBackend::Hvf => {
+                    args.push("-accel".to_string());
+                    args.push("hvf,kernel-irqchip=on".to_string());
+                }
+                AccelBackend::Rootstock => {
+                    args.push("-accel".to_string());
+                    if let Some(ref store) = self.rootstock_store_path {
+                        args.push(format!("rootstock,store={}", escape_qemu_path(store)));
+                    } else {
+                        args.push("rootstock".to_string());
+                    }
+                }
+                other => {
+                    if let Some(spec) = other.qemu_accel_spec() {
+                        args.push("-accel".to_string());
+                        args.push(spec);
+                    }
+                }
+            }
+            return;
+        }
+
         // QEMU 11.2 forbids combining `-M ...,accel=...` with `-accel ...` on the same command line.
         // Backends without sub-options (`Kvm`, `Hvf`) embed `accel=` directly in `-M`;
-        // backends with sub-options (`Whpx`, `Mttcg`) emit `-M` without `accel=` followed by `-accel`.
+        // backends with sub-options (`Whpx`, `Rootstock`, `Mttcg`) emit `-M` without `accel=` followed by `-accel`.
         let inline_accel = match self.plan.backend {
             AccelBackend::Kvm => Some("kvm"),
             AccelBackend::Hvf => Some("hvf"),
-            AccelBackend::Whpx { .. } | AccelBackend::Mttcg { .. } | AccelBackend::AppleVz => None,
+            AccelBackend::Whpx { .. }
+            | AccelBackend::Rootstock
+            | AccelBackend::Mttcg { .. }
+            | AccelBackend::AppleVz => None,
         };
 
         match self.plan.effective_guest.arch() {
@@ -908,11 +998,18 @@ impl QemuCommandBuilder {
             }
         }
 
-        if inline_accel.is_none()
-            && let Some(accel_arg) = self.plan.backend.qemu_accel_spec()
-        {
-            args.push("-accel".to_string());
-            args.push(accel_arg);
+        if inline_accel.is_none() {
+            if self.plan.backend == AccelBackend::Rootstock {
+                args.push("-accel".to_string());
+                if let Some(ref store) = self.rootstock_store_path {
+                    args.push(format!("rootstock,store={}", escape_qemu_path(store)));
+                } else {
+                    args.push("rootstock".to_string());
+                }
+            } else if let Some(accel_arg) = self.plan.backend.qemu_accel_spec() {
+                args.push("-accel".to_string());
+                args.push(accel_arg);
+            }
         }
     }
 
@@ -973,11 +1070,18 @@ impl QemuCommandBuilder {
             MemoryBackendMode::WarmRestore {
                 readonly_ram_path, ..
             } => {
-                args.push(format!(
-                    "memory-backend-file,id=ram0,size={}M,mem-path={},share=off,readonly=on,rom=off",
-                    self.memory_mib,
-                    escape_qemu_path(readonly_ram_path)
-                ));
+                if readonly_ram_path.as_os_str().is_empty() {
+                    args.push(format!(
+                        "memory-backend-ram,id=ram0,size={}M",
+                        self.memory_mib
+                    ));
+                } else {
+                    args.push(format!(
+                        "memory-backend-file,id=ram0,size={}M,mem-path={},share=off,readonly=on,rom=off",
+                        self.memory_mib,
+                        escape_qemu_path(readonly_ram_path)
+                    ));
+                }
             }
         }
 
@@ -1026,6 +1130,24 @@ impl QemuCommandBuilder {
                     escape_qemu_path(vars)
                 ));
             }
+            BootConfig::Vmapple {
+                bios,
+                config_bundle,
+                ..
+            } => {
+                args.push("-bios".to_string());
+                args.push(bios.to_string_lossy().into_owned());
+                // Do not overwrite restored guest physical RAM at 0x120000000 during WarmRestore.
+                if !matches!(self.memory_mode, MemoryBackendMode::WarmRestore { .. })
+                    && let Some(bundle) = config_bundle
+                {
+                    args.push("-device".to_string());
+                    args.push(format!(
+                        "loader,file={},addr=0x120000000,force-raw=on",
+                        escape_qemu_path(bundle)
+                    ));
+                }
+            }
         }
     }
 
@@ -1047,6 +1169,39 @@ impl QemuCommandBuilder {
             args.push("virtio-blk-pci,id=vblk-opencore,drive=opencore,bootindex=0".to_string());
         }
 
+        // For `-M vmapple`, attach trimmed auxiliary storage as both pflash unit 0 (via a
+        // read-only raw view over `vmapple-aux` to avoid write-lock conflicts) and `vmapple-virtio-blk-pci,variant=aux`.
+        let vmapple_mode = if let BootConfig::Vmapple { ref aux, .. } = self.boot {
+            args.push("-blockdev".to_string());
+            args.push(
+                json!({
+                    "driver": "file",
+                    "node-name": "vmapple-aux-file",
+                    "filename": aux.to_string_lossy(),
+                })
+                .to_string(),
+            );
+            args.push("-blockdev".to_string());
+            args.push(
+                json!({
+                    "driver": "raw",
+                    "node-name": "vmapple-aux",
+                    "file": "vmapple-aux-file",
+                })
+                .to_string(),
+            );
+            args.push("-drive".to_string());
+            args.push(
+                "if=pflash,unit=0,format=raw,readonly=on,file.driver=raw,file.file=vmapple-aux"
+                    .to_string(),
+            );
+            args.push("-device".to_string());
+            args.push("vmapple-virtio-blk-pci,id=vblk-aux,variant=aux,drive=vmapple-aux".to_string());
+            true
+        } else {
+            false
+        };
+
         match &self.storage {
             StorageLayout::Direct { root, volumes } => {
                 // ARM `virt` has no ICH9 southbridge; map driverless `Ahci` requests to `Nvme`.
@@ -1057,7 +1212,10 @@ impl QemuCommandBuilder {
                 } else {
                     self.cold_disk_bus
                 };
-                if effective_bus == ColdDiskBus::Ahci && (root.is_some() || !volumes.is_empty()) {
+                if !vmapple_mode
+                    && effective_bus == ColdDiskBus::Ahci
+                    && (root.is_some() || !volumes.is_empty())
+                {
                     args.push("-device".to_string());
                     args.push("ich9-ahci,id=ahci0".to_string());
                 }
@@ -1086,8 +1244,31 @@ impl QemuCommandBuilder {
                         .map_err(|e| VmmError::InvalidConfig(e.to_string()))?;
                     args.push("-blockdev".to_string());
                     args.push(blockdev_str);
-                    args.push("-device".to_string());
-                    args.push(emit_direct_dev(root_disk, node, true, &mut ahci_port));
+                    if vmapple_mode {
+                        args.push("-drive".to_string());
+                        args.push(format!(
+                            "if=pflash,unit=1,format=raw,readonly=on,file.driver=raw,file.file={node}"
+                        ));
+                        args.push("-device".to_string());
+                        args.push(format!(
+                            "vmapple-virtio-blk-pci,id=vblk-root,variant=root,drive={node}"
+                        ));
+                    } else {
+                        args.push("-device".to_string());
+                        args.push(emit_direct_dev(root_disk, node, true, &mut ahci_port));
+                    }
+                } else if vmapple_mode {
+                    // Ensure `vmapple-bdif` always sees pflash unit 1 even on diskless QMP probes.
+                    args.push("-blockdev".to_string());
+                    args.push(
+                        "driver=null-co,node-name=vmapple-empty-root,read-zeroes=on,size=65536"
+                            .to_string(),
+                    );
+                    args.push("-drive".to_string());
+                    args.push(
+                        "if=pflash,unit=1,format=raw,readonly=on,file.driver=raw,file.file=vmapple-empty-root"
+                            .to_string(),
+                    );
                 }
                 for (idx, vol) in volumes.iter().enumerate() {
                     let node = format!("drive-vol{idx}");
@@ -1151,11 +1332,22 @@ impl QemuCommandBuilder {
                         }
                     }
 
-                    let boot_suffix = if slot_idx == 0 { ",bootindex=1" } else { "" };
-                    args.push("-device".to_string());
-                    args.push(format!(
-                        "virtio-blk-pci,id={dev_id},drive={slot_node},iothread={iothread},num-queues={num_queues},queue-size={DEFAULT_QUEUE_SIZE},write-cache=on,serial={serial}{boot_suffix}"
-                    ));
+                    if vmapple_mode && slot_idx == 0 {
+                        args.push("-drive".to_string());
+                        args.push(format!(
+                            "if=pflash,unit=1,format=raw,readonly=on,file.driver=raw,file.file={slot_node}"
+                        ));
+                        args.push("-device".to_string());
+                        args.push(format!(
+                            "vmapple-virtio-blk-pci,id={dev_id},variant=root,drive={slot_node}"
+                        ));
+                    } else {
+                        let boot_suffix = if slot_idx == 0 { ",bootindex=1" } else { "" };
+                        args.push("-device".to_string());
+                        args.push(format!(
+                            "virtio-blk-pci,id={dev_id},drive={slot_node},iothread={iothread},num-queues={num_queues},queue-size={DEFAULT_QUEUE_SIZE},write-cache=on,serial={serial}{boot_suffix}"
+                        ));
+                    }
                 }
             }
         }

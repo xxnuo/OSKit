@@ -859,26 +859,81 @@ fn macos_find_disk_by_label(label: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_root_excluded_whole_disks() -> Vec<String> {
+    let mut excluded = Vec::new();
+    let Ok(out) = Command::new(macos_diskutil_bin()).args(["info", "/"]).output() else {
+        return excluded;
+    };
+    if !out.status.success() {
+        return excluded;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        for prefix in ["Part of Whole:", "APFS Physical Store:"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let tok = rest.trim().split_whitespace().next().unwrap_or("");
+                let dev = tok.strip_prefix("/dev/").unwrap_or(tok);
+                if let Some(after_disk) = dev.strip_prefix("disk") {
+                    let num_end = after_disk
+                        .find(|c: char| !c.is_ascii_digit())
+                        .unwrap_or(after_disk.len());
+                    if num_end > 0 {
+                        let whole = format!("/dev/disk{}", &after_disk[..num_end]);
+                        if !excluded.contains(&whole) {
+                            excluded.push(whole);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    excluded
+}
+
+#[cfg(target_os = "macos")]
 fn macos_find_unmounted_external_disk() -> Option<String> {
     let out = Command::new(macos_diskutil_bin()).arg("list").output().ok()?;
     if !out.status.success() {
         return None;
     }
+    let excluded = macos_root_excluded_whole_disks();
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut disks = Vec::new();
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    let mut cur: Option<(String, bool)> = None;
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(dev) = trimmed.split_whitespace().next() {
-            if dev.starts_with("/dev/disk")
-                && dev != "/dev/disk0"
-                && is_macos_whole_disk_name(dev)
-                && (trimmed.contains("external") || trimmed.contains("physical"))
+        if let Some(dev) = trimmed.split_whitespace().next()
+            && dev.starts_with("/dev/disk")
+            && is_macos_whole_disk_name(dev)
+        {
+            if let Some((prev_dev, is_system_disk)) = cur.take()
+                && !is_system_disk
             {
-                disks.push(dev.to_string());
+                candidates.push((prev_dev, true));
             }
+            if !trimmed.contains("synthesized")
+                && (trimmed.contains("external") || trimmed.contains("physical"))
+                && !excluded.iter().any(|e| e == dev)
+            {
+                cur = Some((dev.to_string(), false));
+            }
+            continue;
+        }
+        if let Some((_, ref mut is_system_disk)) = cur
+            && (trimmed.contains("Apple_APFS_ISC")
+                || trimmed.contains("Apple_APFS_Recovery")
+                || trimmed.contains("Macintosh HD"))
+        {
+            *is_system_disk = true;
         }
     }
-    for disk in disks {
+    if let Some((prev_dev, is_system_disk)) = cur.take()
+        && !is_system_disk
+    {
+        candidates.push((prev_dev, true));
+    }
+    for (disk, _) in candidates {
         if macos_disk_is_mounted(&disk) {
             continue;
         }
@@ -1024,7 +1079,64 @@ fn macos_find_mountable_slice(whole_disk: &str) -> String {
         }
         return format!("/dev/{container}s1");
     }
+    if let Some(vol) = macos_find_synthesized_apfs_volume(whole_disk) {
+        return vol;
+    }
     best.unwrap_or_else(|| whole_disk.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_find_synthesized_apfs_volume(whole_disk: &str) -> Option<String> {
+    let out = Command::new(macos_diskutil_bin()).arg("list").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_synthesized_apfs_volume(&text, whole_disk)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_synthesized_apfs_volume(text: &str, whole_disk: &str) -> Option<String> {
+    let stem = whole_disk.strip_prefix("/dev/").unwrap_or(whole_disk);
+    let slice_prefix = format!("{stem}s");
+    let mut in_synth = false;
+    let mut matched_store = false;
+    let mut first_vol: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("/dev/disk") {
+            if in_synth && matched_store && first_vol.is_some() {
+                return first_vol;
+            }
+            in_synth = trimmed.contains("(synthesized)");
+            matched_store = false;
+            first_vol = None;
+            continue;
+        }
+        if !in_synth {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Physical Store ") {
+            let store = rest.split_whitespace().next().unwrap_or("");
+            if store == stem
+                || (store.starts_with(&slice_prefix) && is_macos_disk_slice_name(store))
+            {
+                matched_store = true;
+            }
+            continue;
+        }
+        if first_vol.is_none()
+            && trimmed.contains("APFS Volume")
+            && let Some(last) = trimmed.split_whitespace().last()
+            && is_macos_disk_slice_name(last)
+        {
+            first_vol = Some(format!("/dev/{last}"));
+        }
+    }
+    if in_synth && matched_store {
+        return first_vol;
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -1119,7 +1231,41 @@ fn macos_find_disk_by_serial(serial: &str) -> Option<String> {
             }
         }
     }
-    flush(cur_matched, cur_whole, &cur_bsd)
+    if let Some(found) = flush(cur_matched, cur_whole, &cur_bsd) {
+        return Some(found);
+    }
+    let out_blk = Command::new("/usr/sbin/ioreg")
+        .args(["-lw0", "-c", "IOBlockStorageDevice"])
+        .output()
+        .ok()?;
+    if !out_blk.status.success() {
+        return None;
+    }
+    let blk_text = String::from_utf8_lossy(&out_blk.stdout);
+    let mut in_matched_dev = false;
+    for line in blk_text.lines() {
+        let t = line.trim();
+        if t.contains("+-o ") && t.contains("IOBlockStorageDevice") {
+            in_matched_dev =
+                contains_serial_boundary(t, want) || contains_serial_boundary(t, trunc);
+            continue;
+        }
+        if contains_serial_boundary(t, want) || contains_serial_boundary(t, trunc) {
+            in_matched_dev = true;
+        }
+        if in_matched_dev
+            && let Some(idx) = t.find("\"BSD Name\" = \"")
+        {
+            let rest = &t[idx + 14..];
+            if let Some(end) = rest.find('"') {
+                let dev = &rest[..end];
+                if dev.starts_with("disk") && !dev[4..].contains('s') {
+                    return Some(format!("/dev/{dev}"));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -1192,8 +1338,15 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
     }
     #[cfg(target_os = "macos")]
     {
+        wait_macos_diskarbitration_ready(std::time::Duration::from_secs(15));
         let diskutil = macos_diskutil_bin();
-        let dev = resolve_macos_disk(spec)
+        let dev = (0..50)
+            .find_map(|i| {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                resolve_macos_disk(spec)
+            })
             .ok_or_else(|| "could not resolve macOS block device".to_string())?;
         macos_reprobe_raw_disk(&dev, spec.read_only);
         fs::create_dir_all(&spec.target)
@@ -1881,7 +2034,9 @@ pub(super) fn impl_maybe_poweroff(reboot: bool, _force: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_macos_disk_slice_name, is_macos_whole_disk_name};
+    use super::{
+        is_macos_disk_slice_name, is_macos_whole_disk_name, parse_synthesized_apfs_volume,
+    };
 
     #[test]
     fn macos_disk_and_slice_name_classification() {
@@ -1898,5 +2053,41 @@ mod tests {
         assert!(!is_macos_disk_slice_name("disk1"));
         assert!(!is_macos_disk_slice_name("/dev/disk1"));
         assert!(!is_macos_disk_slice_name("/dev/disk35"));
+    }
+
+    #[test]
+    fn macos_synthesized_apfs_physical_store_resolution() {
+        let sample = "\
+/dev/disk0 (internal, virtual):
+   #:                       TYPE NAME                    SIZE       IDENTIFIER
+   0:      GUID_partition_scheme                        +68.7 GB    disk0
+   1:             Apple_APFS_ISC                         524.3 MB   disk0s1
+   2:                 Apple_APFS Container disk3         62.8 GB    disk0s2
+
+/dev/disk1 (external, virtual):
+   #:                       TYPE NAME                    SIZE       IDENTIFIER
+   0:                                                   +2.1 GB     disk1
+
+/dev/disk2 (synthesized):
+   #:                       TYPE NAME                    SIZE       IDENTIFIER
+   0:      APFS Container Scheme -                      +2.1 GB     disk2
+                                 Physical Store disk1
+   1:                APFS Volume OSKIT_VOL               24.6 KB    disk2s1
+
+/dev/disk3 (synthesized):
+   #:                       TYPE NAME                    SIZE       IDENTIFIER
+   0:      APFS Container Scheme -                      +62.8 GB    disk3
+                                 Physical Store disk0s2
+   1:                APFS Volume Macintosh HD            11.2 GB    disk3s1
+";
+        assert_eq!(
+            parse_synthesized_apfs_volume(sample, "/dev/disk1"),
+            Some("/dev/disk2s1".to_string())
+        );
+        assert_eq!(
+            parse_synthesized_apfs_volume(sample, "/dev/disk0"),
+            Some("/dev/disk3s1".to_string())
+        );
+        assert_eq!(parse_synthesized_apfs_volume(sample, "/dev/disk9"), None);
     }
 }

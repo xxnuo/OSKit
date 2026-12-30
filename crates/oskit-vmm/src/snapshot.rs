@@ -56,9 +56,19 @@ pub(crate) fn host_vhost_vsock_rw() -> bool {
     }
 }
 
+/// Returns the default guest `AF_VSOCK` listen/connect port for `guest`.
+pub const fn default_vsock_port_for_guest(guest: GuestPlatform) -> u32 {
+    match guest {
+        GuestPlatform::MacosArm64 => oskit_proto::MACOS_ARM64_VSOCK_PORT,
+        _ => oskit_proto::DEFAULT_VSOCK_PORT,
+    }
+}
+
 /// Selects the guest control channel for `(plan, explicit_vsock, explicit_transport)`.
 /// - `macos/amd64` on Linux KVM with `/dev/vhost-vsock` uses `vhost-vsock-pci` (`AF_VSOCK`).
 /// - `macos/amd64` without `vhost-vsock` falls back to driverless `isa-serial` COM2 (`/dev/cu.serial2`).
+/// - `macos/arm64` (`-M vmapple`) uses `vhost-vsock-pci` (`AppleVirtIOSocket`) on Linux KVM/Rootstock/MTTCG when
+///   `/dev/vhost-vsock` is accessible, and otherwise uses `oskit-vsock-pci` (`AppleVirtIOSocket` over QEMU chardev).
 pub(crate) fn resolve_effective_agent_channel(
     plan: &AccelPlan,
     explicit_vsock: Option<u32>,
@@ -75,6 +85,19 @@ pub(crate) fn resolve_effective_agent_channel(
             return (Some(allocate_unique_vsock_cid()), AgentTransportKind::VirtioSerial);
         }
         return (None, AgentTransportKind::IsaSerial);
+    }
+    if plan.effective_guest == GuestPlatform::MacosArm64 {
+        if explicit_vsock.is_some() {
+            return (explicit_vsock, explicit_transport);
+        }
+        if matches!(
+            plan.backend,
+            AccelBackend::Kvm | AccelBackend::Rootstock | AccelBackend::Mttcg { .. }
+        ) && host_vhost_vsock_rw()
+        {
+            return (Some(allocate_unique_vsock_cid()), AgentTransportKind::VirtioSerial);
+        }
+        return (None, AgentTransportKind::VirtioSerial);
     }
     (explicit_vsock, explicit_transport)
 }
@@ -189,6 +212,15 @@ pub enum SnapshotBootRecord {
         #[serde(default)]
         opencore_esp: Option<PathBuf>,
     },
+    Vmapple {
+        bios: PathBuf,
+        has_aux: bool,
+        #[serde(default)]
+        config_bundle: Option<PathBuf>,
+        ecid: u64,
+        #[serde(default)]
+        serial: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +235,8 @@ pub struct SnapshotMetadata {
     pub ram_punched_zero_bytes: u64,
     pub vmstate_bytes: u64,
     pub boot_record: SnapshotBootRecord,
+    #[serde(default)]
+    pub full_vmstate: bool,
     pub created_at_unix: u64,
 }
 
@@ -245,6 +279,7 @@ pub struct WarmupSnapshotRequest {
     pub overlay_strategy: OverlayStrategy,
     pub boot: BootConfig,
     pub opencore_esp: Option<PathBuf>,
+    pub rootstock_store_path: Option<PathBuf>,
     pub wait_for_agent: bool,
     pub agent_timeout: Duration,
     pub qmp_timeout: Duration,
@@ -276,6 +311,7 @@ pub struct RestoreSnapshotRequest {
     pub vhost_user_fs: Vec<VhostUserFsDescriptor>,
     pub networks: Vec<NetBackendAttachment>,
     pub opencore_esp: Option<PathBuf>,
+    pub rootstock_store_path: Option<PathBuf>,
     pub vsock_cid: Option<u32>,
     pub hostname: Option<String>,
     pub guest_net_config: Option<NetConfig>,
@@ -419,7 +455,15 @@ impl SnapshotManager {
     ) -> VmmResult<SnapshotMetadata> {
         let ram_bytes = req.key.memory_mib.saturating_mul(1024 * 1024);
         let staging_artifacts = SnapshotArtifacts::from_dir(stage_snap_dir);
-        create_sparse_raw(&staging_artifacts.ram_bin, ram_bytes)?;
+        // On macOS HVF + APFS, `memory-backend-file,share=on` stalls XNU userland under `hv_trap`;
+        // use `memory-backend-ram` + 100 GiB/s full `migrate` stream instead (`0.84s` warm restore).
+        let full_vmstate = matches!(
+            req.plan.host,
+            HostPlatform::DarwinArm64 | HostPlatform::DarwinAmd64
+        );
+        if !full_vmstate {
+            create_sparse_raw(&staging_artifacts.ram_bin, ram_bytes)?;
+        }
 
         // Prepare temporary writable warmup root disk if a base image is configured.
         let (warmup_root, root_size_bytes) = if let Some(ref base_raw) = req.base_raw_disk {
@@ -461,12 +505,17 @@ impl SnapshotManager {
         let stderr_log = stage_run_dir.join("stderr.log");
 
         let args = QemuCommandBuilder::new(req.plan.clone(), req.key.cpus, req.key.memory_mib)
-            .memory_mode(MemoryBackendMode::WarmupCapture {
-                staging_ram_path: staging_artifacts.ram_bin.clone(),
+            .memory_mode(if full_vmstate {
+                MemoryBackendMode::ColdRam
+            } else {
+                MemoryBackendMode::WarmupCapture {
+                    staging_ram_path: staging_artifacts.ram_bin.clone(),
+                }
             })
             .storage(storage_layout)
             .boot(effective_boot)
             .opencore_esp(req.opencore_esp.clone())
+            .rootstock_store_path(req.rootstock_store_path.clone())
             .qmp(qmp_ep.clone())
             .agent_serial(agent_ep.clone())
             .agent_transport(agent_transport)
@@ -492,6 +541,7 @@ impl SnapshotManager {
                 let agent = connect_agent_with_child_check(
                     &agent_ep,
                     vsock_cid,
+                    default_vsock_port_for_guest(req.plan.effective_guest),
                     HashMap::new(),
                     req.agent_timeout,
                     &mut child,
@@ -525,8 +575,17 @@ impl SnapshotManager {
                 qmp.detach_slot_to_null(0, Some(&init_node)).await?;
             }
 
-            qmp.set_migration_capabilities(&[("x-ignore-shared", true), ("events", true)])
+            if full_vmstate {
+                qmp.set_migration_capabilities(&[("events", true)]).await?;
+                qmp.execute(
+                    "migrate-set-parameters",
+                    Some(serde_json::json!({ "max-bandwidth": 107_374_182_400u64 })),
+                )
                 .await?;
+            } else {
+                qmp.set_migration_capabilities(&[("x-ignore-shared", true), ("events", true)])
+                    .await?;
+            }
             qmp.migrate_to_file_with_timeout(&staging_artifacts.vmstate_bin, req.qmp_timeout)
                 .await?;
 
@@ -561,16 +620,21 @@ impl SnapshotManager {
             .into());
         }
 
-        // Punch zero holes in `ram.bin` and seal read-only (`0444`).
-        let ram_path_for_punch = staging_artifacts.ram_bin.clone();
-        let punch_stats = tokio::task::spawn_blocking(move || -> VmmResult<_> {
-            let stats = punch_zero_holes(&ram_path_for_punch)?;
-            seal_readonly_base(&ram_path_for_punch)?;
-            let alloc = allocated_bytes(&ram_path_for_punch).unwrap_or(stats.logical_bytes);
-            Ok((stats, alloc))
-        })
-        .await
-        .map_err(|e| VmmError::Backend(format!("punch_zero_holes task failed: {e}")))??;
+        let (ram_allocated_bytes, ram_punched_zero_bytes) = if full_vmstate {
+            (0, 0)
+        } else {
+            // Punch zero holes in `ram.bin` and seal read-only (`0444`).
+            let ram_path_for_punch = staging_artifacts.ram_bin.clone();
+            let punch_stats = tokio::task::spawn_blocking(move || -> VmmResult<_> {
+                let stats = punch_zero_holes(&ram_path_for_punch)?;
+                seal_readonly_base(&ram_path_for_punch)?;
+                let alloc = allocated_bytes(&ram_path_for_punch).unwrap_or(stats.logical_bytes);
+                Ok((stats, alloc))
+            })
+            .await
+            .map_err(|e| VmmError::Backend(format!("punch_zero_holes task failed: {e}")))??;
+            (punch_stats.1, punch_stats.0.punched_bytes)
+        };
 
         let meta = SnapshotMetadata {
             fingerprint: req.key.fingerprint(),
@@ -579,10 +643,11 @@ impl SnapshotManager {
             accel_backend: req.plan.backend.label().to_string(),
             root_disk_size_bytes: root_size_bytes,
             ram_bytes,
-            ram_allocated_bytes: punch_stats.1,
-            ram_punched_zero_bytes: punch_stats.0.punched_bytes,
+            ram_allocated_bytes,
+            ram_punched_zero_bytes,
             vmstate_bytes,
             boot_record,
+            full_vmstate,
             created_at_unix: now_unix_secs(),
         };
 
@@ -722,15 +787,20 @@ impl SnapshotManager {
                 .collect()
         };
 
-        // Step 2: Launch QEMU with `share=off,readonly=on,rom=off` + `-S -incoming defer`.
+        // Step 2: Launch QEMU with `share=off,readonly=on,rom=off` (or `memory-backend-ram` for `full_vmstate`) + `-S -incoming defer`.
         let args = QemuCommandBuilder::new(req.plan.clone(), req.key.cpus, req.key.memory_mib)
             .memory_mode(MemoryBackendMode::WarmRestore {
-                readonly_ram_path: artifacts.ram_bin.clone(),
+                readonly_ram_path: if meta.full_vmstate {
+                    PathBuf::new()
+                } else {
+                    artifacts.ram_bin.clone()
+                },
                 incoming: IncomingSource::Defer,
             })
             .storage(StorageLayout::all_null_slots(meta.root_disk_size_bytes))
             .boot(boot)
             .opencore_esp(effective_oc_esp)
+            .rootstock_store_path(req.rootstock_store_path.clone())
             .qmp(qmp_ep.clone())
             .agent_serial(agent_ep.clone())
             .agent_transport(agent_transport)
@@ -765,8 +835,12 @@ impl SnapshotManager {
                     )
                     .await?,
                 );
-                qmp.set_migration_capabilities(&[("x-ignore-shared", true), ("events", true)])
-                    .await?;
+                if meta.full_vmstate {
+                    qmp.set_migration_capabilities(&[("events", true)]).await?;
+                } else {
+                    qmp.set_migration_capabilities(&[("x-ignore-shared", true), ("events", true)])
+                        .await?;
+                }
                 qmp.migrate_incoming_file_with_timeout(&artifacts.vmstate_bin, req.qmp_timeout)
                     .await?;
                 let vmstate_load_ms = t_load.elapsed().as_millis() as u64;
@@ -843,6 +917,7 @@ impl SnapshotManager {
                             connect_agent_with_child_check(
                                 &agent_ep,
                                 vsock_cid,
+                                default_vsock_port_for_guest(req.plan.effective_guest),
                                 req.fs_servers.clone(),
                                 req.agent_timeout,
                                 &mut child,
@@ -869,6 +944,7 @@ impl SnapshotManager {
                             connect_agent_with_child_check(
                                 &agent_ep,
                                 vsock_cid,
+                                default_vsock_port_for_guest(req.plan.effective_guest),
                                 req.fs_servers.clone(),
                                 req.agent_timeout,
                                 &mut child,
@@ -1000,41 +1076,43 @@ pub fn validate_snapshot_dir(
         });
     }
 
-    let ram_meta = fs::metadata(&artifacts.ram_bin).map_err(|e| SnapshotError::Invalid {
-        dir: dir.to_path_buf(),
-        reason: format!("missing {RAM_BIN_FILENAME}: {e}"),
-    })?;
-    let expected_ram_bytes = meta.key.memory_mib.saturating_mul(1024 * 1024);
-    if !ram_meta.is_file() || ram_meta.len() != expected_ram_bytes {
-        return Err(SnapshotError::Invalid {
+    if !meta.full_vmstate {
+        let ram_meta = fs::metadata(&artifacts.ram_bin).map_err(|e| SnapshotError::Invalid {
             dir: dir.to_path_buf(),
-            reason: format!(
-                "{RAM_BIN_FILENAME} size mismatch (actual={}, expected={expected_ram_bytes})",
-                ram_meta.len()
-            ),
-        });
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = ram_meta.permissions().mode() & 0o777;
-        if (mode & 0o222) != 0 {
+            reason: format!("missing {RAM_BIN_FILENAME}: {e}"),
+        })?;
+        let expected_ram_bytes = meta.key.memory_mib.saturating_mul(1024 * 1024);
+        if !ram_meta.is_file() || ram_meta.len() != expected_ram_bytes {
             return Err(SnapshotError::Invalid {
                 dir: dir.to_path_buf(),
                 reason: format!(
-                    "{RAM_BIN_FILENAME} has writable permissions {mode:04o} (expected 0444)"
+                    "{RAM_BIN_FILENAME} size mismatch (actual={}, expected={expected_ram_bytes})",
+                    ram_meta.len()
                 ),
             });
         }
-    }
-    #[cfg(not(unix))]
-    {
-        if !ram_meta.permissions().readonly() {
-            return Err(SnapshotError::Invalid {
-                dir: dir.to_path_buf(),
-                reason: format!("{RAM_BIN_FILENAME} is writable (expected read-only)"),
-            });
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = ram_meta.permissions().mode() & 0o777;
+            if (mode & 0o222) != 0 {
+                return Err(SnapshotError::Invalid {
+                    dir: dir.to_path_buf(),
+                    reason: format!(
+                        "{RAM_BIN_FILENAME} has writable permissions {mode:04o} (expected 0444)"
+                    ),
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if !ram_meta.permissions().readonly() {
+                return Err(SnapshotError::Invalid {
+                    dir: dir.to_path_buf(),
+                    reason: format!("{RAM_BIN_FILENAME} is writable (expected read-only)"),
+                });
+            }
         }
     }
 
@@ -1189,6 +1267,7 @@ pub(crate) async fn connect_qmp_with_child_check(
 pub(crate) async fn connect_agent_with_child_check(
     endpoint: &AgentSerialEndpoint,
     vsock_cid: Option<u32>,
+    vsock_port: u32,
     fs_servers: HashMap<u32, Arc<HostFsServer>>,
     timeout: Duration,
     child: &mut Child,
@@ -1196,17 +1275,11 @@ pub(crate) async fn connect_agent_with_child_check(
     serial_log: &Path,
 ) -> VmmResult<AgentClient> {
     #[cfg(not(target_os = "linux"))]
-    let _ = vsock_cid;
+    let _ = (vsock_cid, vsock_port);
     let connect_fut = async {
         #[cfg(target_os = "linux")]
         if let Some(cid) = vsock_cid {
-            return AgentClient::connect_vsock(
-                cid,
-                oskit_proto::DEFAULT_VSOCK_PORT,
-                fs_servers,
-                timeout,
-            )
-            .await;
+            return AgentClient::connect_vsock(cid, vsock_port, fs_servers, timeout).await;
         }
         match endpoint {
             #[cfg(unix)]
@@ -1402,6 +1475,34 @@ pub fn stage_writable_uefi_vars(
     Ok(())
 }
 
+/// Copies or trims (skipping a 16 KiB `Virtualization.framework` header when present) a `vmapple`
+/// auxiliary storage image into a per-instance writable `dst` file.
+pub fn stage_writable_vmapple_aux(src: &Path, dst: &Path) -> VmmResult<()> {
+    const VZ_HEADER_BYTES: u64 = 16 * 1024;
+    const DEFAULT_AUX_BYTES: u64 = 32 * 1024 * 1024;
+
+    let _ = unseal_writable(dst);
+    if !src.as_os_str().is_empty() && src.is_file() {
+        let len = fs::metadata(src).map_err(|e| VmmError::io_path(src, e))?.len();
+        if len > VZ_HEADER_BYTES && (len % (1024 * 1024)) == VZ_HEADER_BYTES {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut reader = fs::File::open(src).map_err(|e| VmmError::io_path(src, e))?;
+            reader
+                .seek(SeekFrom::Start(VZ_HEADER_BYTES))
+                .map_err(|e| VmmError::io_path(src, e))?;
+            let mut writer = fs::File::create(dst).map_err(|e| VmmError::io_path(dst, e))?;
+            std::io::copy(&mut reader, &mut writer).map_err(|e| VmmError::io_path(dst, e))?;
+            writer.flush().map_err(|e| VmmError::io_path(dst, e))?;
+        } else if src != dst {
+            fs::copy(src, dst).map_err(|e| VmmError::io_path(dst, e))?;
+        }
+        let _ = unseal_writable(dst);
+    } else {
+        create_sparse_raw(dst, DEFAULT_AUX_BYTES)?;
+    }
+    Ok(())
+}
+
 fn prepare_boot_for_run(
     arch: crate::platform::Arch,
     boot: &BootConfig,
@@ -1444,6 +1545,33 @@ fn prepare_boot_for_run(
                     opencore_esp: opencore_esp.map(Path::to_path_buf),
                 },
                 Some(instance_vars),
+            ))
+        }
+        BootConfig::Vmapple {
+            bios,
+            aux,
+            config_bundle,
+            ecid,
+            serial,
+        } => {
+            let instance_aux = run_dir.join(UEFI_VARS_FILENAME);
+            stage_writable_vmapple_aux(aux, &instance_aux)?;
+            Ok((
+                BootConfig::Vmapple {
+                    bios: bios.clone(),
+                    aux: instance_aux.clone(),
+                    config_bundle: config_bundle.clone(),
+                    ecid: *ecid,
+                    serial: serial.clone(),
+                },
+                SnapshotBootRecord::Vmapple {
+                    bios: bios.clone(),
+                    has_aux: true,
+                    config_bundle: config_bundle.clone(),
+                    ecid: *ecid,
+                    serial: serial.clone(),
+                },
+                Some(instance_aux),
             ))
         }
     }
@@ -1490,6 +1618,31 @@ fn reconstruct_boot_for_restore(
                     vars: instance_vars,
                 },
                 opencore_esp.clone(),
+            ))
+        }
+        SnapshotBootRecord::Vmapple {
+            bios,
+            has_aux,
+            config_bundle,
+            ecid,
+            serial,
+        } => {
+            let instance_aux = instance_dir.join("vmapple_aux.img");
+            let src = if *has_aux && artifacts.uefi_vars.is_file() {
+                artifacts.uefi_vars.as_path()
+            } else {
+                Path::new("")
+            };
+            stage_writable_vmapple_aux(src, &instance_aux)?;
+            Ok((
+                BootConfig::Vmapple {
+                    bios: bios.clone(),
+                    aux: instance_aux,
+                    config_bundle: config_bundle.clone(),
+                    ecid: *ecid,
+                    serial: serial.clone(),
+                },
+                None,
             ))
         }
     }

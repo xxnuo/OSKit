@@ -1770,10 +1770,14 @@ fn mount_single_macos(
     let _ = std::process::Command::new("/sbin/ifconfig")
         .args(["lo0", "127.0.0.1", "up"])
         .status();
-    let _ = std::process::Command::new("/sbin/umount")
-        .args(["-f", target])
-        .status();
     std::fs::create_dir_all(target).map_err(|e| format!("mkdir {target} failed: {e}"))?;
+    let mount_target = std::fs::canonicalize(target)
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or_else(|| target.to_string());
+    let _ = std::process::Command::new("/sbin/umount")
+        .args(["-f", &mount_target])
+        .status();
 
     let mut server = NfsLoopbackServer::start(spec.vol_id, spec.read_only, rpc)
         .map_err(|e| format!("start loopback NFSv3 server failed: {e}"))?;
@@ -1788,12 +1792,12 @@ fn mount_single_macos(
     let mut last_err = String::new();
     for opts in &candidates {
         match std::process::Command::new("/sbin/mount_nfs")
-            .args(["-o", opts, "127.0.0.1:/", target])
+            .args(["-o", opts, "127.0.0.1:/", &mount_target])
             .output()
         {
             Ok(out) if out.status.success() => {
                 return Ok(NfsLoopbackMount {
-                    target: target.to_string(),
+                    target: mount_target,
                     server,
                 });
             }

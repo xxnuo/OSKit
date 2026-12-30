@@ -1611,17 +1611,44 @@ impl OskitEngine {
             .boot_mode
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("uefi"));
+        let explicit_vmapple = ireq
+            .boot_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("vmapple"));
+        let explicit_apple_vz = ireq
+            .boot_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("apple-vz") || m.eq_ignore_ascii_case("apple_vz"));
         if explicit_uefi {
             cfg.boot.mode = BootMode::Uefi;
             cfg.boot.kernel_filename = None;
             cfg.boot.initrd_filename = None;
             cfg.boot.cmdline = None;
+        } else if explicit_vmapple {
+            cfg.boot.mode = BootMode::Vmapple;
+            cfg.boot.machine = Some("vmapple".to_string());
+            cfg.boot.kernel_filename = None;
+            cfg.boot.initrd_filename = None;
+            cfg.boot.cmdline = None;
+        } else if explicit_apple_vz {
+            cfg.boot.mode = BootMode::AppleVz;
+            cfg.boot.machine = None;
+            cfg.boot.kernel_filename = None;
+            cfg.boot.initrd_filename = None;
+            cfg.boot.cmdline = None;
+        }
+        if let Some(ecid) = ireq.ecid {
+            cfg.boot.ecid = Some(ecid);
+        }
+        if let Some(serial) = ireq.serial_number.clone() {
+            cfg.boot.serial_number = Some(serial);
         }
 
         // Stage boot directory (`vmlinuz` + optional `initramfs`) without packing `base.raw`.
-        let resolved_kernel: Option<PathBuf> = if explicit_uefi {
-            None
-        } else {
+        let resolved_kernel: Option<PathBuf> =
+            if explicit_uefi || explicit_vmapple || explicit_apple_vz {
+                None
+            } else {
             match ireq.kernel_path.as_deref() {
                 Some(kp) if !kp.is_empty() => {
                     let p = PathBuf::from(kp);
@@ -1713,12 +1740,39 @@ impl OskitEngine {
                         .filter(|p| (cfg.os == "darwin" || cfg.os == "macos") && p.is_file())),
                 }
             };
-        let resolved_aux_img =
-            resolve_optional_file(ireq.auxiliary_img_path.as_deref(), "auxiliary.img")?;
+        let resolved_aux_img = resolve_optional_file(
+            ireq.auxiliary_img_path.as_deref(),
+            if explicit_vmapple {
+                "aux.img.trimmed"
+            } else {
+                "auxiliary.img"
+            },
+        )?
+        .or_else(|| {
+            raw_path
+                .parent()
+                .map(|p| p.join("auxiliary.img"))
+                .filter(|p| (cfg.os == "darwin" || cfg.os == "macos") && p.is_file())
+        });
         let resolved_hw_model =
             resolve_optional_file(ireq.hardware_model_path.as_deref(), "hardware_model.bin")?;
         let resolved_machine_id =
             resolve_optional_file(ireq.machine_id_path.as_deref(), "machine_id.bin")?;
+        let resolved_bundle_tcg = resolve_optional_file(
+            ireq.ambrosia_bundle_tcg_path.as_deref(),
+            "ambrosia-tcg.cpio",
+        )?;
+        let resolved_bundle_kvm = resolve_optional_file(
+            ireq.ambrosia_bundle_kvm_path.as_deref(),
+            "ambrosia-kvm.cpio",
+        )?;
+        if (resolved_bundle_tcg.is_some() || resolved_bundle_kvm.is_some())
+            && !explicit_apple_vz
+            && !explicit_uefi
+        {
+            cfg.boot.mode = BootMode::Vmapple;
+            cfg.boot.machine = Some("vmapple".to_string());
+        }
 
         let staged_boot_dir = if resolved_kernel.is_some()
             || resolved_initrd.is_some()
@@ -1727,6 +1781,8 @@ impl OskitEngine {
             || resolved_aux_img.is_some()
             || resolved_hw_model.is_some()
             || resolved_machine_id.is_some()
+            || resolved_bundle_tcg.is_some()
+            || resolved_bundle_kvm.is_some()
         {
             let tmp_boot = self
                 .image_db
@@ -1774,6 +1830,14 @@ impl OskitEngine {
             }
             if let Some(ref mp) = resolved_machine_id {
                 fs::copy(mp, tmp_boot.join("machine_id.bin"))
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+            }
+            if let Some(ref b_tcg) = resolved_bundle_tcg {
+                fs::copy(b_tcg, tmp_boot.join("ambrosia-tcg.cpio"))
+                    .map_err(|e| HttpError::internal(e.to_string()))?;
+            }
+            if let Some(ref b_kvm) = resolved_bundle_kvm {
+                fs::copy(b_kvm, tmp_boot.join("ambrosia-kvm.cpio"))
                     .map_err(|e| HttpError::internal(e.to_string()))?;
             }
             Some(tmp_boot)

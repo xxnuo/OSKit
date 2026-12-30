@@ -1711,6 +1711,18 @@ fn cmd_dist(
         )?;
     }
 
+    // 4c. Archive macOS Apple Silicon HVF/VZ runtime (.tmp/runtime-darwin-arm64) when built
+    let darwin_arm64_rt_dir = root.join(".tmp/runtime-darwin-arm64");
+    if darwin_arm64_rt_dir.is_dir() {
+        let _ = copy_tree_recursive(
+            &darwin_arm64_rt_dir,
+            &out_dir.join("runtime-darwin-arm64"),
+            &out_dir,
+            "runtime-darwin-arm64",
+            &mut files,
+        )?;
+    }
+
     // 5. Archive Windows WHPX QEMU runtime (.tmp/runtime-windows, exe + 15 DLLs + firmware + keymaps)
     let win_rt_count = copy_tree_recursive(
         &win_rt_dir,

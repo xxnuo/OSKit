@@ -26,6 +26,14 @@ pub struct LocalImageImportRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambrosia_bundle_tcg_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambrosia_bundle_kvm_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,

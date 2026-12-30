@@ -20,4 +20,6 @@ pub use fs::*;
 
 pub const PROTOCOL_VERSION: u8 = VERSION;
 pub const DEFAULT_VSOCK_PORT: u32 = 1024;
+/// Default `AF_VSOCK` port for `macos/arm64` (`VirtualMac2,1`), avoiding Apple's built-in port `1024` daemon on Sequoia 15.
+pub const MACOS_ARM64_VSOCK_PORT: u32 = 10240;
 pub const VIRTIO_SERIAL_NAME: &str = "org.oskit.agent.0";

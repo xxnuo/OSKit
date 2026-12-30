@@ -659,3 +659,148 @@ fn linux_arm64_host_multi_guest_calibrations_and_pflash_padding() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn universal_vmapple_and_three_tier_dispatch_across_all_six_hosts() {
+    use oskit_vmm::{
+        ExecutionTier, MTTCG_MACOS_ARM64_CPU_MODEL, clamp_tcg_vcpus, stage_writable_vmapple_aux,
+    };
+
+    assert_eq!(clamp_tcg_vcpus(0), 1);
+    assert_eq!(clamp_tcg_vcpus(4), 4);
+    assert_eq!(clamp_tcg_vcpus(32), 8);
+
+    let dir = test_tmp_dir("vmapple-matrix");
+    let bios = dir.join("ambrosia.bin");
+    let aux = dir.join("aux.img.trimmed");
+    let bundle = dir.join("ambrosia-tcg.cpio");
+    let root = dir.join("disk.raw");
+    fs::write(&bios, b"ambrosia").unwrap();
+    fs::write(&aux, vec![0u8; 4096]).unwrap();
+    fs::write(&bundle, b"070701").unwrap();
+    fs::write(&root, vec![0u8; 65536]).unwrap();
+
+    // Verify 16 KiB AppleVz auxiliary header trimming (`32 MiB + 16 KiB` -> `32 MiB`).
+    let vz_aux = dir.join("vz_aux.img");
+    let mut vz_bytes = vec![0xEEu8; 16 * 1024];
+    vz_bytes.extend(vec![0x5Au8; 1024 * 1024]);
+    fs::write(&vz_aux, &vz_bytes).unwrap();
+    let trimmed_dst = dir.join("trimmed_out.img");
+    stage_writable_vmapple_aux(&vz_aux, &trimmed_dst).unwrap();
+    let trimmed_read = fs::read(&trimmed_dst).unwrap();
+    assert_eq!(trimmed_read.len(), 1024 * 1024);
+    assert!(trimmed_read.iter().all(|b| *b == 0x5A));
+
+    for host in HostPlatform::ALL {
+        let plan = AccelPlan::resolve_with_policy(
+            host,
+            GuestPlatform::MacosArm64,
+            MacosArm64Policy::UniversalVmapple,
+        )
+        .expect("UniversalVmapple must resolve on all 6 hosts");
+        assert_eq!(plan.effective_guest, GuestPlatform::MacosArm64);
+
+        match host {
+            HostPlatform::DarwinArm64 => {
+                assert_eq!(plan.backend, AccelBackend::Hvf);
+                assert_eq!(plan.execution_tier(), ExecutionTier::Tier1Native);
+            }
+            HostPlatform::LinuxArm64 => {
+                assert_eq!(plan.backend, AccelBackend::Kvm);
+                assert_eq!(plan.execution_tier(), ExecutionTier::Tier1Native);
+            }
+            HostPlatform::WindowsArm64 => {
+                assert_eq!(plan.backend, AccelBackend::Whpx { migration_on: true });
+                assert_eq!(plan.execution_tier(), ExecutionTier::Tier1Native);
+            }
+            HostPlatform::LinuxAmd64 | HostPlatform::WindowsAmd64 | HostPlatform::DarwinAmd64 => {
+                assert_eq!(
+                    plan.backend,
+                    AccelBackend::Mttcg {
+                        tb_size_mib: DEFAULT_MTTCG_TB_SIZE_MIB
+                    }
+                );
+                assert_eq!(plan.cpu_arg, MTTCG_MACOS_ARM64_CPU_MODEL);
+                assert_eq!(plan.execution_tier(), ExecutionTier::Tier3FullSystem);
+            }
+        }
+
+        let cmd = QemuCommandBuilder::new(plan, 16, 8192)
+            .storage(StorageLayout::Direct {
+                root: Some(sample_disk(root.clone(), ROOT_IOTHREAD_ID, ROOT_DISK_SERIAL)),
+                volumes: Vec::new(),
+            })
+            .boot(BootConfig::Vmapple {
+                bios: bios.clone(),
+                aux: aux.clone(),
+                config_bundle: Some(bundle.clone()),
+                ecid: 0x0123_4567_89ab_cdef,
+                serial: Some("OSKITMAC27".to_string()),
+            })
+            .build()
+            .unwrap()
+            .join(" ");
+
+        assert!(cmd.contains("vmapple,uuid=0x0123456789abcdef"));
+        assert!(cmd.contains("-bios"));
+        assert!(cmd.contains("addr=0x120000000,force-raw=on"));
+        assert!(cmd.contains("vmapple-virtio-blk-pci,id=vblk-aux,variant=aux,drive=vmapple-aux"));
+        assert!(cmd.contains("vmapple-virtio-blk-pci,id=vblk-root,variant=root,drive=drive-root"));
+        assert!(cmd.contains("vmapple-cfg.serial=OSKITMAC27"));
+        assert!(!cmd.contains("virtio-rng-pci"));
+        assert!(!cmd.contains("ramfb"));
+        if host.arch() == Arch::Amd64 {
+            assert!(cmd.contains("-smp 8"));
+        }
+    }
+
+    // Verify `PreferRootstock` on `linux-amd64` and WarmRestore omitting `-device loader`.
+    let rs_plan = AccelPlan::resolve_with_policy(
+        HostPlatform::LinuxAmd64,
+        GuestPlatform::MacosArm64,
+        MacosArm64Policy::PreferRootstock,
+    )
+    .unwrap();
+    assert_eq!(rs_plan.backend, AccelBackend::Rootstock);
+    assert_eq!(rs_plan.execution_tier(), ExecutionTier::Tier3FullSystem);
+    let rs_warm = QemuCommandBuilder::new(rs_plan, 8, 8192)
+        .memory_mode(MemoryBackendMode::WarmRestore {
+            readonly_ram_path: dir.join("ram.bin"),
+            incoming: IncomingSource::Defer,
+        })
+        .storage(StorageLayout::all_null_slots(64 * 1024 * 1024 * 1024))
+        .boot(BootConfig::Vmapple {
+            bios,
+            aux,
+            config_bundle: Some(bundle),
+            ecid: 0xfeed_beef,
+            serial: None,
+        })
+        .agent_serial(AgentSerialEndpoint::Tcp("127.0.0.1:19001".parse().unwrap()))
+        .rootstock_store_path(Some(dir.join("rs.cache")))
+        .build()
+        .unwrap()
+        .join(" ");
+    assert!(rs_warm.contains("-accel rootstock,store="));
+    assert!(!rs_warm.contains("addr=0x120000000"), "WarmRestore must not overwrite restored RAM at 0x120000000");
+    assert!(rs_warm.contains("vmapple-virtio-blk-pci,id=vblk-slot0,variant=root,drive=slot0"));
+    assert!(rs_warm.contains("oskit-vsock-pci,id=vsock0,guest-cid=3,guest-port=10240,chardev=agent0"));
+
+    let rs_key = oskit_vmm::SnapshotKey::new(
+        "sha256:test",
+        GuestPlatform::MacosArm64,
+        4,
+        8192,
+        format!("11.2.0+{}", AccelBackend::Rootstock.label()),
+    );
+    let tcg_key = oskit_vmm::SnapshotKey::new(
+        "sha256:test",
+        GuestPlatform::MacosArm64,
+        4,
+        8192,
+        format!("11.2.0+{}", AccelBackend::Mttcg { tb_size_mib: 1024 }.label()),
+    );
+    assert_ne!(rs_key.fingerprint(), tcg_key.fingerprint());
+
+    let _ = fs::remove_dir_all(&dir);
+}

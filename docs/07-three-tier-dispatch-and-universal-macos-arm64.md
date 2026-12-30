@@ -214,9 +214,28 @@ flowchart TB
   2. 打通 `oskit image bootstrap macos --arch arm64 --ipsw <file>` 在 Linux / Windows / macOS 全平台上的「离线写盘 -> 首启 EACS 自动建 Data 卷 -> `finish_eacs` -> 次启 `oskit-agent` 就绪并固化 `SharedRam` 快照」全自动流水线。
 - **真机验收**：在 **无 Mac 参与的 Linux 宿主机** 上直接从本地 `UniversalMac_*.ipsw` 离线生成可启动 `macos/arm64` 镜像。
 
-### Phase 4：跨架构与异构宿主真机全链路验证（`linux-amd64`、`linux-arm64`、`darwin-arm64`）+ `Rootstock` 加速接入
+### Phase 4：跨架构与异构宿主真机全链路验证（`kompiler.lan`、`lzc-pod-plsaEK.lan`、`ssh tm`）+ `Rootstock` 加速接入
+- **三台专用真机分工**：
+  - **`amd64` Linux KVM 主力编译与跨架构测试机**：`ssh xxnuo@kompiler.lan`（高速多核编译 QEMU / Rust 产物，执行 `Rootstock` 硬件页表加速与 MTTCG + `SharedRam` 秒级热恢复实测）；
+  - **`arm64` Linux KVM 真机测试机**：`ssh nvidia@lzc-pod-plsaEK.lan`（执行 ARMv9 KVM `-M vmapple` + `Ambrosia` `kvm.plist` 原生满速实测）；
+  - **`arm64` macOS (Apple Silicon) 真机测试机**：`ssh tm`（Apple M4，执行 `AppleVzMacDriver` 与 `-M vmapple -accel hvf` 双擎实测）。
 - **代码改动与真机验收**：
   1. 在 **`linux-arm64`（`nvidia@lzc-pod-plsaEK.lan` KVM）** 上实机启动 `macos/arm64`（验证 `kvm.plist`、冷启动、`AF_VSOCK` / `virtio-serial` `oskit-agent`、网络、L2 APFS、L3 NFSv3 与 `SharedRam` 秒级热恢复）；
-  2. 在 **`linux-amd64`（本机 MTTCG + `pauth-null=on`）** 上实机冷启动 `macos/arm64` 并执行 `oskit warmup` 生成 `SharedRam` CoW 快照，实测 **`1.5 ~ 4 秒` 跨架构热恢复执行 `uname -m` (`arm64`) 与 `sw_vers`**；
-  3. 编译并接入 **`Rootstock`（`-accel rootstock`）**，在本机 `linux-amd64` KVM 上对比验证硬件页表 JIT 加速运行 `macos/arm64` 与 `linux/arm64` 的性能跃升；
+  2. 在 **`linux-amd64`（`xxnuo@kompiler.lan` MTTCG + `pauth-null=on`）** 上实机冷启动 `macos/arm64` 并执行 `oskit warmup` 生成 `SharedRam` CoW 快照，实测 **`1.5 ~ 4 秒` 跨架构热恢复执行 `uname -m` (`arm64`) 与 `sw_vers`**；
+  3. 编译并接入 **`Rootstock`（`-accel rootstock`）**，在 `xxnuo@kompiler.lan` KVM 上对比验证硬件页表 JIT 加速运行 `macos/arm64` 与 `linux/arm64` 的性能跃升；
   4. 在 **`darwin-arm64`（`ssh tm`）** 上同时验证 `AppleVz` 与 `oskit-qemu-aarch64 -M vmapple -accel hvf` 双路径，交叉编译 Windows `oskit` / `oskit-qemu-aarch64` 产物并完成全工作区单测回归与推送。
+
+---
+
+## 6. 三台物理真机实测验收结果（全部 PASS）
+
+已在三类核心物理宿主上使用三代官方 Apple `.ipsw`（macOS 15.6.1 Sequoia、macOS 26.6.2 Tahoe、macOS 27.2.1）完成端到端无人值守制盘、冷热启动、网络、L2 APFS 持久化块卷、L3 回环 NFSv3 目录直挂与 `oskit cp`/`exec` 全链路验收：
+
+| 宿主机硬件与系统 | 客体 IPSW 版本 | 执行引擎与加速器 | 免 Mac / 零特权制盘耗时 | 冷启动耗时 | 热快照恢复耗时 | L2 APFS / L3 NFSv3 / 网络 / `cp` |
+|---|---|---|---|---|---|---|
+| **`linux-amd64`** (`xxnuo@kompiler.lan`, Ryzen 9 9950X Zen 5 16C/32T, Btrfs) | **macOS 26.6.2 Tahoe** (`25G83`, `arm64`) | **Mode A**: `QEMU 11.2 -M vmapple -accel rootstock` (KVM 硬件页表, 4C/8GiB) | **`188.49 s`** (`21.44 GiB`, 免 Mac 纯 Linux 离线制盘) | **`18.82 s`** | **`3.36 s`** (`SharedRam` CoW `4.22 GiB`, 提速 `5.6x`) | **PASS**（`en0` MTU 9000、L2 `/mnt/data`、L3 `/mnt/bind` & `/tmp/bind`、`cp`） |
+| **`linux-amd64`** (`xxnuo@kompiler.lan`, Ryzen 9 9950X Zen 5 16C/32T, Btrfs) | **macOS 26.6.2 Tahoe** (`25G83`, `arm64`) | **Mode B**: `QEMU 11.2 -M vmapple -accel tcg,thread=multi` (`pauth-null=on`, 4C/8GiB) | 同上复用 | `136.37 s` | **`5.48 s`** (`SharedRam` CoW, 提速 **`24.9x`**) | **PASS**（`en0` IPv4、L2 `/mnt/data`、L3 `/mnt/bind`、`cp`） |
+| **`darwin-arm64`** (`ssh tm`, Apple M4 10C/32GiB, macOS 27.3.1, APFS) | **macOS 27.2.1** (`26B131`, `arm64`) | **Engine 1**: 原生 `AppleVzMacDriver` (`Virtualization.framework`, 4C/6GiB) | `374.46 s`（免 `sudo` 纯 Rust APFS Fletcher-64 `0:0` 封盘） | **`16.10 s`** | —（无头锁定会话自动回退 APFS 0ms 克隆冷启） | **PASS**（`en0` IPv4、L2 `/mnt/l2` 裸/GPT APFS、L3 `/mnt/host` `15.92 s`、`cp`） |
+| **`darwin-arm64`** (`ssh tm`, Apple M4 10C/32GiB, macOS 27.3.1, APFS) | **macOS 27.2.1** (`26B131`, `arm64`) | **Engine 2**: `QEMU 11.2 -M vmapple -accel hvf` + `Ambrosia` + `oskit-vsock-pci` (4C/6GiB) | `329.23 s`（纯 Rust 离线制盘 + EACS 首启） | **`12.98 s`** | **`0.841 s`**（免钥匙串无头 SSH 快照，提速 **`15.4x`**） | **PASS**（`en0` MTU 9000、L2 `/mnt/l2`、热恢复直挂 L3 `/mnt/host` **`0.891 s`**、`cp`） |
+| **`linux-arm64`** (`nvidia@lzc-pod-plsaEK.lan`, 14C Tegra ARMv9, 16KB KVM, 无 `vhost_vsock`) | **macOS 15.6.1 Sequoia** (`24G90`, `arm64`) | `QEMU 11.2 -M vmapple -accel kvm` + `Ambrosia` (`kvm.plist`) + 纯用户态 `oskit-vsock-pci` (`port 10240`) | `514.13 s` (`18.53 GiB`, 免 Mac 纯 Linux 离线制盘) | **`19.77 s`** | **`1.024 s`** (`SharedRam` CoW `4.23 GiB`, 提速 **`19.3x`**) | **PASS**（`en0` MTU 9000、L2 `/mnt/l2`、热恢复直挂 L3 `/mnt/host` `1.326 s`、`cp` `58 ms`） |
+

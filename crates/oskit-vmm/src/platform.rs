@@ -31,6 +31,35 @@ pub const MTTCG_AMD64_CPU_MODEL: &str = "max,l3-cache=off,-avx512f";
 /// Reduced-overhead MTTCG CPU flags when emulating `arm64`.
 pub const MTTCG_ARM64_CPU_MODEL: &str = "max,sve=off,sme=off,pauth=off";
 
+/// Reduced-overhead MTTCG CPU flags for `macos/arm64` (`arm64e` ABI with zero-cost `pauth-null`).
+pub const MTTCG_MACOS_ARM64_CPU_MODEL: &str = "max,sve=off,sme=off,pauth-null=on";
+
+/// Maximum vCPU count under software MTTCG to avoid internal lock & TLB shootdown contention.
+pub const MAX_MTTCG_VCPUS: u32 = 8;
+
+/// Clamps vCPU count for software MTTCG runs (`1..=8`).
+pub const fn clamp_tcg_vcpus(requested: u32) -> u32 {
+    if requested == 0 {
+        1
+    } else if requested > MAX_MTTCG_VCPUS {
+        MAX_MTTCG_VCPUS
+    } else {
+        requested
+    }
+}
+
+/// Three-tier execution dispatch classification (`07-three-tier-dispatch-and-universal-macos-arm64.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionTier {
+    /// Tier 1: Same-architecture native hardware virtualization (`KVM` / `HVF` / `WHPX` / `AppleVz`).
+    Tier1Native,
+    /// Tier 2: Same-architecture 4KB Linux micro-VM + user-mode binary translator (`Rosetta 2` / `FEX` / `Rootstock-user`).
+    Tier2UserspaceMicroVm,
+    /// Tier 3: Cross-architecture full-system execution (`Rootstock` KVM hardware paging or `MTTCG` + `SharedRam`).
+    Tier3FullSystem,
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PlatformError {
     #[error("unsupported host OS/architecture combination: {os}/{arch}")]
@@ -323,15 +352,20 @@ impl FromStr for GuestPlatform {
     }
 }
 
-/// Resolution policy when a non-`darwin-arm64` host requests `macos/arm64`.
+/// Resolution policy when requesting `macos/arm64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MacosArm64Policy {
-    /// Return a clear error advising fallback to `macos/amd64`.
+    /// Require Apple Silicon `Virtualization.framework` (`AppleVz`), returning an error on other hosts.
     #[default]
     Reject,
-    /// Automatically substitute `macos/amd64` and record a fallback note.
+    /// Automatically substitute `macos/amd64` on non-`darwin-arm64` hosts and record a fallback note.
     FallbackToMacosAmd64,
+    /// Run `macos/arm64` universally across all 6 hosts via QEMU 11.2 `-M vmapple` + `Ambrosia`
+    /// (`HVF` on `darwin-arm64`, `KVM` on `linux-arm64`, `WHPX` on `windows-arm64`, `MTTCG` on `amd64`).
+    UniversalVmapple,
+    /// Same as [`Self::UniversalVmapple`], preferring `-accel rootstock` hardware-paged translation on `linux-amd64`.
+    PreferRootstock,
 }
 
 /// Hardware hypervisor or software translation engine selected for a `(Host, Guest)` pair.
@@ -342,12 +376,13 @@ pub enum AccelBackend {
     Whpx { migration_on: bool },
     Hvf,
     AppleVz,
+    Rootstock,
     Mttcg { tb_size_mib: u32 },
 }
 
 impl AccelBackend {
     pub const fn is_native(self) -> bool {
-        !matches!(self, Self::Mttcg { .. })
+        !matches!(self, Self::Mttcg { .. } | Self::Rootstock)
     }
 
     pub const fn is_qemu(self) -> bool {
@@ -360,6 +395,7 @@ impl AccelBackend {
             Self::Whpx { .. } => "whpx",
             Self::Hvf => "hvf",
             Self::AppleVz => "apple-vz",
+            Self::Rootstock => "rootstock",
             Self::Mttcg { .. } => "mttcg",
         }
     }
@@ -375,6 +411,7 @@ impl AccelBackend {
             } => Some("whpx".to_string()),
             Self::Hvf => Some("hvf".to_string()),
             Self::AppleVz => None,
+            Self::Rootstock => Some("rootstock".to_string()),
             Self::Mttcg { tb_size_mib } => {
                 Some(format!("tcg,thread=multi,tb-size={tb_size_mib}"))
             }
@@ -405,32 +442,57 @@ impl AccelPlan {
         guest: GuestPlatform,
         policy: MacosArm64Policy,
     ) -> Result<Self, PlatformError> {
-        // Special rule: `macos/arm64` only runs natively via Apple Virtualization.framework on `darwin-arm64`.
         let (effective_guest, fallback_note) = if guest == GuestPlatform::MacosArm64 {
-            if host == HostPlatform::DarwinArm64 {
-                return Ok(Self {
-                    host,
-                    requested_guest: guest,
-                    effective_guest: guest,
-                    backend: AccelBackend::AppleVz,
-                    cpu_arg: "apple-silicon-vz".to_string(),
-                    fallback_note: None,
-                });
-            }
             match policy {
                 MacosArm64Policy::Reject => {
+                    if host == HostPlatform::DarwinArm64 {
+                        return Ok(Self {
+                            host,
+                            requested_guest: guest,
+                            effective_guest: guest,
+                            backend: AccelBackend::AppleVz,
+                            cpu_arg: "apple-silicon-vz".to_string(),
+                            fallback_note: None,
+                        });
+                    }
                     return Err(PlatformError::MacosArm64RequiresAppleSilicon {
                         host,
                         guest,
                         fallback: GuestPlatform::MacosAmd64,
                     });
                 }
-                MacosArm64Policy::FallbackToMacosAmd64 => (
-                    GuestPlatform::MacosAmd64,
-                    Some(format!(
-                        "host {host} cannot run native macos/arm64; automatically fell back to macos/amd64"
-                    )),
-                ),
+                MacosArm64Policy::FallbackToMacosAmd64 => {
+                    if host == HostPlatform::DarwinArm64 {
+                        return Ok(Self {
+                            host,
+                            requested_guest: guest,
+                            effective_guest: guest,
+                            backend: AccelBackend::AppleVz,
+                            cpu_arg: "apple-silicon-vz".to_string(),
+                            fallback_note: None,
+                        });
+                    }
+                    (
+                        GuestPlatform::MacosAmd64,
+                        Some(format!(
+                            "host {host} cannot run native AppleVz macos/arm64; automatically fell back to macos/amd64"
+                        )),
+                    )
+                }
+                MacosArm64Policy::UniversalVmapple => (guest, None),
+                MacosArm64Policy::PreferRootstock => {
+                    if host == HostPlatform::LinuxAmd64 {
+                        return Ok(Self {
+                            host,
+                            requested_guest: guest,
+                            effective_guest: guest,
+                            backend: AccelBackend::Rootstock,
+                            cpu_arg: "max".to_string(),
+                            fallback_note: None,
+                        });
+                    }
+                    (guest, None)
+                }
             }
         } else {
             (guest, None)
@@ -466,6 +528,16 @@ impl AccelPlan {
 
     pub const fn uses_apple_vz(&self) -> bool {
         matches!(self.backend, AccelBackend::AppleVz)
+    }
+
+    pub const fn execution_tier(&self) -> ExecutionTier {
+        match self.backend {
+            AccelBackend::Kvm
+            | AccelBackend::Whpx { .. }
+            | AccelBackend::Hvf
+            | AccelBackend::AppleVz => ExecutionTier::Tier1Native,
+            AccelBackend::Rootstock | AccelBackend::Mttcg { .. } => ExecutionTier::Tier3FullSystem,
+        }
     }
 }
 
@@ -572,34 +644,40 @@ fn build_cpu_arg(backend: AccelBackend, guest: GuestPlatform) -> String {
         (AccelBackend::Mttcg { .. }, GuestPlatform::LinuxArm64 | GuestPlatform::WindowsArm64) => {
             MTTCG_ARM64_CPU_MODEL.to_string()
         }
+        (AccelBackend::Mttcg { .. }, GuestPlatform::MacosArm64) => {
+            MTTCG_MACOS_ARM64_CPU_MODEL.to_string()
+        }
+        (AccelBackend::Rootstock, _) => "max".to_string(),
 
         // Same-architecture native acceleration.
         (AccelBackend::Kvm, GuestPlatform::LinuxAmd64) => "host,migratable=on".to_string(),
         (AccelBackend::Kvm, GuestPlatform::WindowsAmd64) => {
             format!("host,migratable=on,{hv_suffix}")
         }
-        (AccelBackend::Kvm, GuestPlatform::LinuxArm64) => "host".to_string(),
+        (AccelBackend::Kvm, GuestPlatform::LinuxArm64 | GuestPlatform::MacosArm64) => {
+            "host".to_string()
+        }
         (AccelBackend::Kvm, GuestPlatform::WindowsArm64) => windows_arm64_kvm_cpu_arg(),
 
         (AccelBackend::Whpx { .. }, GuestPlatform::LinuxAmd64) => "host".to_string(),
         (AccelBackend::Whpx { .. }, GuestPlatform::WindowsAmd64) => {
             format!("host,{hv_suffix}")
         }
-        (AccelBackend::Whpx { .. }, GuestPlatform::LinuxArm64 | GuestPlatform::WindowsArm64) => {
-            "host".to_string()
-        }
+        (
+            AccelBackend::Whpx { .. },
+            GuestPlatform::LinuxArm64 | GuestPlatform::WindowsArm64 | GuestPlatform::MacosArm64,
+        ) => "host".to_string(),
 
         (AccelBackend::Hvf, GuestPlatform::LinuxAmd64) => "host,-invtsc".to_string(),
         (AccelBackend::Hvf, GuestPlatform::WindowsAmd64) => {
             format!("host,-invtsc,{hv_suffix}")
         }
-        (AccelBackend::Hvf, GuestPlatform::LinuxArm64 | GuestPlatform::WindowsArm64) => {
-            "host".to_string()
-        }
+        (
+            AccelBackend::Hvf,
+            GuestPlatform::LinuxArm64 | GuestPlatform::WindowsArm64 | GuestPlatform::MacosArm64,
+        ) => "host".to_string(),
 
-        (AccelBackend::AppleVz, _) | (_, GuestPlatform::MacosArm64) => {
-            "apple-silicon-vz".to_string()
-        }
+        (AccelBackend::AppleVz, _) => "apple-silicon-vz".to_string(),
     }
 }
 

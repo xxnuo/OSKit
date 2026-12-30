@@ -32,9 +32,10 @@ pub use binary::{
 };
 pub use error::{VmmError, VmmResult};
 pub use platform::{
-    AccelBackend, AccelPlan, Arch, DEFAULT_MTTCG_TB_SIZE_MIB, GuestOs, GuestPlatform,
-    HYPERV_ENLIGHTENMENTS, HostOs, HostPlatform, MACOS_AMD64_CPU_FEATURES, MTTCG_AMD64_CPU_MODEL,
-    MTTCG_ARM64_CPU_MODEL, MacosArm64Policy, PlatformError, format_macos_smp_arg,
+    AccelBackend, AccelPlan, Arch, DEFAULT_MTTCG_TB_SIZE_MIB, ExecutionTier, GuestOs,
+    GuestPlatform, HYPERV_ENLIGHTENMENTS, HostOs, HostPlatform, MACOS_AMD64_CPU_FEATURES,
+    MAX_MTTCG_VCPUS, MTTCG_AMD64_CPU_MODEL, MTTCG_ARM64_CPU_MODEL, MTTCG_MACOS_ARM64_CPU_MODEL,
+    MacosArm64Policy, PlatformError, clamp_tcg_vcpus, format_macos_smp_arg,
 };
 pub use qmp::{QmpClient, QmpError, QmpEvent, QmpStatus, QmpVersion};
 pub use snapshot::{
@@ -43,7 +44,7 @@ pub use snapshot::{
     SnapshotArtifacts, SnapshotBootRecord, SnapshotError, SnapshotKey, SnapshotManager,
     SnapshotMetadata, UEFI_VARS_FILENAME, VMSTATE_BIN_FILENAME, WarmupSnapshotRequest,
     ensure_arm64_pflash_code, generate_entropy_seed, stage_writable_uefi_vars,
-    validate_snapshot_dir,
+    stage_writable_vmapple_aux, validate_snapshot_dir,
 };
 pub use vm::{
     BootKind, HostBindMountAttachment, PersistedVmRecord, RunningVm, StaleCleanupReport,

@@ -390,9 +390,72 @@ impl OskitEngine {
                     BootConfig::None
                 }
             }
+            BootMode::Vmapple => {
+                let bios = record
+                    .boot_dir
+                    .as_ref()
+                    .map(|d| d.join("ambrosia.bin"))
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        self.vm_mgr
+                            .runtime_paths()
+                            .share_dir
+                            .as_ref()
+                            .map(|d| d.join("ambrosia.bin"))
+                            .filter(|p| p.is_file())
+                    })
+                    .unwrap_or_default();
+                let aux = record
+                    .boot_dir
+                    .as_ref()
+                    .and_then(|d| {
+                        ["auxiliary.img", "aux.img.trimmed"]
+                            .into_iter()
+                            .map(|n| d.join(n))
+                            .find(|p| p.is_file())
+                    })
+                    .unwrap_or_default();
+                let host_needs_kvm_patch = matches!(
+                    (std::env::consts::OS, std::env::consts::ARCH),
+                    ("linux", "aarch64") | ("windows", "aarch64")
+                );
+                let config_bundle = record.boot_dir.as_ref().and_then(|d| {
+                    let order = if host_needs_kvm_patch {
+                        ["ambrosia-kvm.cpio", "ambrosia-tcg.cpio", "config.cpio"]
+                    } else {
+                        ["ambrosia-tcg.cpio", "config.cpio", "ambrosia-kvm.cpio"]
+                    };
+                    order.into_iter().map(|n| d.join(n)).find(|p| p.is_file())
+                });
+                BootConfig::Vmapple {
+                    bios,
+                    aux,
+                    config_bundle,
+                    ecid: record.config.boot.ecid.unwrap_or(0x1234_5678_9abc_def0),
+                    serial: record.config.boot.serial_number.clone(),
+                }
+            }
         };
 
         let mut spec = VmSpec::new(vm_id, record.id.clone(), guest);
+        if record.config.boot.mode == BootMode::Vmapple {
+            let want_rootstock = std::env::var("OSKIT_MACOS_ARM64_ACCEL")
+                .ok()
+                .is_some_and(|v| v.eq_ignore_ascii_case("rootstock"))
+                || (std::env::consts::OS == "linux"
+                    && std::env::consts::ARCH == "x86_64"
+                    && std::env::var("OSKIT_DISABLE_ROOTSTOCK").is_err()
+                    && self.should_use_rootstock_for_macos());
+            if want_rootstock {
+                spec.macos_arm64_policy = oskit_vmm::MacosArm64Policy::PreferRootstock;
+                let cache_dir = self.paths.root.join("cache").join("rootstock");
+                let _ = fs::create_dir_all(&cache_dir);
+                let safe_id = record.id.replace([':', '/'], "-");
+                spec.rootstock_store_path = Some(cache_dir.join(format!("{safe_id}.cache")));
+            } else {
+                spec.macos_arm64_policy = oskit_vmm::MacosArm64Policy::UniversalVmapple;
+            }
+        }
         spec.cpus = cpus.max(1);
         spec.memory_mib = memory_mib.max(64);
         spec.ephemeral = ephemeral;
@@ -423,6 +486,39 @@ impl OskitEngine {
             .filter(|p| p.is_file());
         spec.wait_for_agent = true;
         Ok(spec)
+    }
+
+    fn should_use_rootstock_for_macos(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            if std::env::var("OSKIT_MACOS_ARM64_ACCEL")
+                .ok()
+                .is_some_and(|v| v.eq_ignore_ascii_case("tcg") || v.eq_ignore_ascii_case("mttcg"))
+            {
+                return false;
+            }
+            let rt = self.vm_mgr.runtime_paths();
+            let Some(ref share) = rt.share_dir else {
+                return false;
+            };
+            if !share.join("rootstock.bin").is_file() {
+                return false;
+            }
+            let Ok(qemu) = rt.binary_for(oskit_vmm::Arch::Arm64) else {
+                return false;
+            };
+            // Fast 50ms probe (`-machine none -accel rootstock,check=26.6.2`): exits 0 when this
+            // x86_64 CPU + `/dev/kvm` supports Rootstock for macOS arm64e guests.
+            let mut cmd = std::process::Command::new(&qemu.path);
+            cmd.arg("-L")
+                .arg(share)
+                .args(["-machine", "none", "-accel", "rootstock,check=26.6.2"]);
+            return cmd.output().is_ok_and(|o| o.status.success());
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            false
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1509,6 +1605,9 @@ impl OskitEngine {
                     {
                         Ok(vm) => vm,
                         Err(e) => {
+                            for h in stream_handles.drain(..) {
+                                h.shutdown().await;
+                            }
                             for net in &attached_networks {
                                 net.detach_vm(&container.id).await;
                             }
@@ -1529,6 +1628,9 @@ impl OskitEngine {
             {
                 Ok(vm) => vm,
                 Err(e) => {
+                    for h in stream_handles.drain(..) {
+                        h.shutdown().await;
+                    }
                     for net in &attached_networks {
                         net.detach_vm(&container.id).await;
                     }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oskit_net::NetBackendAttachment;
-use oskit_proto::{DEFAULT_VSOCK_PORT, GuestBindMountSpec, InitInstanceRequest, MountSpec, NetConfig};
+use oskit_proto::{GuestBindMountSpec, InitInstanceRequest, MountSpec, NetConfig};
 use oskit_store::{
     BindMountSpec, BindMountTransport, DiskAttachment, HostFsServer, OverlayStrategy,
     RootDiskManager, RootDiskPrepareOpts, VhostUserFsDaemon, VhostUserFsDescriptor,
@@ -14,7 +14,7 @@ use oskit_store::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::process::Child;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::agent_client::AgentClient;
 use crate::args::{
@@ -31,7 +31,7 @@ use crate::snapshot::{
     allocate_qmp_endpoint, cleanup_short_instance_sockets, connect_agent_with_child_check,
     connect_qmp_with_child_check, format_failure_logs, generate_entropy_seed, now_unix_nanos,
     ensure_arm64_pflash_code, resolve_effective_agent_channel, spawn_qemu_process,
-    stage_writable_uefi_vars,
+    stage_writable_uefi_vars, stage_writable_vmapple_aux,
 };
 use crate::vz_macos::{AppleVzConfig, AppleVzMacDriver, VmmBackendKind};
 
@@ -89,6 +89,7 @@ pub struct VmSpec {
     pub cold_disk_bus: ColdDiskBus,
     pub boot: BootConfig,
     pub opencore_esp: Option<PathBuf>,
+    pub rootstock_store_path: Option<PathBuf>,
     pub apple_vz_auxiliary_storage: Option<PathBuf>,
     pub apple_vz_hardware_model: Option<PathBuf>,
     pub apple_vz_machine_id: Option<PathBuf>,
@@ -133,6 +134,7 @@ impl VmSpec {
             cold_disk_bus: ColdDiskBus::VirtioBlk,
             boot: BootConfig::None,
             opencore_esp: None,
+            rootstock_store_path: None,
             apple_vz_auxiliary_storage: None,
             apple_vz_hardware_model: None,
             apple_vz_machine_id: None,
@@ -275,11 +277,13 @@ impl VmManager {
         let qemu_ver = if plan.uses_apple_vz() {
             "apple-vz".to_string()
         } else {
-            self.runtime
+            let ver = self
+                .runtime
                 .binary_for(plan.effective_guest.arch())?
                 .version
                 .clone()
-                .unwrap_or_else(|| "unknown".to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            format!("{ver}+{}", plan.backend.label())
         };
         Ok(SnapshotKey::new(
             &spec.image_id,
@@ -368,24 +372,23 @@ impl VmManager {
         Ok(report)
     }
 
-    /// Captures or refreshes a `SharedRam` CoW warmup snapshot for `spec`.
+    /// Captures or refreshes a `SharedRam` CoW warmup snapshot (or native `AppleVz` state snapshot) for `spec`.
     pub async fn warmup(&self, spec: VmSpec) -> VmmResult<SnapshotMetadata> {
         let plan = AccelPlan::resolve_with_policy(self.host, spec.guest, spec.macos_arm64_policy)?;
         if plan.uses_apple_vz() {
-            return Err(VmmError::InvalidConfig(
-                "QEMU SharedRam warmup is for QEMU guests; use RunningVm::save_apple_vz_state on darwin-arm64".to_string(),
-            ));
+            return self.warmup_apple_vz(spec, plan).await;
         }
         let qemu_bin = self.runtime.binary_for(plan.effective_guest.arch())?;
+        let ver = qemu_bin
+            .version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
         let key = SnapshotKey::new(
             &spec.image_id,
             plan.effective_guest,
             spec.cpus,
             spec.memory_mib,
-            qemu_bin
-                .version
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string()),
+            format!("{ver}+{}", plan.backend.label()),
         );
         let boot = self.resolve_boot_config(&spec.boot, plan.effective_guest.arch(), &PathBuf::new())?;
         self.snapshots
@@ -399,6 +402,7 @@ impl VmManager {
                 overlay_strategy: spec.overlay_strategy,
                 boot,
                 opencore_esp: spec.opencore_esp,
+                rootstock_store_path: spec.rootstock_store_path,
                 wait_for_agent: spec.wait_for_agent,
                 agent_timeout: spec.agent_timeout,
                 qmp_timeout: spec.qmp_timeout,
@@ -417,7 +421,7 @@ impl VmManager {
     pub async fn boot_warm(&self, spec: VmSpec) -> VmmResult<RunningVm> {
         let plan = AccelPlan::resolve_with_policy(self.host, spec.guest, spec.macos_arm64_policy)?;
         if plan.uses_apple_vz() {
-            return self.boot_apple_vz(spec, plan, BootKind::Cold).await;
+            return self.boot_warm_apple_vz(spec, plan).await;
         }
         // VNC, `vhost-user-fs`, or non-VirtIO driverless fallback buses modify PCI topology
         // relative to the SharedRam snapshot template and therefore run cold.
@@ -501,6 +505,7 @@ impl VmManager {
                 vhost_user_fs,
                 networks: spec.networks.clone(),
                 opencore_esp: spec.opencore_esp.clone(),
+                rootstock_store_path: spec.rootstock_store_path.clone(),
                 vsock_cid: spec.vsock_cid,
                 hostname: spec.hostname.clone(),
                 guest_net_config: spec.guest_net_config.clone(),
@@ -656,6 +661,7 @@ impl VmManager {
             .cold_disk_bus(spec.cold_disk_bus)
             .boot(boot)
             .opencore_esp(spec.opencore_esp.clone())
+            .rootstock_store_path(spec.rootstock_store_path.clone())
             .qmp(qmp_ep.clone())
             .agent_serial(agent_ep.clone())
             .agent_transport(effective_agent_transport)
@@ -719,6 +725,7 @@ impl VmManager {
                     connect_agent_with_child_check(
                         &agent_ep,
                         effective_vsock_cid,
+                        crate::snapshot::default_vsock_port_for_guest(plan.effective_guest),
                         fs_servers,
                         spec.agent_timeout,
                         &mut child,
@@ -808,12 +815,349 @@ impl VmManager {
         })
     }
 
+    async fn warmup_apple_vz(
+        &self,
+        spec: VmSpec,
+        plan: AccelPlan,
+    ) -> VmmResult<SnapshotMetadata> {
+        use crate::snapshot::{SNAPSHOT_META_FILENAME, SnapshotBootRecord};
+        use oskit_store::clone_or_fallback;
+
+        let key = self.snapshot_key_for(&spec)?;
+        let final_dir = self.snapshots.snapshot_dir_for(&key);
+        let stage_dir = self
+            .snapshots
+            .snapshots_dir()
+            .join(format!(".staging-vz-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&stage_dir).map_err(|e| VmmError::io_path(&stage_dir, e))?;
+
+        let snap_root_path = stage_dir.join("vz_root.raw");
+        let root_disk = if let Some(ref base_raw) = spec.base_raw_disk {
+            let _ = clone_or_fallback(base_raw, &snap_root_path).map_err(VmmError::Store)?;
+            let sz = fs::metadata(&snap_root_path)
+                .map_err(|e| VmmError::io_path(&snap_root_path, e))?
+                .len();
+            Some(DiskAttachment {
+                path: snap_root_path.clone(),
+                format: oskit_store::DiskFormat::Raw,
+                backing_path: None,
+                virtual_size_bytes: sz,
+                iothread_id: "io0".to_string(),
+                num_queues: 1,
+                queue_size: 256,
+                aio: oskit_store::AioBackend::Threads,
+                cache_policy: oskit_store::DiskCachePolicy::Persistent,
+                cache_config: oskit_store::DiskCacheConfig {
+                    aio: oskit_store::AioBackend::Threads,
+                    policy: oskit_store::DiskCachePolicy::Persistent,
+                    direct: false,
+                    no_flush: false,
+                    detect_zeroes: oskit_store::DetectZeroesMode::Off,
+                    discard: oskit_store::DiscardMode::Unmap,
+                    write_cache: true,
+                    is_block_device: false,
+                },
+                readonly: false,
+                serial: "oskit-root".to_string(),
+                write_cache: true,
+                reflink_used: true,
+            })
+        } else {
+            None
+        };
+
+        let snap_aux = if let Some(ref aux_src) = spec.apple_vz_auxiliary_storage {
+            let dst = stage_dir.join("auxiliary.img");
+            let _ = clone_or_fallback(aux_src, &dst).map_err(VmmError::Store)?;
+            Some(dst)
+        } else {
+            None
+        };
+
+        let vz_cfg = AppleVzConfig {
+            vm_id: format!("vz-warmup-{}", &key.fingerprint()[..8]),
+            cpus: spec.cpus,
+            memory_mib: spec.memory_mib,
+            root_disk: root_disk.clone(),
+            auxiliary_storage: snap_aux,
+            hardware_model: spec.apple_vz_hardware_model.clone(),
+            machine_identifier: spec.apple_vz_machine_id.clone(),
+            serial_log: Some(stage_dir.join("serial.log")),
+            vsock_port: crate::snapshot::default_vsock_port_for_guest(spec.guest),
+            networks: Vec::new(),
+            ..AppleVzConfig::default()
+        };
+
+        let mut driver = match AppleVzMacDriver::start(vz_cfg).await {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(e);
+            }
+        };
+
+        let vzstate_path = stage_dir.join("vzstate.vzvmsave");
+        let capture_res: VmmResult<()> = async {
+            if spec.wait_for_agent {
+                let client = driver
+                    .connect_agent(HashMap::new(), spec.agent_timeout)
+                    .await?;
+                let _ = client.prepare_snapshot().await?;
+                drop(client);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            driver.pause().await?;
+            driver.save_state(&vzstate_path).await?;
+            Ok(())
+        }
+        .await;
+
+        let _ = driver.stop().await;
+        if let Err(e) = capture_res {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e);
+        }
+
+        let vmstate_bytes = fs::metadata(&vzstate_path)
+            .map_err(|e| VmmError::io_path(&vzstate_path, e))?
+            .len();
+        let root_disk_size_bytes = root_disk.as_ref().map_or(0, |d| d.virtual_size_bytes);
+        let ram_bytes = spec.memory_mib.saturating_mul(1024 * 1024);
+        let ram_allocated_bytes = allocated_bytes(&vzstate_path).unwrap_or(vmstate_bytes);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let meta = SnapshotMetadata {
+            fingerprint: key.fingerprint(),
+            key: key.clone(),
+            host_platform: plan.host,
+            accel_backend: plan.backend.label().to_string(),
+            root_disk_size_bytes,
+            ram_bytes,
+            ram_allocated_bytes,
+            ram_punched_zero_bytes: 0,
+            vmstate_bytes,
+            boot_record: SnapshotBootRecord::None,
+            full_vmstate: false,
+            created_at_unix: now_secs,
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&meta)
+            .map_err(|e| VmmError::InvalidConfig(e.to_string()))?;
+        fs::write(stage_dir.join(SNAPSHOT_META_FILENAME), meta_bytes)
+            .map_err(|e| VmmError::io_path(&stage_dir, e))?;
+
+        if final_dir.exists() {
+            let _ = fs::remove_dir_all(&final_dir);
+        }
+        fs::rename(&stage_dir, &final_dir).map_err(|e| VmmError::io_path(&final_dir, e))?;
+        Ok(meta)
+    }
+
+    async fn boot_warm_apple_vz(
+        &self,
+        spec: VmSpec,
+        plan: AccelPlan,
+    ) -> VmmResult<RunningVm> {
+        use crate::snapshot::SNAPSHOT_META_FILENAME;
+        use oskit_store::clone_or_fallback;
+
+        // `VZVirtualMachine.restoreMachineStateFromURL:` requires identical device topology
+        // (0 extra volumes and `VZNATNetworkDeviceAttachment`); fall back to APFS-cloned cold boot
+        // when custom L2 volumes or `VZFileHandleNetworkDeviceAttachment` bridges are attached.
+        if !spec.volumes.is_empty() || !spec.networks.is_empty() {
+            return self.boot_apple_vz(spec, plan, BootKind::ColdFallback).await;
+        }
+
+        let key = self.snapshot_key_for(&spec)?;
+        let snap_dir = self.snapshots.snapshot_dir_for(&key);
+        let vzstate_path = snap_dir.join("vzstate.vzvmsave");
+        let snap_meta_path = snap_dir.join(SNAPSHOT_META_FILENAME);
+        if !vzstate_path.is_file() || !snap_meta_path.is_file() {
+            if spec.auto_warmup_on_miss {
+                let _ = self.warmup_apple_vz(spec.clone(), plan.clone()).await?;
+            } else {
+                return self.boot_apple_vz(spec, plan, BootKind::ColdFallback).await;
+            }
+        }
+
+        if !vzstate_path.is_file() {
+            return self.boot_apple_vz(spec, plan, BootKind::ColdFallback).await;
+        }
+
+        let t0 = Instant::now();
+        let t_clone = Instant::now();
+        let instance_dir = self.instances_dir.join(&spec.vm_id);
+        fs::create_dir_all(&instance_dir).map_err(|e| VmmError::io_path(&instance_dir, e))?;
+
+        let snap_root = snap_dir.join("vz_root.raw");
+        let inst_root_path = instance_dir.join("root.raw");
+        let root_disk = if snap_root.is_file() {
+            let _ = clone_or_fallback(&snap_root, &inst_root_path)
+                .map_err(VmmError::Store)?;
+            let sz = fs::metadata(&inst_root_path)
+                .map_err(|e| VmmError::io_path(&inst_root_path, e))?
+                .len();
+            Some(DiskAttachment {
+                path: inst_root_path,
+                format: oskit_store::DiskFormat::Raw,
+                backing_path: None,
+                virtual_size_bytes: sz,
+                iothread_id: "io0".to_string(),
+                num_queues: 1,
+                queue_size: 256,
+                aio: oskit_store::AioBackend::Threads,
+                cache_policy: oskit_store::DiskCachePolicy::EphemeralUnsafe,
+                cache_config: oskit_store::DiskCacheConfig {
+                    aio: oskit_store::AioBackend::Threads,
+                    policy: oskit_store::DiskCachePolicy::EphemeralUnsafe,
+                    direct: false,
+                    no_flush: true,
+                    detect_zeroes: oskit_store::DetectZeroesMode::Off,
+                    discard: oskit_store::DiscardMode::Unmap,
+                    write_cache: true,
+                    is_block_device: false,
+                },
+                readonly: false,
+                serial: "oskit-root".to_string(),
+                write_cache: true,
+                reflink_used: true,
+            })
+        } else {
+            None
+        };
+
+        let snap_aux = snap_dir.join("auxiliary.img");
+        let inst_aux = if snap_aux.is_file() {
+            let dst = instance_dir.join("auxiliary.img");
+            let _ = clone_or_fallback(&snap_aux, &dst).map_err(VmmError::Store)?;
+            Some(dst)
+        } else {
+            None
+        };
+        let disk_clone_ms = t_clone.elapsed().as_millis() as u64;
+
+        let t_load = Instant::now();
+        let vz_cfg = AppleVzConfig {
+            vm_id: spec.vm_id.clone(),
+            cpus: spec.cpus,
+            memory_mib: spec.memory_mib,
+            root_disk: root_disk.clone(),
+            auxiliary_storage: inst_aux,
+            hardware_model: spec.apple_vz_hardware_model.clone(),
+            machine_identifier: spec.apple_vz_machine_id.clone(),
+            serial_log: Some(instance_dir.join("serial.log")),
+            vsock_port: crate::snapshot::default_vsock_port_for_guest(spec.guest),
+            restore_state_path: Some(vzstate_path),
+            ..AppleVzConfig::default()
+        };
+
+        let mut driver = match AppleVzMacDriver::start(vz_cfg).await {
+            Ok(d) => d,
+            Err(err) => {
+                warn!(
+                    vm_id = %spec.vm_id,
+                    error = %err,
+                    "AppleVz restoreMachineState failed; seamlessly falling back to cold boot"
+                );
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return self.boot_apple_vz(spec, plan, BootKind::ColdFallback).await;
+            }
+        };
+        let vmstate_load_ms = t_load.elapsed().as_millis() as u64;
+
+        let t_agent = Instant::now();
+        let (fs_servers, _) = split_bind_mounts(&spec.bind_mounts);
+        let agent = if spec.wait_for_agent {
+            match self
+                .connect_and_init_apple_vz_agent(&driver, &spec, fs_servers)
+                .await
+            {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    let _ = driver.stop().await;
+                    cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        let agent_init_ms = t_agent.elapsed().as_millis() as u64;
+        let boot_duration_ms = t0.elapsed().as_millis() as u64;
+
+        Ok(RunningVm {
+            vm_id: spec.vm_id,
+            plan,
+            cpus: spec.cpus,
+            memory_mib: spec.memory_mib,
+            ephemeral: spec.ephemeral,
+            instance_dir,
+            root_disk,
+            boot_kind: BootKind::WarmSnapshot,
+            boot_duration_ms,
+            restore_timings: Some(RestoreTimings {
+                total_restore_ms: boot_duration_ms,
+                disk_clone_ms,
+                vmstate_load_ms,
+                blockdev_reopen_ms: 0,
+                agent_init_ms,
+            }),
+            started_at: Instant::now(),
+            state: VmState::Running,
+            vnc_endpoint: None,
+            inner: RunningBackend::AppleVz { driver, agent },
+            cleaned: false,
+        })
+    }
+
+    async fn connect_and_init_apple_vz_agent(
+        &self,
+        driver: &AppleVzMacDriver,
+        spec: &VmSpec,
+        fs_servers: HashMap<u32, Arc<HostFsServer>>,
+    ) -> VmmResult<Arc<AgentClient>> {
+        let client = Arc::new(driver.connect_agent(fs_servers, spec.agent_timeout).await?);
+        let mounts: Vec<MountSpec> = spec
+            .volumes
+            .iter()
+            .filter_map(|v| {
+                let mut m = v.mount.clone()?;
+                if m.serial.is_none() && m.device.is_none() && !v.attachment.serial.is_empty() {
+                    m.serial = Some(
+                        v.attachment
+                            .serial
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                            .take(20)
+                            .collect(),
+                    );
+                }
+                Some(m)
+            })
+            .collect();
+        let init_req = InitInstanceRequest {
+            entropy_seed: generate_entropy_seed(),
+            hostname: spec.hostname.clone().or_else(|| Some(spec.vm_id.clone())),
+            network: spec.guest_net_config.clone(),
+            mounts,
+            bind_mounts: guest_bind_mounts(&spec.bind_mounts),
+            env: spec.env.clone(),
+            unix_time_ns: Some(now_unix_nanos()),
+        };
+        let _ = client.init_instance(&init_req).await?;
+        Ok(client)
+    }
+
     async fn boot_apple_vz(
         &self,
         spec: VmSpec,
         plan: AccelPlan,
         boot_kind: BootKind,
     ) -> VmmResult<RunningVm> {
+        use oskit_store::clone_or_fallback;
+
         let t0 = Instant::now();
         let instance_dir = self.instances_dir.join(&spec.vm_id);
         fs::create_dir_all(&instance_dir).map_err(|e| VmmError::io_path(&instance_dir, e))?;
@@ -827,6 +1171,14 @@ impl VmManager {
                 ephemeral: spec.ephemeral,
                 strategy: spec.overlay_strategy,
             })?)
+        } else {
+            None
+        };
+
+        let instance_aux = if let Some(ref aux_src) = spec.apple_vz_auxiliary_storage {
+            let dst = instance_dir.join("auxiliary.img");
+            let _ = clone_or_fallback(aux_src, &dst).map_err(VmmError::Store)?;
+            Some(dst)
         } else {
             None
         };
@@ -846,14 +1198,14 @@ impl VmManager {
             memory_mib: spec.memory_mib,
             root_disk: root_disk.clone(),
             volumes: spec.volumes.iter().map(|v| v.attachment.clone()).collect(),
-            auxiliary_storage: spec.apple_vz_auxiliary_storage.clone(),
+            auxiliary_storage: instance_aux,
             hardware_model: spec.apple_vz_hardware_model.clone(),
             machine_identifier: spec.apple_vz_machine_id.clone(),
             linux_kernel,
             linux_initrd,
             linux_cmdline,
             serial_log: Some(instance_dir.join("serial.log")),
-            vsock_port: DEFAULT_VSOCK_PORT,
+            vsock_port: crate::snapshot::default_vsock_port_for_guest(spec.guest),
             networks: spec.networks.clone(),
             ..AppleVzConfig::default()
         };
@@ -861,8 +1213,11 @@ impl VmManager {
         let mut driver = AppleVzMacDriver::start(vz_cfg).await?;
         let (fs_servers, _) = split_bind_mounts(&spec.bind_mounts);
         let agent = if spec.wait_for_agent {
-            match driver.connect_agent(fs_servers, spec.agent_timeout).await {
-                Ok(c) => Some(Arc::new(c)),
+            match self
+                .connect_and_init_apple_vz_agent(&driver, &spec, fs_servers)
+                .await
+            {
+                Ok(c) => Some(c),
                 Err(e) => {
                     let _ = driver.stop().await;
                     cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
@@ -935,6 +1290,38 @@ impl VmManager {
                 Ok(BootConfig::Uefi {
                     code: resolved_code,
                     vars: vars_path,
+                })
+            }
+            BootConfig::Vmapple {
+                bios,
+                aux,
+                config_bundle,
+                ecid,
+                serial,
+            } => {
+                let resolved_bios = if bios.as_os_str().is_empty() {
+                    self.runtime
+                        .share_dir
+                        .as_ref()
+                        .map(|d| d.join("ambrosia.bin"))
+                        .filter(|p| p.is_file())
+                        .unwrap_or_else(|| PathBuf::from("ambrosia.bin"))
+                } else {
+                    bios.clone()
+                };
+                let resolved_aux = if !instance_dir.as_os_str().is_empty() {
+                    let dst = instance_dir.join("vmapple_aux.img");
+                    stage_writable_vmapple_aux(aux, &dst)?;
+                    dst
+                } else {
+                    aux.clone()
+                };
+                Ok(BootConfig::Vmapple {
+                    bios: resolved_bios,
+                    aux: resolved_aux,
+                    config_bundle: config_bundle.clone(),
+                    ecid: *ecid,
+                    serial: serial.clone(),
                 })
             }
             other => Ok(other.clone()),

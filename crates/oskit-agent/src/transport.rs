@@ -50,7 +50,7 @@ pub fn connect_with_stop(cfg: &Config, stop: &AtomicBool) -> io::Result<Transpor
 mod unix {
     use super::Transport;
     use crate::Config;
-    use oskit_proto::{DEFAULT_VSOCK_PORT, VIRTIO_SERIAL_NAME};
+    use oskit_proto::VIRTIO_SERIAL_NAME;
     use std::fs::{self, File, OpenOptions};
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -421,7 +421,12 @@ mod unix {
             }
         }
 
-        let port = explicit_vsock.unwrap_or(DEFAULT_VSOCK_PORT);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        const PLATFORM_DEFAULT_VSOCK_PORT: u32 = oskit_proto::MACOS_ARM64_VSOCK_PORT;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        const PLATFORM_DEFAULT_VSOCK_PORT: u32 = oskit_proto::DEFAULT_VSOCK_PORT;
+
+        let port = explicit_vsock.unwrap_or(PLATFORM_DEFAULT_VSOCK_PORT);
         if explicit_vsock.is_none()
             && let Ok(t) = connect_vsock(port)
         {
