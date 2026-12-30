@@ -17,19 +17,17 @@ OSKit 覆盖 **2 大处理器架构（AMD64 / ARM64）× 3 大操作系统（Lin
 
 | 宿主机 \ 客体机 | `linux/amd64` | `linux/arm64` | `windows/amd64` | `windows/arm64` | `macos/amd64` | `macos/arm64` |
 |---|---|---|---|---|---|---|
-| **`linux-amd64`** | 原生 KVM | 跨架构 MTTCG | 原生 KVM + Hyper-V 启蒙 | 跨架构 MTTCG | 原生 KVM (Q35+AppleSMC) | 不支持直接虚拟化 `arm64e` XNU（自动回退 `macos/amd64`） |
-| **`linux-arm64`** | 跨架构 MTTCG | 原生 KVM (GICv3) | 跨架构 MTTCG | 原生 KVM (GICv3) | 跨架构 MTTCG (Q35+AppleSMC) | 不支持直接虚拟化 `arm64e` XNU（自动回退 `macos/amd64` MTTCG） |
-| **`windows-amd64`** | 原生 WHPX | 跨架构 MTTCG | 原生 WHPX + Hyper-V 启蒙 | 跨架构 MTTCG | 原生 WHPX (Q35+AppleSMC) | 不支持直接虚拟化 `arm64e` XNU（自动回退 `macos/amd64`） |
-| **`windows-arm64`** | 跨架构 MTTCG | 原生 WHPX (Win11 24H2+) | 跨架构 MTTCG | 原生 WHPX (Win11 24H2+) | 跨架构 MTTCG (Q35+AppleSMC) | 不支持直接虚拟化 `arm64e` XNU（自动回退 `macos/amd64` MTTCG） |
-| **`darwin-amd64`** | 原生 HVF | 跨架构 MTTCG | 原生 HVF + Hyper-V 启蒙 | 跨架构 MTTCG | 原生 HVF (Q35+AppleSMC) | 不支持（Intel 宿主机原生运行 `macos/amd64`） |
-| **`darwin-arm64`** | 跨架构 MTTCG | 原生 HVF | 跨架构 MTTCG | 原生 HVF | 跨架构 MTTCG (Q35+AppleSMC) | **原生 Apple `Virtualization.framework` (`AppleVzMacDriver`)** |
+| **`linux-amd64`** | 原生 KVM | Rootstock 硬件页表加速 / MTTCG | 原生 KVM + Hyper-V 启蒙 | Rootstock / 跨架构 MTTCG | 原生 KVM (Q35+AppleSMC) | **QEMU `-M vmapple` + `Ambrosia`（Rootstock / MTTCG + `SharedRam` 秒级热启）** |
+| **`linux-arm64`** | Tier 2 微 VM (FEX) / MTTCG | 原生 KVM (GICv3) | 跨架构 MTTCG | 原生 KVM (GICv3) | 跨架构 MTTCG (Q35+AppleSMC) | **QEMU `-M vmapple` + `Ambrosia`（原生 KVM / 无 PAC 芯片挂 Rootstock）** |
+| **`windows-amd64`** | 原生 WHPX | 跨架构 MTTCG | 原生 WHPX + Hyper-V 启蒙 | 跨架构 MTTCG | 原生 WHPX (Q35+AppleSMC) | **QEMU `-M vmapple` + `Ambrosia`（MTTCG `pauth-null=on` + `SharedRam` 秒级热启）** |
+| **`windows-arm64`** | Tier 2 微 VM (FEX) / MTTCG | 原生 WHPX (Win11 24H2+) | 跨架构 MTTCG (普通 `.exe` 走 Prism) | 原生 WHPX (Win11 24H2+) | 跨架构 MTTCG (Q35+AppleSMC) | **QEMU `-M vmapple` + `Ambrosia`（动态 GIC WHPX / MTTCG + `SharedRam`）** |
+| **`darwin-amd64`** | 原生 HVF | 跨架构 MTTCG | 原生 HVF + Hyper-V 启蒙 | 跨架构 MTTCG | 原生 HVF (Q35+AppleSMC) | **QEMU `-M vmapple` + `Ambrosia`（MTTCG `pauth-null=on` + `SharedRam` 秒级热启）** |
+| **`darwin-arm64`** | Tier 2 微 VM (Rosetta 2 / FEX) / MTTCG | 原生 HVF | 跨架构 MTTCG | 原生 HVF | 跨架构 MTTCG (Q35+AppleSMC) | **双擎：原生 `AppleVzMacDriver` 或 QEMU `-M vmapple` (`-accel hvf`)** |
 
 > [!IMPORTANT]
-> **关于 `macos/arm64` 客体机的技术事实与工程决策**：
-> Apple Silicon 版本的 macOS XNU 内核（`arm64e`）强依赖 Apple 专有硅片硬件特性（AIC 中断控制器、APRR/SPRR 权限寄存器、GXF/PAC 扩展）。非 Apple Silicon 的通用 ARM64 处理器（如鲲鹏、Ampere、Snapdragon）在物理上不存在这些硬件单元；同时经核查 QEMU 11.2.0 源码（`hw/vmapple/Kconfig` 与 `docs/system/arm/vmapple.rst`），上游 `-M vmapple` 仅依赖 `HVF` 且客体最高仅支持到 macOS 12。
-> 因此 OSKit 做出明确架构决策：
-> 1. 在 `darwin-arm64` 宿主机上，`VmmDriver` 针对 `macos/arm64` 镜像内建轻量 `AppleVzMacDriver`（基于 `objc2-virtualization`，借鉴 `kiri-vmm`），支持最新 macOS 15+ / Xcode 26、APFS 零拷贝克隆与原生机器状态热恢复快照，同时对外保持 100% 统一的 OSKit CLI、OCI 镜像与 `oskit-agent` 接口。
-> 2. 在所有 AMD64 宿主机（Linux KVM、Windows WHPX、Intel Mac HVF）上，原生全速运行 `macos/amd64`（基于 `anymacfs` 已充分验证的 Q35 + AppleSMC + OpenCore 无头架构，支持至 macOS Sequoia 15.x）。
+> **关于 `macos/arm64` 六宿主全通与三档自动分流升级（详见 `07-three-tier-dispatch-and-universal-macos-arm64.md`）**：
+> 1. 所有官方 `UniversalMac_*.ipsw`（14 / 15 Sequoia / 26 Tahoe / 27）均内置半虚拟化内核 `kernelcache.release.vma2`（`VirtualMac2,1`，即 QEMU `-M vmapple`），原生采用标准 ARM `GICv3`、ECAM PCIe、`PL011` 与 `AppleVirtIO*`（不依赖 AIC/GXF/APRR/SEP）。通过将 `OSKit/QEMU 11.2.0` 的 `hw/vmapple` 与 HVF/PVG 解耦，配合开源 Rust 固件 **`Ambrosia`** 与纯 Rust 离线恢复器 **`reims-restore`**，即可在全部 6 类宿主机上免真 Mac 制盘并直接引导原版 `macos/arm64`。
+> 2. 跨平台遵循**三档自动分流原则**：同构走原生硬件虚拟化（KVM/HVF/WHPX/VZ）；跨架构跑纯用户态软件/容器优先走同构 4KB Linux 微虚拟机 + 用户态转译（Rosetta 2 / FEX / Rootstock / Digitalis / `ikernel`）；跨架构跑完整异构内核走 `Rootstock`（x64 Linux KVM 硬件页表 JIT）或调优版 MTTCG（`4~8` 核 + `pauth-null=on`），默认无头模式用 `SharedRam` CoW 快照将冷启动固化为 `1.5~4s` 热恢复，`--gpu` 模式按需接入 `reims-vgpu` / `Yttrium` 真显卡直通。
 
 ---
 
@@ -47,6 +45,8 @@ OSKit 覆盖 **2 大处理器架构（AMD64 / ARM64）× 3 大操作系统（Lin
 | **ADR-08** | 用户态高性能网络栈 | 纯 Rust 免特权用户态网络栈（支持 `MTU 9000` 巨帧、窗口缩放、`< 1 ms` DHCP、Split-Horizon DNS、`-p` 端口映射、子网域名互通、`host.oskit.internal`）；Linux 特权环境可选自动升级 `TAP + vhost-net` | 无需管理员安装虚拟网卡驱动或申请受限系统权限即可开箱即用（融合 `kiri-vmm/src/usernet.rs` 与 `anymacfs/src/net/usernet.rs`） |
 | **ADR-09** | OCI 镜像分发与二开 | 采用标准 OCI Image Manifest v1（`1 GiB` 稀疏分块 `zstd` 基础盘层 + `qcow2+zstd` 增量层），支持 `oskit build` / `docker --context oskit build` 声明式二开与 `commit` 交互打包；开发与验证阶段使用**本地/局域网临时 OCI Registry**（暂不推送到公网 GHCR）；macOS 镜像坚持官方源本地构建 | 直接兼容标准 OCI Distribution v2 Registry 协议，支持内网高速分发构建环境 |
 | **ADR-10** | RunnerKit v2 底座重构 | 废弃 `docker`/`tart`/`local` 旧后端，全面切换至 OSKit 引擎；单守护进程管理多 Runner Pool 与宿主资源水位；并发 ETag + Webhook 双模调度；内置 L1 CoW 块缓存卷 + L2 本地 `actions/cache` 服务端；**一期专注打磨守护进程与 CLI 底座，监控面板留待下一阶段** | 先把虚拟化与 CI 执行底座做到极致稳定高效，结合本机 Linux KVM 与手头 macOS / Windows / ARM64 闲置真机完成全场景实战验证 |
+| **ADR-11** | 三档自动分流调度架构 | 在 `oskit-vmm` 建立三档自动分流：Tier 1 同构原生加速（KVM/HVF/WHPX/VZ）；Tier 2 同构 4KB Linux 6.18 微虚机 + 用户态转译（Rosetta 2 / FEX / Rootstock / Digitalis）；Tier 3 异构全系统（`linux-amd64` 优先 `-accel rootstock` 硬件页表加速，其余走 4~8 核 MTTCG + `pauth-null=on`），默认无头走 `SharedRam` 秒级热恢复，`--gpu` 按需挂 `reims-vgpu` / `Yttrium` | 能走真 CPU 绝不翻译，能只译用户态绝不译内核，异构全系统靠硬件页表与 `SharedRam` CoW 快照彻底消除冷启动与 SoftMMU 痛点 |
+| **ADR-12** | 六宿主全通 `macos/arm64` | 解耦 `OSKit/QEMU 11.2.0` 的 `hw/vmapple`（4 GiB RAM、`avp-rtc`、`GICv2m` MSI、升序 VirtIO capability、WHPX 动态 GIC），集成开源 Rust 固件 `Ambrosia` 与纯 Rust 离线恢复器 `reims-restore`（System 卷 Data 模板预埋 `oskit-agent`）；`darwin-arm64` 同时保留 `AppleVzMacDriver` 双擎 | 免除 Apple AIC/GXF/SEP 模拟与真 Mac 制盘依赖，一套 `vma2` 官方签名内核通吃三大操作系统 × 两大架构（macOS 15 / 26 / 27） |
 
 ---
 
@@ -72,3 +72,4 @@ OSKit 覆盖 **2 大处理器架构（AMD64 / ARM64）× 3 大操作系统（Lin
 - [04-oci-and-networking.md](file:///home/xxnuo/projects/OSKit/docs/04-oci-and-networking.md)：OCI 虚拟机分块镜像规范（本地临时 Registry 验证）、`OSKitfile` 二开定制工作流与免特权高性能网络栈
 - [05-runnerkit-integration-and-roadmap.md](file:///home/xxnuo/projects/OSKit/docs/05-runnerkit-integration-and-roadmap.md)：RunnerKit v2 守护进程底座重构架构、双层 CI 缓存、5 阶段实施路线图与本机 + 异构真机联调验收方案
 - [06-phase2-plan.md](file:///home/xxnuo/projects/OSKit/docs/06-phase2-plan.md)：第二阶段（二期）架构规划——定制 10 MiB Linux 6.18 双架构内核、`linux/arm64` 跨架构与多架构 OCI Index、L3 `/dev/fuse` 宿主目录直挂闭环、跨平台交付包及 RunnerKit v2 多机集群与实时 Web 监控面板
+- [07-three-tier-dispatch-and-universal-macos-arm64.md](file:///home/xxnuo/projects/OSKit/docs/07-three-tier-dispatch-and-universal-macos-arm64.md)：三档自动分流总体架构与跨三大操作系统两大架构（6 宿主）运行 `macos/arm64`（macOS 15 / 26 / 27）完整技术方案与分步实施计划
