@@ -2,6 +2,8 @@
 //! verifying embedded `oskit_store::VhostUserFsDaemon` <-> `oskit-vmm` <-> `oskit-agent`
 //! `mount -t virtiofs` for both read-write and read-only host bind mounts.
 
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

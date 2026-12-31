@@ -114,22 +114,34 @@ enum Commands {
         /// Output directory for staged distribution artifacts and dist-manifest.json
         #[arg(long = "out-dir", visible_alias = "output")]
         out_dir: Option<PathBuf>,
-        /// Linux runtime directory (defaults to .tmp/runtime)
+        /// Comma-separated host targets to include (default: all 6 targets; accepts linux-amd64,linux-arm64,darwin-arm64,darwin-amd64,windows-amd64,windows-arm64 and x86_64/aarch64 aliases)
+        #[arg(long)]
+        targets: Option<String>,
+        /// Linux amd64 runtime directory (defaults to .tmp/runtime)
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
-        /// Linux ARM64 runtime directory (defaults to .tmp/runtime-linux-arm64 when present)
+        /// Linux ARM64 runtime directory (defaults to .tmp/runtime-linux-arm64)
         #[arg(long)]
         arm64_runtime_dir: Option<PathBuf>,
-        /// Windows WHPX runtime directory (defaults to .tmp/runtime-windows)
+        /// macOS ARM64 runtime directory (defaults to .tmp/runtime-darwin-arm64)
+        #[arg(long)]
+        darwin_arm64_runtime_dir: Option<PathBuf>,
+        /// macOS AMD64 runtime directory (defaults to .tmp/runtime-darwin-amd64)
+        #[arg(long)]
+        darwin_amd64_runtime_dir: Option<PathBuf>,
+        /// Windows AMD64 WHPX runtime directory (defaults to .tmp/runtime-windows)
         #[arg(long)]
         windows_runtime_dir: Option<PathBuf>,
+        /// Windows ARM64 WHPX runtime directory (defaults to .tmp/runtime-windows-arm64)
+        #[arg(long)]
+        windows_arm64_runtime_dir: Option<PathBuf>,
         /// Explicit path to the Linux x86_64 oskit main binary
         #[arg(long)]
         bin: Option<PathBuf>,
         /// Skip building host CLI/daemon binaries and archive existing build outputs
         #[arg(long)]
         skip_build: bool,
-        /// Also emit a compressed .tar.gz archive for the Linux runtime bundle
+        /// Emit self-contained compressed runtime archives (.tar.gz for Linux/macOS, .zip for Windows)
         #[arg(long)]
         archive: bool,
     },
@@ -244,6 +256,147 @@ struct AgentsManifest {
     agents: Vec<FileEntry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DistTarget {
+    LinuxAmd64,
+    LinuxArm64,
+    DarwinArm64,
+    DarwinAmd64,
+    WindowsAmd64,
+    WindowsArm64,
+}
+
+impl DistTarget {
+    const ALL: &[Self] = &[
+        Self::LinuxAmd64,
+        Self::LinuxArm64,
+        Self::DarwinArm64,
+        Self::DarwinAmd64,
+        Self::WindowsAmd64,
+        Self::WindowsArm64,
+    ];
+
+    fn parse_one(token: &str) -> Result<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "linux-amd64" | "linux-x86_64" | "x86_64-unknown-linux-musl"
+            | "x86_64-unknown-linux-gnu" => Ok(Self::LinuxAmd64),
+            "linux-arm64" | "linux-aarch64" | "linux-aarch64-musl"
+            | "aarch64-unknown-linux-musl" => Ok(Self::LinuxArm64),
+            "darwin-arm64" | "darwin-aarch64" | "macos-arm64" | "aarch64-apple-darwin" => {
+                Ok(Self::DarwinArm64)
+            }
+            "darwin-amd64" | "darwin-x86_64" | "macos-amd64" | "macos-x86_64"
+            | "x86_64-apple-darwin" => Ok(Self::DarwinAmd64),
+            "windows-amd64" | "windows-x86_64" | "windows-x86_64-gnu"
+            | "x86_64-pc-windows-gnu" => Ok(Self::WindowsAmd64),
+            "windows-arm64" | "windows-aarch64" | "windows-aarch64-gnullvm"
+            | "aarch64-pc-windows-gnullvm" => Ok(Self::WindowsArm64),
+            other => bail!(
+                "unknown dist target '{other}' (expected one of: linux-amd64, linux-arm64, darwin-arm64, darwin-amd64, windows-amd64, windows-arm64, all)"
+            ),
+        }
+    }
+
+    fn parse_list(raw: Option<&str>) -> Result<(Vec<Self>, bool)> {
+        let Some(spec) = raw else {
+            return Ok((Self::ALL.to_vec(), false));
+        };
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            return Ok((Self::ALL.to_vec(), true));
+        }
+        let mut out = Vec::new();
+        for tok in trimmed.split(',') {
+            let tok = tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("all") {
+                return Ok((Self::ALL.to_vec(), true));
+            }
+            let t = Self::parse_one(tok)?;
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        if out.is_empty() {
+            bail!("--targets resolved to an empty list");
+        }
+        Ok((out, true))
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::LinuxAmd64 => "linux-amd64",
+            Self::LinuxArm64 => "linux-arm64",
+            Self::DarwinArm64 => "darwin-arm64",
+            Self::DarwinAmd64 => "darwin-amd64",
+            Self::WindowsAmd64 => "windows-amd64",
+            Self::WindowsArm64 => "windows-arm64",
+        }
+    }
+
+    fn cargo_triple(self) -> &'static str {
+        match self {
+            Self::LinuxAmd64 => "x86_64-unknown-linux-musl",
+            Self::LinuxArm64 => "aarch64-unknown-linux-musl",
+            Self::DarwinArm64 => "aarch64-apple-darwin",
+            Self::DarwinAmd64 => "x86_64-apple-darwin",
+            Self::WindowsAmd64 => "x86_64-pc-windows-gnu",
+            Self::WindowsArm64 => "aarch64-pc-windows-gnullvm",
+        }
+    }
+
+    fn exe_name(self) -> &'static str {
+        if self.is_windows() {
+            "oskit.exe"
+        } else {
+            "oskit"
+        }
+    }
+
+    fn is_windows(self) -> bool {
+        matches!(self, Self::WindowsAmd64 | Self::WindowsArm64)
+    }
+
+    fn is_macos(self) -> bool {
+        matches!(self, Self::DarwinArm64 | Self::DarwinAmd64)
+    }
+
+    fn archive_format(self) -> &'static str {
+        if self.is_windows() { "zip" } else { "tar.gz" }
+    }
+
+    fn dist_runtime_dir_name(self) -> &'static str {
+        match self {
+            Self::LinuxAmd64 => "runtime-linux-amd64",
+            Self::LinuxArm64 => "runtime-linux-arm64",
+            Self::DarwinArm64 => "runtime-darwin-arm64",
+            Self::DarwinAmd64 => "runtime-darwin-amd64",
+            Self::WindowsAmd64 => "runtime-windows-amd64",
+            Self::WindowsArm64 => "runtime-windows-arm64",
+        }
+    }
+
+    fn default_runtime_dir(self, root: &Path) -> PathBuf {
+        match self {
+            Self::LinuxAmd64 => root.join(".tmp/runtime"),
+            Self::LinuxArm64 => root.join(".tmp/runtime-linux-arm64"),
+            Self::DarwinArm64 => root.join(".tmp/runtime-darwin-arm64"),
+            Self::DarwinAmd64 => root.join(".tmp/runtime-darwin-amd64"),
+            Self::WindowsAmd64 => root.join(".tmp/runtime-windows"),
+            Self::WindowsArm64 => root.join(".tmp/runtime-windows-arm64"),
+        }
+    }
+
+    fn required_tier2_translators(self) -> &'static [&'static str] {
+        match self {
+            Self::LinuxAmd64 | Self::DarwinAmd64 | Self::WindowsAmd64 => &["oskit-user-aarch64"],
+            Self::LinuxArm64 | Self::DarwinArm64 | Self::WindowsArm64 => &["oskit-user-x86_64"],
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct DistFileEntry {
     path: String,
@@ -255,12 +408,24 @@ struct DistFileEntry {
 }
 
 #[derive(Serialize)]
+struct DistArchiveEntry {
+    target: String,
+    triple: String,
+    format: String,
+    path: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+#[derive(Serialize)]
 struct DistManifest {
     version: String,
     generated_at_unix: u64,
+    targets: Vec<String>,
     total_files: usize,
     total_bytes: u64,
     category_bytes: BTreeMap<String, u64>,
+    archives: Vec<DistArchiveEntry>,
     files: Vec<DistFileEntry>,
 }
 
@@ -1387,11 +1552,25 @@ fn find_oskit_bin(root: &Path, explicit: Option<PathBuf>) -> Result<PathBuf> {
     bail!("oskit binary not found under target/{{release,fast,debug}}/{exe}; build oskit or pass --bin")
 }
 
+fn is_executable_runtime_file(parent_dir: &Path, name: &str) -> bool {
+    let parent_name = parent_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    match parent_name {
+        "bin" => !name.ends_with(".dll"),
+        "agents" => name.starts_with("oskit-agent-"),
+        "tier2" => name.starts_with("oskit-user-") || name.starts_with("qemu-"),
+        _ => false,
+    }
+}
+
 fn copy_tree_recursive(
     src_root: &Path,
     dst_root: &Path,
     dist_base: &Path,
     category: &str,
+    target_triple: Option<&str>,
     files_out: &mut Vec<DistFileEntry>,
 ) -> Result<usize> {
     if !src_root.is_dir() {
@@ -1409,11 +1588,15 @@ fn copy_tree_recursive(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        if path.is_dir() {
-            count += copy_tree_recursive(&path, &dst_root.join(name), dist_base, category, files_out)?;
-        } else if path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if !path.is_file() {
+                continue;
+            }
             let dst = dst_root.join(name);
-            let mode = if src_root.file_name().and_then(|s| s.to_str()) == Some("bin") {
+            let mode = if is_executable_runtime_file(src_root, name) {
                 0o755
             } else {
                 0o644
@@ -1428,7 +1611,38 @@ fn copy_tree_recursive(
             files_out.push(DistFileEntry {
                 path: rel,
                 category: category.to_string(),
-                target: None,
+                target: target_triple.map(str::to_string),
+                size_bytes,
+                sha256,
+            });
+            count += 1;
+        } else if path.is_dir() {
+            count += copy_tree_recursive(
+                &path,
+                &dst_root.join(name),
+                dist_base,
+                category,
+                target_triple,
+                files_out,
+            )?;
+        } else if path.is_file() {
+            let dst = dst_root.join(name);
+            let mode = if is_executable_runtime_file(src_root, name) {
+                0o755
+            } else {
+                0o644
+            };
+            copy_file_with_mode(&path, &dst, mode)?;
+            let (size_bytes, sha256) = sha256_file(&dst)?;
+            let rel = dst
+                .strip_prefix(dist_base)
+                .unwrap_or(&dst)
+                .to_string_lossy()
+                .replace('\\', "/");
+            files_out.push(DistFileEntry {
+                path: rel,
+                category: category.to_string(),
+                target: target_triple.map(str::to_string),
                 size_bytes,
                 sha256,
             });
@@ -1460,31 +1674,330 @@ fn record_dist_file(
         .unwrap_or(dst)
         .to_string_lossy()
         .replace('\\', "/");
-    files_out.push(DistFileEntry {
-        path: rel,
-        category: category.to_string(),
-        target: target.map(str::to_string),
-        size_bytes,
-        sha256,
-    });
+    if let Some(existing) = files_out.iter_mut().find(|e| e.path == rel) {
+        existing.size_bytes = size_bytes;
+        existing.sha256 = sha256;
+        existing.category = category.to_string();
+        existing.target = target.map(str::to_string);
+    } else {
+        files_out.push(DistFileEntry {
+            path: rel,
+            category: category.to_string(),
+            target: target.map(str::to_string),
+            size_bytes,
+            sha256,
+        });
+    }
     Ok(())
 }
 
+fn build_or_locate_oskit_bin(
+    root: &Path,
+    target_root: &Path,
+    cargo_tmp: &Path,
+    target: DistTarget,
+    runtime_src_dir: &Path,
+    explicit_linux_x64_bin: Option<&Path>,
+    skip_build: bool,
+) -> Result<Option<(PathBuf, &'static str)>> {
+    let triple = target.cargo_triple();
+    let exe = target.exe_name();
+
+    if target == DistTarget::LinuxAmd64 {
+        if let Some(p) = explicit_linux_x64_bin {
+            if !p.is_file() {
+                bail!("oskit binary not found: {}", p.display());
+            }
+            return Ok(Some((p.to_path_buf(), triple)));
+        }
+    }
+
+    if !skip_build {
+        match target {
+            DistTarget::LinuxAmd64 => {
+                let zigbuild_ok = Command::new("cargo")
+                    .args(["zigbuild", "--version"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if zigbuild_ok {
+                    eprintln!("building oskit for {triple} (cargo zigbuild --release)...");
+                    let mut cmd = Command::new("cargo");
+                    cmd.current_dir(root)
+                        .env("TMPDIR", cargo_tmp)
+                        .env("RUSTC_WRAPPER", "")
+                        .args(["zigbuild", "--release", "-p", "oskit", "--target", triple]);
+                    ensure_success(&mut cmd, "cargo zigbuild x86_64-unknown-linux-musl oskit")?;
+                } else if env::consts::OS == "linux" && env::consts::ARCH == "x86_64" {
+                    eprintln!("building oskit for Linux x86_64 (--release)...");
+                    let mut cmd = Command::new("cargo");
+                    cmd.current_dir(root)
+                        .env("TMPDIR", cargo_tmp)
+                        .env("RUSTC_WRAPPER", "")
+                        .args(["build", "--release", "-p", "oskit"]);
+                    ensure_success(&mut cmd, "cargo build --release -p oskit")?;
+                }
+            }
+            DistTarget::LinuxArm64 => {
+                eprintln!("building oskit for {triple} (cargo zigbuild --release)...");
+                let mut cmd = Command::new("cargo");
+                cmd.current_dir(root)
+                    .env("TMPDIR", cargo_tmp)
+                    .env("RUSTC_WRAPPER", "")
+                    .args(["zigbuild", "--release", "-p", "oskit", "--target", triple]);
+                ensure_success(&mut cmd, "cargo zigbuild aarch64-unknown-linux-musl oskit")?;
+            }
+            DistTarget::WindowsAmd64 => {
+                eprintln!("building oskit.exe for {triple} (--release)...");
+                let mut cmd = Command::new("cargo");
+                cmd.current_dir(root)
+                    .env("TMPDIR", cargo_tmp)
+                    .env("RUSTC_WRAPPER", "")
+                    .args(["build", "--release", "-p", "oskit", "--target", triple]);
+                ensure_success(&mut cmd, "cargo build x86_64-pc-windows-gnu oskit")?;
+            }
+            DistTarget::WindowsArm64 => {
+                eprintln!("building oskit.exe for {triple} (cargo zigbuild --release)...");
+                let mut cmd = Command::new("cargo");
+                cmd.current_dir(root)
+                    .env("TMPDIR", cargo_tmp)
+                    .env("RUSTC_WRAPPER", "")
+                    .args(["zigbuild", "--release", "-p", "oskit", "--target", triple]);
+                ensure_success(&mut cmd, "cargo zigbuild aarch64-pc-windows-gnullvm oskit")?;
+            }
+            DistTarget::DarwinArm64 | DistTarget::DarwinAmd64 => {
+                if env::consts::OS == "macos" {
+                    eprintln!("building oskit for {triple} (native macOS --release)...");
+                    let mut cmd = Command::new("cargo");
+                    cmd.current_dir(root)
+                        .env("TMPDIR", cargo_tmp)
+                        .env("RUSTC_WRAPPER", "")
+                        .args(["build", "--release", "-p", "oskit", "--target", triple]);
+                    ensure_success(&mut cmd, &format!("cargo build {triple} oskit"))?;
+                    let built = target_root.join(triple).join("release").join(exe);
+                    let sign_script = root.join("scripts/sign_macos_vz.sh");
+                    if sign_script.is_file() && built.is_file() {
+                        ensure_success(
+                            Command::new("bash").arg(&sign_script).arg(&built),
+                            "scripts/sign_macos_vz.sh",
+                        )?;
+                    }
+                } else {
+                    eprintln!(
+                        "note: skipping native macOS cargo build for {} on {}; using prebuilt signed runtime binary if present",
+                        target.slug(),
+                        env::consts::OS
+                    );
+                }
+            }
+        }
+    }
+
+    // For macOS targets on non-macOS hosts, prefer the pre-signed binary in .tmp/runtime-darwin-*/bin/oskit.
+    if target.is_macos() && env::consts::OS != "macos" {
+        let rt_bin = runtime_src_dir.join("bin").join(exe);
+        if rt_bin.is_file() {
+            return Ok(Some((rt_bin, triple)));
+        }
+    }
+
+    let triple_release = target_root.join(triple).join("release").join(exe);
+    if triple_release.is_file() {
+        return Ok(Some((triple_release, triple)));
+    }
+
+    let rt_bin = runtime_src_dir.join("bin").join(exe);
+    if rt_bin.is_file() {
+        return Ok(Some((rt_bin, triple)));
+    }
+
+    if target == DistTarget::LinuxAmd64 && env::consts::OS == "linux" && env::consts::ARCH == "x86_64"
+    {
+        if let Ok(found) = find_oskit_bin(root, None) {
+            return Ok(Some((found, "x86_64-unknown-linux-gnu")));
+        }
+    }
+
+    Ok(None)
+}
+
+fn create_zip_archive(out_dir: &Path, bundle_name: &str, archive_path: &Path) -> Result<()> {
+    let zip_ok = Command::new("zip")
+        .arg("-v")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let archive_name = archive_path
+        .file_name()
+        .context("invalid archive path")?;
+    if zip_ok {
+        return ensure_success(
+            Command::new("zip")
+                .current_dir(out_dir)
+                .args(["-r", "-q"])
+                .arg(archive_name)
+                .arg(bundle_name),
+            &format!("zip -rq {}", archive_path.display()),
+        );
+    }
+
+    let py_script = r#"
+import os, sys, zipfile
+root_dir, bundle_name, out_zip = sys.argv[1], sys.argv[2], sys.argv[3]
+src = os.path.join(root_dir, bundle_name)
+with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for dirpath, dirnames, filenames in os.walk(src):
+        dirnames.sort()
+        filenames.sort()
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, root_dir)
+            zf.write(full, rel)
+"#;
+    ensure_success(
+        Command::new("uv")
+            .args(["run", "python", "-c", py_script])
+            .arg(out_dir)
+            .arg(bundle_name)
+            .arg(archive_path),
+        &format!("python zipfile {}", archive_path.display()),
+    )
+}
+
+fn package_runtime_archive(
+    out_dir: &Path,
+    target: DistTarget,
+    triple: &str,
+    version: &str,
+) -> Result<DistArchiveEntry> {
+    let rt_dir = out_dir.join(target.dist_runtime_dir_name());
+    if !rt_dir.is_dir() {
+        bail!(
+            "cannot archive {}: runtime directory {} is missing",
+            target.slug(),
+            rt_dir.display()
+        );
+    }
+
+    let bundle_name = format!("oskit-runtime-{}-{version}", target.slug());
+    let ext = target.archive_format();
+    let archive_filename = format!("{bundle_name}.{ext}");
+    let archive_path = out_dir.join(&archive_filename);
+    let _ = fs::remove_file(&archive_path);
+
+    let staged_bundle_dir = out_dir.join(&bundle_name);
+    if staged_bundle_dir.exists() {
+        fs::remove_dir_all(&staged_bundle_dir)
+            .with_context(|| format!("clean {}", staged_bundle_dir.display()))?;
+    }
+    fs::rename(&rt_dir, &staged_bundle_dir).with_context(|| {
+        format!(
+            "stage rename {} -> {}",
+            rt_dir.display(),
+            staged_bundle_dir.display()
+        )
+    })?;
+
+    let pack_res = if target.is_windows() {
+        create_zip_archive(out_dir, &bundle_name, &archive_path)
+    } else {
+        ensure_success(
+            Command::new("tar")
+                .args(["-czf"])
+                .arg(&archive_path)
+                .args(["-C"])
+                .arg(out_dir)
+                .arg(&bundle_name),
+            &format!("tar -czf {archive_filename}"),
+        )
+    };
+
+    let restore_res = fs::rename(&staged_bundle_dir, &rt_dir).with_context(|| {
+        format!(
+            "restore rename {} -> {}",
+            staged_bundle_dir.display(),
+            rt_dir.display()
+        )
+    });
+    pack_res?;
+    restore_res?;
+
+    let (size_bytes, sha256) = sha256_file(&archive_path)?;
+    let sha_path = out_dir.join(format!("{archive_filename}.sha256"));
+    fs::write(&sha_path, format!("{sha256}  {archive_filename}\n"))
+        .with_context(|| format!("write {}", sha_path.display()))?;
+    println!(
+        "archive [{}]: {} ({size_bytes} bytes, sha256:{sha256})",
+        target.slug(),
+        archive_path.display()
+    );
+
+    Ok(DistArchiveEntry {
+        target: target.slug().to_string(),
+        triple: triple.to_string(),
+        format: ext.to_string(),
+        path: archive_filename,
+        size_bytes,
+        sha256,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_dist(
     out_dir: Option<PathBuf>,
+    targets_raw: Option<String>,
     runtime_dir: Option<PathBuf>,
     arm64_runtime_dir: Option<PathBuf>,
+    darwin_arm64_runtime_dir: Option<PathBuf>,
+    darwin_amd64_runtime_dir: Option<PathBuf>,
     windows_runtime_dir: Option<PathBuf>,
+    windows_arm64_runtime_dir: Option<PathBuf>,
     bin: Option<PathBuf>,
     skip_build: bool,
     archive: bool,
 ) -> Result<()> {
     let root = workspace_root();
-    let out_dir = out_dir.unwrap_or_else(|| root.join(".tmp/dist"));
-    let linux_rt_dir = runtime_dir.unwrap_or_else(|| root.join(".tmp/runtime"));
-    let linux_arm64_rt_dir =
-        arm64_runtime_dir.unwrap_or_else(|| root.join(".tmp/runtime-linux-arm64"));
-    let win_rt_dir = windows_runtime_dir.unwrap_or_else(|| root.join(".tmp/runtime-windows"));
+    let out_dir = match out_dir {
+        Some(p) if p.is_relative() => env::current_dir()
+            .unwrap_or_else(|_| root.clone())
+            .join(p),
+        Some(p) => p,
+        None => root.join(".tmp/dist"),
+    };
+    let (requested_targets, explicit_targets) = DistTarget::parse_list(targets_raw.as_deref())?;
+
+    let mut runtime_dirs = BTreeMap::<DistTarget, PathBuf>::new();
+    runtime_dirs.insert(
+        DistTarget::LinuxAmd64,
+        runtime_dir.unwrap_or_else(|| DistTarget::LinuxAmd64.default_runtime_dir(&root)),
+    );
+    runtime_dirs.insert(
+        DistTarget::LinuxArm64,
+        arm64_runtime_dir.unwrap_or_else(|| DistTarget::LinuxArm64.default_runtime_dir(&root)),
+    );
+    runtime_dirs.insert(
+        DistTarget::DarwinArm64,
+        darwin_arm64_runtime_dir
+            .unwrap_or_else(|| DistTarget::DarwinArm64.default_runtime_dir(&root)),
+    );
+    runtime_dirs.insert(
+        DistTarget::DarwinAmd64,
+        darwin_amd64_runtime_dir
+            .unwrap_or_else(|| DistTarget::DarwinAmd64.default_runtime_dir(&root)),
+    );
+    runtime_dirs.insert(
+        DistTarget::WindowsAmd64,
+        windows_runtime_dir.unwrap_or_else(|| DistTarget::WindowsAmd64.default_runtime_dir(&root)),
+    );
+    runtime_dirs.insert(
+        DistTarget::WindowsArm64,
+        windows_arm64_runtime_dir
+            .unwrap_or_else(|| DistTarget::WindowsArm64.default_runtime_dir(&root)),
+    );
+
+    let linux_rt_dir = runtime_dirs[&DistTarget::LinuxAmd64].clone();
     let cargo_tmp = ensure_cargo_tmp_dir(&root)?;
     let target_root = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -1496,118 +2009,9 @@ fn cmd_dist(
     }
     fs::create_dir_all(&out_dir).with_context(|| format!("mkdir {}", out_dir.display()))?;
 
-    // 1. Build host CLI/daemon binaries for Linux x86_64, Linux aarch64-musl, and Windows x86_64-gnu.
-    let linux_x64_bin = match bin {
-        Some(p) => {
-            if !p.is_file() {
-                bail!("oskit binary not found: {}", p.display());
-            }
-            Some(p)
-        }
-        None if env::consts::ARCH == "x86_64" => {
-            if !skip_build {
-                eprintln!("building oskit for Linux x86_64 (--profile fast)...");
-                let mut cmd = Command::new("cargo");
-                cmd.current_dir(&root)
-                    .env("TMPDIR", &cargo_tmp)
-                    .args(["build", "--profile", "fast", "-p", "oskit"]);
-                ensure_success(&mut cmd, "cargo build --profile fast -p oskit")?;
-            }
-            let p = target_root.join("fast/oskit");
-            Some(if p.is_file() {
-                p
-            } else {
-                find_oskit_bin(&root, None)?
-            })
-        }
-        None => {
-            let p = target_root.join("x86_64-unknown-linux-musl/release/oskit");
-            p.is_file().then_some(p)
-        }
-    };
-
-    let linux_arm64_bin = target_root.join("aarch64-unknown-linux-musl/release/oskit");
-    if !skip_build {
-        eprintln!("building oskit for aarch64-unknown-linux-musl (cargo zigbuild --release)...");
-        let mut cmd = Command::new("cargo");
-        cmd.current_dir(&root)
-            .env("TMPDIR", &cargo_tmp)
-            .env("RUSTC_WRAPPER", "")
-            .args([
-                "zigbuild",
-                "--release",
-                "-p",
-                "oskit",
-                "--target",
-                "aarch64-unknown-linux-musl",
-            ]);
-        ensure_success(&mut cmd, "cargo zigbuild aarch64-unknown-linux-musl oskit")?;
-    }
-    if !linux_arm64_bin.is_file() {
-        bail!(
-            "missing {} (omit --skip-build to compile)",
-            linux_arm64_bin.display()
-        );
-    }
-
-    let win_x64_bin = target_root.join("x86_64-pc-windows-gnu/release/oskit.exe");
-    if !skip_build {
-        eprintln!("building oskit.exe for x86_64-pc-windows-gnu (--release)...");
-        let mut cmd = Command::new("cargo");
-        cmd.current_dir(&root)
-            .env("TMPDIR", &cargo_tmp)
-            .env("RUSTC_WRAPPER", "")
-            .args([
-                "build",
-                "--release",
-                "-p",
-                "oskit",
-                "--target",
-                "x86_64-pc-windows-gnu",
-            ]);
-        ensure_success(&mut cmd, "cargo build x86_64-pc-windows-gnu oskit")?;
-    }
-    if !win_x64_bin.is_file() {
-        bail!(
-            "missing {} (omit --skip-build to compile)",
-            win_x64_bin.display()
-        );
-    }
-
     let mut files = Vec::<DistFileEntry>::new();
 
-    // Archive host CLI/daemon binaries
-    if let Some(ref x64_bin) = linux_x64_bin {
-        record_dist_file(
-            x64_bin,
-            &out_dir.join("bin/linux-x86_64/oskit"),
-            &out_dir,
-            "oskit-bin",
-            Some("x86_64-unknown-linux-gnu"),
-            0o755,
-            &mut files,
-        )?;
-    }
-    record_dist_file(
-        &linux_arm64_bin,
-        &out_dir.join("bin/linux-aarch64-musl/oskit"),
-        &out_dir,
-        "oskit-bin",
-        Some("aarch64-unknown-linux-musl"),
-        0o755,
-        &mut files,
-    )?;
-    record_dist_file(
-        &win_x64_bin,
-        &out_dir.join("bin/windows-x86_64-gnu/oskit.exe"),
-        &out_dir,
-        "oskit-bin",
-        Some("x86_64-pc-windows-gnu"),
-        0o755,
-        &mut files,
-    )?;
-
-    // 2. Archive 6-platform oskit-agent binaries (.tmp/runtime/agents)
+    // 1. Archive 6-platform oskit-agent binaries (.tmp/runtime/agents)
     let agents_src = if linux_rt_dir.join("agents").is_dir() {
         linux_rt_dir.join("agents")
     } else {
@@ -1627,7 +2031,7 @@ fn cmd_dist(
     if agent_entries.is_empty() {
         bail!("no oskit-agent-* binaries found in {}", agents_src.display());
     }
-    for agent_path in agent_entries {
+    for agent_path in &agent_entries {
         let fname = agent_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1637,7 +2041,7 @@ fn cmd_dist(
             .find(|&&(_, name)| name == fname)
             .map(|&(triple, _)| triple);
         record_dist_file(
-            &agent_path,
+            agent_path,
             &out_dir.join("agents").join(fname),
             &out_dir,
             "agent",
@@ -1647,8 +2051,9 @@ fn cmd_dist(
         )?;
     }
 
-    // 3. Archive dual-arch Linux LTS kernels (.tmp/kernels/oskit-vmlinuz-*)
+    // 2. Archive dual-arch Linux LTS kernels (.tmp/kernels/oskit-vmlinuz-*)
     let kernels_src = root.join(".tmp/kernels");
+    let mut kernel_images = Vec::<PathBuf>::new();
     let mut kernel_count = 0usize;
     if kernels_src.is_dir() {
         let mut k_entries: Vec<PathBuf> = fs::read_dir(&kernels_src)?
@@ -1666,8 +2071,10 @@ fn cmd_dist(
             let arch_target = if fname.ends_with(".config") {
                 None
             } else if fname.contains("aarch64") {
+                kernel_images.push(kp.clone());
                 Some("aarch64-linux")
             } else if fname.contains("x86_64") {
+                kernel_images.push(kp.clone());
                 Some("x86_64-linux")
             } else {
                 None
@@ -1688,54 +2095,176 @@ fn cmd_dist(
         eprintln!("warning: no oskit-vmlinuz-* files found in {}", kernels_src.display());
     }
 
-    // 4. Archive Linux static QEMU runtime (.tmp/runtime, including share/keymaps)
-    let linux_rt_count = copy_tree_recursive(
-        &linux_rt_dir,
-        &out_dir.join("runtime-linux"),
-        &out_dir,
-        "runtime-linux",
-        &mut files,
-    )?;
-    if linux_rt_count == 0 {
-        eprintln!("warning: no Linux runtime files found in {}", linux_rt_dir.display());
-    }
+    let tier2_src = linux_rt_dir.join("share/tier2");
+    let ambrosia_src = linux_rt_dir.join("share/ambrosia.bin");
 
-    // 4b. Archive Linux ARM64 static QEMU runtime (.tmp/runtime-linux-arm64) when built
-    if linux_arm64_rt_dir.is_dir() {
-        let _ = copy_tree_recursive(
-            &linux_arm64_rt_dir,
-            &out_dir.join("runtime-linux-arm64"),
+    // 3. Stage each requested host target (oskit binary + self-contained runtime tree)
+    let mut packaged_targets = Vec::<(DistTarget, &'static str)>::new();
+    for target in requested_targets {
+        let rt_src = &runtime_dirs[&target];
+        let maybe_bin = build_or_locate_oskit_bin(
+            &root,
+            &target_root,
+            &cargo_tmp,
+            target,
+            rt_src,
+            bin.as_deref(),
+            skip_build,
+        )?;
+
+        let has_rt = rt_src.is_dir();
+        if maybe_bin.is_none() || !has_rt {
+            if explicit_targets {
+                bail!(
+                    "target {} is incomplete (oskit_bin_present={}, runtime_dir={} exists={})",
+                    target.slug(),
+                    maybe_bin.is_some(),
+                    rt_src.display(),
+                    has_rt
+                );
+            }
+            eprintln!(
+                "warning: skipping target {} (oskit_bin_present={}, runtime_dir={} exists={})",
+                target.slug(),
+                maybe_bin.is_some(),
+                rt_src.display(),
+                has_rt
+            );
+            continue;
+        }
+
+        let (oskit_bin_path, actual_triple) = maybe_bin.unwrap();
+        let slug = target.slug();
+        let exe = target.exe_name();
+        let rt_dst_name = target.dist_runtime_dir_name();
+        let rt_dst = out_dir.join(rt_dst_name);
+
+        // 3a. Standalone bin/<slug>/oskit[.exe]
+        record_dist_file(
+            &oskit_bin_path,
+            &out_dir.join("bin").join(slug).join(exe),
             &out_dir,
-            "runtime-linux-arm64",
+            "oskit-bin",
+            Some(actual_triple),
+            0o755,
             &mut files,
         )?;
-    }
 
-    // 4c. Archive macOS Apple Silicon HVF/VZ runtime (.tmp/runtime-darwin-arm64) when built
-    let darwin_arm64_rt_dir = root.join(".tmp/runtime-darwin-arm64");
-    if darwin_arm64_rt_dir.is_dir() {
-        let _ = copy_tree_recursive(
-            &darwin_arm64_rt_dir,
-            &out_dir.join("runtime-darwin-arm64"),
+        // 3b. Full runtime-<slug>/ tree
+        let rt_count = copy_tree_recursive(
+            rt_src,
+            &rt_dst,
             &out_dir,
-            "runtime-darwin-arm64",
+            rt_dst_name,
+            Some(actual_triple),
             &mut files,
         )?;
+        if rt_count == 0 {
+            bail!("runtime directory for {} is empty: {}", slug, rt_src.display());
+        }
+
+        // 3c. Ensure runtime-<slug>/bin/oskit[.exe] matches the latest built oskit binary
+        record_dist_file(
+            &oskit_bin_path,
+            &rt_dst.join("bin").join(exe),
+            &out_dir,
+            rt_dst_name,
+            Some(actual_triple),
+            0o755,
+            &mut files,
+        )?;
+
+        // 3d. Ensure runtime-<slug> embeds latest 6 agents, dual kernels, ambrosia.bin, and required tier2 translator
+        for agent_path in &agent_entries {
+            let fname = agent_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            record_dist_file(
+                agent_path,
+                &rt_dst.join("agents").join(fname),
+                &out_dir,
+                rt_dst_name,
+                Some(actual_triple),
+                0o755,
+                &mut files,
+            )?;
+        }
+        let agents_manifest = agents_src.join("manifest.json");
+        if agents_manifest.is_file() {
+            record_dist_file(
+                &agents_manifest,
+                &rt_dst.join("agents/manifest.json"),
+                &out_dir,
+                rt_dst_name,
+                Some(actual_triple),
+                0o644,
+                &mut files,
+            )?;
+        }
+        for kp in &kernel_images {
+            let fname = kp.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            record_dist_file(
+                kp,
+                &rt_dst.join("share/kernels").join(fname),
+                &out_dir,
+                rt_dst_name,
+                Some(actual_triple),
+                0o644,
+                &mut files,
+            )?;
+        }
+        if ambrosia_src.is_file() {
+            record_dist_file(
+                &ambrosia_src,
+                &rt_dst.join("share/ambrosia.bin"),
+                &out_dir,
+                rt_dst_name,
+                Some(actual_triple),
+                0o644,
+                &mut files,
+            )?;
+        }
+        for translator in target.required_tier2_translators() {
+            let src_t = tier2_src.join(translator);
+            if src_t.is_file() {
+                record_dist_file(
+                    &src_t,
+                    &rt_dst.join("share/tier2").join(translator),
+                    &out_dir,
+                    rt_dst_name,
+                    Some(actual_triple),
+                    0o755,
+                    &mut files,
+                )?;
+            }
+        }
+
+        packaged_targets.push((target, actual_triple));
     }
 
-    // 5. Archive Windows WHPX QEMU runtime (.tmp/runtime-windows, exe + 15 DLLs + firmware + keymaps)
-    let win_rt_count = copy_tree_recursive(
-        &win_rt_dir,
-        &out_dir.join("runtime-windows"),
-        &out_dir,
-        "runtime-windows",
-        &mut files,
-    )?;
-    if win_rt_count == 0 {
-        eprintln!("warning: no Windows runtime files found in {}", win_rt_dir.display());
+    if packaged_targets.is_empty() {
+        bail!("no host targets were packaged; ensure runtime directories and binaries exist");
     }
 
-    // 6. Compute totals and write dist-manifest.json
+    // 4. Emit compressed self-contained runtime archives for each packaged host target
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    let mut archives = Vec::<DistArchiveEntry>::new();
+    if archive {
+        for &(target, actual_triple) in &packaged_targets {
+            let entry = package_runtime_archive(&out_dir, target, actual_triple, &version)?;
+            files.push(DistFileEntry {
+                path: entry.path.clone(),
+                category: "archive".to_string(),
+                target: Some(actual_triple.to_string()),
+                size_bytes: entry.size_bytes,
+                sha256: entry.sha256.clone(),
+            });
+            archives.push(entry);
+        }
+    }
+
+    // 5. Compute totals and write dist-manifest.json
     let mut category_bytes = BTreeMap::<String, u64>::new();
     let mut total_bytes = 0u64;
     for f in &files {
@@ -1746,13 +2275,17 @@ fn cmd_dist(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let version = env!("CARGO_PKG_VERSION").to_string();
     let manifest = DistManifest {
         version: version.clone(),
         generated_at_unix,
+        targets: packaged_targets
+            .iter()
+            .map(|(t, _)| t.slug().to_string())
+            .collect(),
         total_files: files.len(),
         total_bytes,
         category_bytes,
+        archives,
         files,
     };
     let manifest_path = out_dir.join("dist-manifest.json");
@@ -1760,50 +2293,16 @@ fn cmd_dist(
         .with_context(|| format!("write {}", manifest_path.display()))?;
 
     println!(
-        "archived {} files ({} bytes) into {}",
+        "archived {} files ({} bytes) across {} host target(s) into {}",
         manifest.total_files,
         manifest.total_bytes,
+        manifest.targets.len(),
         out_dir.display()
     );
     for (cat, bytes) in &manifest.category_bytes {
-        println!("  {cat:<16} {bytes} bytes");
+        println!("  {cat:<22} {bytes} bytes");
     }
     println!("manifest: {}", manifest_path.display());
-
-    if archive {
-        let bundle_name = format!(
-            "oskit-runtime-{}-{}-{version}",
-            env::consts::OS,
-            env::consts::ARCH
-        );
-        let archive_path = out_dir.join(format!("{bundle_name}.tar.gz"));
-        let host_bin_rel = if env::consts::ARCH == "aarch64" {
-            "bin/linux-aarch64-musl"
-        } else {
-            "bin/linux-x86_64"
-        };
-        let host_rt_rel = if env::consts::ARCH == "aarch64"
-            && out_dir.join("runtime-linux-arm64").is_dir()
-        {
-            "runtime-linux-arm64"
-        } else {
-            "runtime-linux"
-        };
-        ensure_success(
-            Command::new("tar")
-                .args(["-czf"])
-                .arg(&archive_path)
-                .args(["-C"])
-                .arg(&out_dir)
-                .args([host_bin_rel, "agents", "kernels", host_rt_rel, "dist-manifest.json"]),
-            "tar -czf",
-        )?;
-        let (archive_size, archive_sha) = sha256_file(&archive_path)?;
-        let sha_path = out_dir.join(format!("{bundle_name}.tar.gz.sha256"));
-        fs::write(&sha_path, format!("{archive_sha}  {bundle_name}.tar.gz\n"))
-            .with_context(|| format!("write {}", sha_path.display()))?;
-        println!("archive: {} ({archive_size} bytes, sha256:{archive_sha})", archive_path.display());
-    }
 
     Ok(())
 }
@@ -1836,17 +2335,25 @@ fn main() -> Result<()> {
         ),
         Commands::Dist {
             out_dir,
+            targets,
             runtime_dir,
             arm64_runtime_dir,
+            darwin_arm64_runtime_dir,
+            darwin_amd64_runtime_dir,
             windows_runtime_dir,
+            windows_arm64_runtime_dir,
             bin,
             skip_build,
             archive,
         } => cmd_dist(
             out_dir,
+            targets,
             runtime_dir,
             arm64_runtime_dir,
+            darwin_arm64_runtime_dir,
+            darwin_amd64_runtime_dir,
             windows_runtime_dir,
+            windows_arm64_runtime_dir,
             bin,
             skip_build,
             archive,

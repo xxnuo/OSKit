@@ -112,19 +112,25 @@ async fn real_qemu_qmp_smoke_and_shared_ram_snapshot_blockdev_reopen_e2e() {
         .await
         .expect("create SharedRam warmup snapshot");
     assert_eq!(snap_meta.ram_bytes, 64 * 1024 * 1024);
-    assert!(
-        snap_meta.vmstate_bytes > 0 && snap_meta.vmstate_bytes < 16 * 1024 * 1024,
-        "x-ignore-shared vmstate.bin must skip 64 MiB guest RAM (actual {} bytes)",
-        snap_meta.vmstate_bytes
-    );
-
     let key = mgr.snapshot_key_for(&snap_spec).unwrap();
     let (artifacts, _) = mgr.snapshots().inspect_snapshot(&key).unwrap().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&artifacts.ram_bin).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o444, "ram.bin must be sealed 0444 read-only");
+    if snap_meta.full_vmstate {
+        assert!(
+            snap_meta.vmstate_bytes > 0 && artifacts.vmstate_bin.is_file(),
+            "full_vmstate snapshot must persist vmstate.bin"
+        );
+    } else {
+        assert!(
+            snap_meta.vmstate_bytes > 0 && snap_meta.vmstate_bytes < 16 * 1024 * 1024,
+            "x-ignore-shared vmstate.bin must skip 64 MiB guest RAM (actual {} bytes)",
+            snap_meta.vmstate_bytes
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&artifacts.ram_bin).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o444, "ram.bin must be sealed 0444 read-only");
+        }
     }
 
     // Acquire L2 volume in SharedCow mode and hot-restore two concurrent VMs from the same 0444 ram.bin!

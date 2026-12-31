@@ -8,9 +8,8 @@ use oskit_net::{
     VmEndpointConfig, build_dhcp_request_frame, eth_type_and_offset,
 };
 use oskit_vmm::{
-    AccelPlan, AppleVzInstallConfig, AppleVzMacDriver, Arch, BootConfig, GuestPlatform,
-    HostPlatform, MemoryBackendMode, QemuCommandBuilder, QemuRuntimePaths, QmpClient, QmpEndpoint,
-    VncConfig,
+    AccelPlan, Arch, BootConfig, GuestPlatform, HostPlatform, MemoryBackendMode,
+    QemuCommandBuilder, QemuRuntimePaths, QmpClient, QmpEndpoint, VncConfig,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -250,6 +249,7 @@ async fn dgram_to_stream_l2_bridge_dhcp_and_arp_with_oskit_net() {
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[tokio::test]
 async fn apple_vz_ipsw_stubs_match_cross_platform_signature() {
+    use oskit_vmm::{AppleVzInstallConfig, AppleVzMacDriver};
     assert!(!AppleVzMacDriver::is_supported());
     assert!(AppleVzMacDriver::fetch_latest_ipsw_url().await.is_err());
     let cfg = AppleVzInstallConfig::new("/nonexistent/restore.ipsw", "/nonexistent/out");
