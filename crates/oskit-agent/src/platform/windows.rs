@@ -1,27 +1,31 @@
+use std::ffi::c_void;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use oskit_proto::{
-    ExecStartRequest, HelloResponse, InitInstanceRequest, InitInstanceResponse, MountSpec,
-    NetConfig, PrepareSnapshotResponse, SyncFsResponse, TrimFsRequest, TrimFsResponse,
-    CAP_ARCHIVE, CAP_OSKIT_FS, CAP_PTY, CAP_SNAPSHOT_INIT, CAP_TRIM, PROTOCOL_VERSION,
+    ExecStartRequest, GuestBindMountSpec, HelloResponse, InitInstanceRequest, InitInstanceResponse,
+    MountSpec, NetConfig, PrepareSnapshotResponse, SyncFsResponse, Tier2RootfsSpec, TrimFsRequest,
+    TrimFsResponse, CAP_ARCHIVE, CAP_OSKIT_FS, CAP_PTY, CAP_SNAPSHOT_INIT, CAP_TRIM,
+    PROTOCOL_VERSION,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, NO_ERROR,
-    SYSTEMTIME, WAIT_OBJECT_0,
+    CloseHandle, FreeLibrary, GetLastError, SetHandleInformation, ERROR_BROKEN_PIPE,
+    ERROR_BUFFER_OVERFLOW, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, NO_ERROR, SYSTEMTIME, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers,
-    GetDriveTypeW, GetLogicalDrives, ReadFile, SetVolumeMountPointW, WriteFile, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, DeleteVolumeMountPointW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
+    FlushFileBuffers, GetDriveTypeW, GetLogicalDrives, ReadFile, SetVolumeMountPointW, WriteFile,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
@@ -31,6 +35,7 @@ use windows_sys::Win32::System::Ioctl::{
     PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
     STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject, TerminateJobObject,
     JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -298,7 +303,261 @@ fn parse_ipv4_cidr(cidr: &str) -> Result<(String, String), String> {
     ))
 }
 
-fn detect_primary_adapter(requested: Option<&str>) -> Result<String, String> {
+// Win32 Disk/Volume IOCTL constants (winioctl.h)
+const IOCTL_DISK_GET_DRIVE_GEOMETRY: u32 = 0x0007_0000;
+const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
+const IOCTL_DISK_UPDATE_PROPERTIES: u32 = 0x0007_0140;
+const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
+const IOCTL_DISK_GROW_PARTITION: u32 = 0x0007_C0D0;
+const IOCTL_DISK_SET_DISK_ATTRIBUTES: u32 = 0x0007_C0F4;
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+const FSCTL_EXTEND_VOLUME: u32 = 0x0009_00F0;
+
+const DISK_ATTRIBUTE_OFFLINE: u64 = 0x0000_0000_0000_0001;
+const DISK_ATTRIBUTE_READ_ONLY: u64 = 0x0000_0000_0000_0002;
+const PARTITION_STYLE_MBR: u32 = 0;
+const PARTITION_STYLE_GPT: u32 = 1;
+const PARTITION_STYLE_RAW: u32 = 2;
+
+const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+const IF_TYPE_TUNNEL: u32 = 131;
+const IF_OPER_STATUS_UP: u32 = 1;
+const GAA_FLAG_SKIP_UNICAST: u32 = 0x0001;
+const GAA_FLAG_SKIP_ANYCAST: u32 = 0x0002;
+const GAA_FLAG_SKIP_MULTICAST: u32 = 0x0004;
+const GAA_FLAG_SKIP_DNS_SERVER: u32 = 0x0008;
+
+#[repr(C)]
+struct IpAdapterAddressesPrefix {
+    length: u32,
+    if_index: u32,
+    next: *const IpAdapterAddressesPrefix,
+    adapter_name: *const u8,
+    first_unicast: *const c_void,
+    first_anycast: *const c_void,
+    first_multicast: *const c_void,
+    first_dns_server: *const c_void,
+    dns_suffix: *const u16,
+    description: *const u16,
+    friendly_name: *const u16,
+    physical_address: [u8; 8],
+    physical_address_length: u32,
+    flags: u32,
+    mtu: u32,
+    if_type: u32,
+    oper_status: u32,
+}
+
+#[derive(Debug, Clone)]
+struct WinNetAdapter {
+    if_index: Option<u32>,
+    friendly_name: String,
+    description: String,
+    mac_hex: Option<String>,
+    if_type: u32,
+    oper_status: u32,
+}
+
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 1024 && unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(slice)
+}
+
+fn enumerate_adapters_win32() -> Option<Vec<WinNetAdapter>> {
+    type GetAdaptersAddressesFn = unsafe extern "system" fn(
+        family: u32,
+        flags: u32,
+        reserved: *mut c_void,
+        adapter_addresses: *mut IpAdapterAddressesPrefix,
+        size_pointer: *mut u32,
+    ) -> u32;
+
+    let dll_w = to_wide("iphlpapi.dll");
+    let module = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let proc_ptr = unsafe { GetProcAddress(module, c"GetAdaptersAddresses".as_ptr().cast()) };
+    let Some(raw_fn) = proc_ptr else {
+        unsafe { FreeLibrary(module) };
+        return None;
+    };
+    let get_adapters: GetAdaptersAddressesFn = unsafe { std::mem::transmute(raw_fn) };
+
+    let flags = GAA_FLAG_SKIP_UNICAST
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+    let mut rc = unsafe {
+        get_adapters(
+            0,
+            flags,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast::<IpAdapterAddressesPrefix>(),
+            &mut buf_len,
+        )
+    };
+    if rc == ERROR_BUFFER_OVERFLOW {
+        buf.resize((buf_len as usize).max(16 * 1024), 0);
+        rc = unsafe {
+            get_adapters(
+                0,
+                flags,
+                ptr::null_mut(),
+                buf.as_mut_ptr().cast::<IpAdapterAddressesPrefix>(),
+                &mut buf_len,
+            )
+        };
+    }
+    if rc != NO_ERROR {
+        unsafe { FreeLibrary(module) };
+        return None;
+    }
+
+    let mut adapters = Vec::new();
+    let mut cur = buf.as_ptr().cast::<IpAdapterAddressesPrefix>();
+    while !cur.is_null() {
+        let node = unsafe { &*cur };
+        let friendly_name = unsafe { wide_ptr_to_string(node.friendly_name) };
+        let description = unsafe { wide_ptr_to_string(node.description) };
+        let mac_hex = if node.physical_address_length == 6 {
+            let mut s = String::with_capacity(12);
+            for b in &node.physical_address[..6] {
+                s.push_str(&format!("{b:02X}"));
+            }
+            Some(s)
+        } else {
+            None
+        };
+        adapters.push(WinNetAdapter {
+            if_index: (node.if_index != 0).then_some(node.if_index),
+            friendly_name,
+            description,
+            mac_hex,
+            if_type: node.if_type,
+            oper_status: node.oper_status,
+        });
+        cur = node.next;
+    }
+    unsafe { FreeLibrary(module) };
+    Some(adapters)
+}
+
+fn select_primary_adapter_win32(
+    adapters: &[WinNetAdapter],
+    requested: Option<&str>,
+) -> Option<WinNetAdapter> {
+    if let Some(req) = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("eth0"))
+    {
+        let req_l = req.to_ascii_lowercase();
+        if let Some(found) = adapters.iter().find(|a| {
+            a.friendly_name.eq_ignore_ascii_case(req)
+                || a.description.to_ascii_lowercase().contains(&req_l)
+        }) {
+            return Some(found.clone());
+        }
+    }
+    let non_loopback: Vec<&WinNetAdapter> = adapters
+        .iter()
+        .filter(|a| {
+            a.if_type != IF_TYPE_SOFTWARE_LOOPBACK
+                && a.if_type != IF_TYPE_TUNNEL
+                && !a.description.to_ascii_lowercase().contains("loopback")
+        })
+        .collect();
+    if let Some(found) = non_loopback.iter().find(|a| {
+        let d = a.description.to_ascii_lowercase();
+        d.contains("virtio")
+            || d.contains("red hat")
+            || d.contains("netkvm")
+            || d.contains("pro/1000")
+            || d.contains("82574l")
+    }) {
+        return Some((*found).clone());
+    }
+    if let Some(found) = non_loopback
+        .iter()
+        .find(|a| a.oper_status == IF_OPER_STATUS_UP && a.if_type == IF_TYPE_ETHERNET_CSMACD)
+    {
+        return Some((*found).clone());
+    }
+    if let Some(found) = non_loopback
+        .iter()
+        .find(|a| a.oper_status == IF_OPER_STATUS_UP)
+    {
+        return Some((*found).clone());
+    }
+    non_loopback.first().map(|a| (*a).clone())
+}
+
+fn flush_dns_cache_win32() -> bool {
+    type DnsFlushResolverCacheFn = unsafe extern "system" fn() -> i32;
+    let dll_w = to_wide("dnsapi.dll");
+    let module = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+    if module.is_null() {
+        return false;
+    }
+    let ok = if let Some(raw_fn) =
+        unsafe { GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast()) }
+    {
+        let flush: DnsFlushResolverCacheFn = unsafe { std::mem::transmute(raw_fn) };
+        unsafe { flush() != 0 }
+    } else {
+        false
+    };
+    unsafe { FreeLibrary(module) };
+    ok
+}
+
+fn run_stdin_tool(prog: &str, args: &[&str], stdin_script: &str) -> Result<String, String> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("{prog} spawn failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_script.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{prog} wait failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!(
+            "{prog} exited {:?}: {}",
+            out.status.code(),
+            if stderr.is_empty() { stdout } else { stderr }
+        ))
+    }
+}
+
+fn detect_primary_adapter(requested: Option<&str>) -> Result<WinNetAdapter, String> {
+    // Fast native Win32 path (< 2 ms, zero powershell.exe process spawn).
+    if let Some(adapters) = enumerate_adapters_win32()
+        && let Some(selected) = select_primary_adapter_win32(&adapters, requested)
+    {
+        return Ok(selected);
+    }
+
+    // Fallback via PowerShell only if Win32 iphlpapi enumeration failed.
     if let Some(req) = requested
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("eth0"))
@@ -311,7 +570,14 @@ fn detect_primary_adapter(requested: Option<&str>) -> Result<String, String> {
         if let Ok(name) = run_powershell(&script)
             && !name.is_empty()
         {
-            return Ok(name);
+            return Ok(WinNetAdapter {
+                if_index: None,
+                friendly_name: name,
+                description: String::new(),
+                mac_hex: None,
+                if_type: IF_TYPE_ETHERNET_CSMACD,
+                oper_status: IF_OPER_STATUS_UP,
+            });
         }
     }
     let fallback_script = "$all = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -notmatch 'Loopback' -and $_.Status -ne 'Disabled' }; \
@@ -323,20 +589,34 @@ fn detect_primary_adapter(requested: Option<&str>) -> Result<String, String> {
     if name.is_empty() {
         Err("no matching network adapter found".into())
     } else {
-        Ok(name)
+        Ok(WinNetAdapter {
+            if_index: None,
+            friendly_name: name,
+            description: String::new(),
+            mac_hex: None,
+            if_type: IF_TYPE_ETHERNET_CSMACD,
+            oper_status: IF_OPER_STATUS_UP,
+        })
     }
 }
 
 fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
-    let alias = match detect_primary_adapter(net.iface.as_deref()) {
+    let adapter = match detect_primary_adapter(net.iface.as_deref()) {
         Ok(a) => a,
         Err(e) => {
             warnings.push(e);
             return false;
         }
     };
+    let alias = adapter.friendly_name.clone();
+    // Numeric interface index is pure ASCII and locale-independent in `netsh.exe`.
+    let netsh_iface = adapter
+        .if_index
+        .map(|i| i.to_string())
+        .unwrap_or_else(|| format!("\"{alias}\""));
     let mut ok = true;
 
+    // 1. MAC address: fast-skip via Win32 GetAdaptersAddresses when already matching.
     if let Some(ref mac) = net.mac {
         let mac_hex: String = mac
             .chars()
@@ -344,24 +624,30 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
             .map(|c| c.to_ascii_uppercase())
             .collect();
         if mac_hex.len() == 12 {
-            let script = format!(
-                "$name = {name}; $mac = {mac}; \
-                 $cur = ((Get-NetAdapter -Name $name -ErrorAction SilentlyContinue).MacAddress -replace '[^0-9A-Fa-f]','').ToUpper(); \
-                 if ($cur -eq $mac) {{ Write-Output 'UNCHANGED'; exit 0 }}; \
-                 $set = $false; \
-                 try {{ Set-NetAdapterAdvancedProperty -Name $name -RegistryKeyword 'NetworkAddress' -RegistryValue $mac -NoRestart -ErrorAction Stop; $set = $true }} catch {{}}; \
-                 if (-not $set) {{ Set-NetAdapter -Name $name -MacAddress $mac -Confirm:$false -ErrorAction Stop }}; \
-                 Restart-NetAdapter -Name $name -Confirm:$false -ErrorAction Stop; \
-                 for ($i = 0; $i -lt 40; $i++) {{ \
-                   if ((Get-NetAdapter -Name $name -ErrorAction SilentlyContinue).Status -eq 'Up') {{ break }}; \
-                   Start-Sleep -Milliseconds 25 \
-                 }}",
-                name = ps_quote(&alias),
-                mac = ps_quote(&mac_hex)
-            );
-            if let Err(e) = run_powershell(&script) {
-                warnings.push(format!("set MAC on {alias} failed: {e}"));
-                ok = false;
+            let already_matches = adapter
+                .mac_hex
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(&mac_hex));
+            if !already_matches {
+                let script = format!(
+                    "$name = {name}; $mac = {mac}; \
+                     $cur = ((Get-NetAdapter -Name $name -ErrorAction SilentlyContinue).MacAddress -replace '[^0-9A-Fa-f]','').ToUpper(); \
+                     if ($cur -eq $mac) {{ Write-Output 'UNCHANGED'; exit 0 }}; \
+                     $set = $false; \
+                     try {{ Set-NetAdapterAdvancedProperty -Name $name -RegistryKeyword 'NetworkAddress' -RegistryValue $mac -NoRestart -ErrorAction Stop; $set = $true }} catch {{}}; \
+                     if (-not $set) {{ Set-NetAdapter -Name $name -MacAddress $mac -Confirm:$false -ErrorAction Stop }}; \
+                     Restart-NetAdapter -Name $name -Confirm:$false -ErrorAction Stop; \
+                     for ($i = 0; $i -lt 40; $i++) {{ \
+                       if ((Get-NetAdapter -Name $name -ErrorAction SilentlyContinue).Status -eq 'Up') {{ break }}; \
+                       Start-Sleep -Milliseconds 25 \
+                     }}",
+                    name = ps_quote(&alias),
+                    mac = ps_quote(&mac_hex)
+                );
+                if let Err(e) = run_powershell(&script) {
+                    warnings.push(format!("set MAC on {alias} failed: {e}"));
+                    ok = false;
+                }
             }
         } else {
             warnings.push(format!("invalid MAC address '{mac}'"));
@@ -369,125 +655,189 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
         }
     }
 
+    // 2. Single-process `netsh.exe` batch for MTU + IPv4 + gateway + DNS (zero PowerShell).
+    let parsed_ip = match net.ip_cidr.as_deref() {
+        Some(cidr) => match parse_ipv4_cidr(cidr) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                warnings.push(e);
+                ok = false;
+                None
+            }
+        },
+        None => None,
+    };
+
+    let mut batch = String::with_capacity(512);
     if let Some(mtu) = net.mtu {
-        let name_arg = format!("name={alias}");
-        let mtu_arg = format!("mtu={mtu}");
-        if let Err(e) = run_tool(
-            "netsh.exe",
-            &[
-                "interface",
-                "ipv4",
-                "set",
-                "subinterface",
-                &alias,
-                &mtu_arg,
-                "store=persistent",
-            ],
-        ) {
-            // Fallback with explicit name= syntax across locales.
-            if let Err(e2) = run_tool(
+        batch.push_str(&format!(
+            "interface ipv4 set subinterface {netsh_iface} mtu={mtu} store=persistent\n"
+        ));
+    }
+    if let Some((ref ip, ref mask)) = parsed_ip {
+        if let Some(ref gw) = net.gateway {
+            batch.push_str(&format!(
+                "interface ipv4 set address name={netsh_iface} source=static address={ip} mask={mask} gateway={gw} gwmetric=1\n"
+            ));
+        } else {
+            batch.push_str(&format!(
+                "interface ipv4 set address name={netsh_iface} source=static address={ip} mask={mask}\n"
+            ));
+        }
+    } else if let Some(ref gw) = net.gateway {
+        batch.push_str(&format!(
+            "interface ipv4 delete route 0.0.0.0/0 interface={netsh_iface}\n\
+             interface ipv4 add route 0.0.0.0/0 interface={netsh_iface} nexthop={gw}\n"
+        ));
+    }
+    if !net.dns.is_empty() {
+        batch.push_str(&format!(
+            "interface ipv4 set dnsservers name={netsh_iface} source=static address={} register=primary validate=no\n",
+            net.dns[0]
+        ));
+        for (idx, dns) in net.dns.iter().enumerate().skip(1) {
+            batch.push_str(&format!(
+                "interface ipv4 add dnsservers name={netsh_iface} address={dns} index={} validate=no\n",
+                idx + 1
+            ));
+        }
+    }
+
+    let batch_ok = if batch.is_empty() {
+        true
+    } else {
+        run_stdin_tool("netsh.exe", &[], &batch).is_ok()
+    };
+
+    if !batch_ok {
+        let target_id = adapter
+            .if_index
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| alias.clone());
+        let name_arg = format!("name={target_id}");
+
+        if let Some(mtu) = net.mtu {
+            let mtu_arg = format!("mtu={mtu}");
+            if let Err(e) = run_tool(
                 "netsh.exe",
                 &[
                     "interface",
                     "ipv4",
                     "set",
                     "subinterface",
-                    &name_arg,
+                    &target_id,
                     &mtu_arg,
                     "store=persistent",
                 ],
             ) {
-                warnings.push(format!("set MTU failed: {e}; {e2}"));
-                ok = false;
-            }
-        }
-    }
-
-    if let Some(ref ip_cidr) = net.ip_cidr {
-        match parse_ipv4_cidr(ip_cidr) {
-            Ok((ip, mask)) => {
-                let name_arg = format!("name={alias}");
-                let addr_arg = format!("address={ip}");
-                let mask_arg = format!("mask={mask}");
-                let mut args = vec![
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "address",
-                    &name_arg,
-                    "source=static",
-                    &addr_arg,
-                    &mask_arg,
-                ];
-                let gw_arg;
-                if let Some(ref gw) = net.gateway {
-                    gw_arg = format!("gateway={gw}");
-                    args.push(&gw_arg);
-                    args.push("gwmetric=1");
-                }
-                if let Err(e) = run_tool("netsh.exe", &args) {
-                    warnings.push(format!("set static IPv4 on {alias} failed: {e}"));
+                if let Err(e2) = run_tool(
+                    "netsh.exe",
+                    &[
+                        "interface",
+                        "ipv4",
+                        "set",
+                        "subinterface",
+                        &name_arg,
+                        &mtu_arg,
+                        "store=persistent",
+                    ],
+                ) {
+                    warnings.push(format!("set MTU failed: {e}; {e2}"));
                     ok = false;
                 }
             }
-            Err(e) => {
-                warnings.push(e);
-                ok = false;
-            }
         }
-    } else if let Some(ref gw) = net.gateway {
-        let script = format!(
-            "Remove-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceAlias {a} -Confirm:$false -ErrorAction SilentlyContinue; \
-             New-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceAlias {a} -NextHop {gw} -ErrorAction Stop",
-            a = ps_quote(&alias),
-            gw = ps_quote(gw),
-        );
-        if let Err(e) = run_powershell(&script) {
-            warnings.push(format!("set default gateway on {alias} failed: {e}"));
-            ok = false;
-        }
-    }
 
-    if !net.dns.is_empty() {
-        let name_arg = format!("name={alias}");
-        let dns0 = format!("address={}", net.dns[0]);
-        if let Err(e) = run_tool(
-            "netsh.exe",
-            &[
+        if let Some((ref ip, ref mask)) = parsed_ip {
+            let addr_arg = format!("address={ip}");
+            let mask_arg = format!("mask={mask}");
+            let mut args = vec![
                 "interface",
                 "ipv4",
                 "set",
-                "dnsservers",
+                "address",
                 &name_arg,
                 "source=static",
-                &dns0,
-                "register=primary",
-                "validate=no",
-            ],
-        ) {
-            warnings.push(format!("set DNS on {alias} failed: {e}"));
-            ok = false;
-        }
-        for (idx, dns) in net.dns.iter().enumerate().skip(1) {
-            let addr_arg = format!("address={dns}");
-            let idx_arg = format!("index={}", idx + 1);
+                &addr_arg,
+                &mask_arg,
+            ];
+            let gw_arg;
+            if let Some(ref gw) = net.gateway {
+                gw_arg = format!("gateway={gw}");
+                args.push(&gw_arg);
+                args.push("gwmetric=1");
+            }
+            if let Err(e) = run_tool("netsh.exe", &args) {
+                warnings.push(format!("set static IPv4 on {alias} failed: {e}"));
+                ok = false;
+            }
+        } else if let Some(ref gw) = net.gateway {
+            let iface_arg = format!("interface={target_id}");
+            let hop_arg = format!("nexthop={gw}");
+            let _ = run_tool(
+                "netsh.exe",
+                &["interface", "ipv4", "delete", "route", "0.0.0.0/0", &iface_arg],
+            );
             if let Err(e) = run_tool(
                 "netsh.exe",
                 &[
                     "interface",
                     "ipv4",
                     "add",
-                    "dnsservers",
-                    &name_arg,
-                    &addr_arg,
-                    &idx_arg,
-                    "validate=no",
+                    "route",
+                    "0.0.0.0/0",
+                    &iface_arg,
+                    &hop_arg,
                 ],
             ) {
-                warnings.push(format!("add DNS {dns} on {alias} failed: {e}"));
+                warnings.push(format!("set default gateway on {alias} failed: {e}"));
                 ok = false;
             }
         }
+
+        if !net.dns.is_empty() {
+            let dns0 = format!("address={}", net.dns[0]);
+            if let Err(e) = run_tool(
+                "netsh.exe",
+                &[
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    &name_arg,
+                    "source=static",
+                    &dns0,
+                    "register=primary",
+                    "validate=no",
+                ],
+            ) {
+                warnings.push(format!("set DNS on {alias} failed: {e}"));
+                ok = false;
+            }
+            for (idx, dns) in net.dns.iter().enumerate().skip(1) {
+                let addr_arg = format!("address={dns}");
+                let idx_arg = format!("index={}", idx + 1);
+                if let Err(e) = run_tool(
+                    "netsh.exe",
+                    &[
+                        "interface",
+                        "ipv4",
+                        "add",
+                        "dnsservers",
+                        &name_arg,
+                        &addr_arg,
+                        &idx_arg,
+                        "validate=no",
+                    ],
+                ) {
+                    warnings.push(format!("add DNS {dns} on {alias} failed: {e}"));
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    if !net.dns.is_empty() && !flush_dns_cache_win32() {
         let _ = run_tool("ipconfig.exe", &["/flushdns"]);
     }
 
@@ -624,16 +974,371 @@ fn parse_drive_letter(target: &str) -> Option<char> {
     None
 }
 
+#[repr(C)]
+struct SetDiskAttributes {
+    version: u32,
+    persist: u8,
+    reserved1: [u8; 3],
+    attributes: u64,
+    attributes_mask: u64,
+    reserved2: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DiskExtent {
+    disk_number: u32,
+    _pad: u32,
+    starting_offset: i64,
+    extent_length: i64,
+}
+
+#[repr(C)]
+struct VolumeDiskExtentsHeader {
+    number_of_disk_extents: u32,
+    _pad: u32,
+    extents: [DiskExtent; 1],
+}
+
+#[repr(C)]
+struct DiskGrowPartition {
+    partition_number: u32,
+    _pad: u32,
+    bytes_to_grow: i64,
+}
+
+#[repr(C)]
+struct DiskGeometry {
+    cylinders: i64,
+    media_type: u32,
+    tracks_per_cylinder: u32,
+    sectors_per_track: u32,
+    bytes_per_sector: u32,
+}
+
+fn open_device_handle(path: &str, access: u32) -> Option<HandleGuard> {
+    let wide = to_wide(path);
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        None
+    } else {
+        Some(HandleGuard(h))
+    }
+}
+
+fn ioctl_disk_update_properties(handle: HANDLE) {
+    let mut returned: u32 = 0;
+    unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_UPDATE_PROPERTIES,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            0,
+            &mut returned,
+            ptr::null_mut(),
+        );
+    }
+}
+
+fn ioctl_set_disk_online_rw(handle: HANDLE, read_only: bool) -> bool {
+    let attrs = SetDiskAttributes {
+        version: std::mem::size_of::<SetDiskAttributes>() as u32,
+        persist: 1,
+        reserved1: [0; 3],
+        attributes: if read_only { DISK_ATTRIBUTE_READ_ONLY } else { 0 },
+        attributes_mask: DISK_ATTRIBUTE_OFFLINE | DISK_ATTRIBUTE_READ_ONLY,
+        reserved2: [0; 4],
+    };
+    let mut returned: u32 = 0;
+    unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_SET_DISK_ATTRIBUTES,
+            (&attrs as *const SetDiskAttributes).cast(),
+            std::mem::size_of::<SetDiskAttributes>() as u32,
+            ptr::null_mut(),
+            0,
+            &mut returned,
+            ptr::null_mut(),
+        ) != 0
+    }
+}
+
+fn query_volume_primary_extent(vol_dev_no_slash: &str) -> Option<DiskExtent> {
+    let guard = open_device_handle(vol_dev_no_slash, 0)
+        .or_else(|| open_device_handle(vol_dev_no_slash, GENERIC_READ))?;
+    let mut buf = [0u8; 512];
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            guard.0,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            ptr::null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < std::mem::size_of::<VolumeDiskExtentsHeader>() {
+        return None;
+    }
+    let hdr = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<VolumeDiskExtentsHeader>()) };
+    if hdr.number_of_disk_extents == 0 {
+        return None;
+    }
+    Some(hdr.extents[0])
+}
+
+/// Scans `FindFirstVolumeW` + `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` to find the largest
+/// existing volume (`\\?\Volume{GUID}\`) residing on `disk_num`.
+fn find_largest_volume_guid_on_disk(disk_num: u32) -> Option<String> {
+    let mut buf = [0u16; 260];
+    let h = unsafe { FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32) };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut best: Option<(i64, String)> = None;
+    loop {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len > 0 {
+            let vol_with_slash = String::from_utf16_lossy(&buf[..len]);
+            let vol_dev = vol_with_slash.trim_end_matches('\\');
+            if let Some(ext) = query_volume_primary_extent(vol_dev)
+                && ext.disk_number == disk_num
+            {
+                let replace = best
+                    .as_ref()
+                    .map(|(best_len, _)| ext.extent_length > *best_len)
+                    .unwrap_or(true);
+                if replace {
+                    let normalized = if vol_with_slash.ends_with('\\') {
+                        vol_with_slash
+                    } else {
+                        format!("{vol_with_slash}\\")
+                    };
+                    best = Some((ext.extent_length, normalized));
+                }
+            }
+        }
+        buf.fill(0);
+        if unsafe { FindNextVolumeW(h, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+            break;
+        }
+    }
+    unsafe {
+        let _ = FindVolumeClose(h);
+    }
+    best.map(|(_, guid)| guid)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParsedPartitionInfo {
+    partition_number: u32,
+    starting_offset: i64,
+    partition_length: i64,
+}
+
+struct ParsedDriveLayout {
+    partition_style: u32,
+    gpt_usable_end: Option<i64>,
+    partitions: Vec<ParsedPartitionInfo>,
+}
+
+fn query_drive_layout_ex(disk_handle: HANDLE) -> Option<ParsedDriveLayout> {
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            disk_handle,
+            IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+            ptr::null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < 48 {
+        return None;
+    }
+    let partition_style = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    let partition_count = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    let gpt_usable_end = if partition_style == PARTITION_STYLE_GPT {
+        let start_usable = i64::from_le_bytes(buf[24..32].try_into().unwrap());
+        let usable_len = i64::from_le_bytes(buf[32..40].try_into().unwrap());
+        start_usable.checked_add(usable_len)
+    } else {
+        None
+    };
+
+    const ENTRY_STRIDE: usize = 144;
+    let max_entries = ((returned as usize).saturating_sub(48)) / ENTRY_STRIDE;
+    let count = partition_count.min(max_entries);
+    let mut partitions = Vec::new();
+    for i in 0..count {
+        let off = 48 + i * ENTRY_STRIDE;
+        let starting_offset = i64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
+        let partition_length = i64::from_le_bytes(buf[off + 16..off + 24].try_into().unwrap());
+        let partition_number = u32::from_le_bytes(buf[off + 24..off + 28].try_into().unwrap());
+        if partition_number > 0 && partition_length > 0 {
+            partitions.push(ParsedPartitionInfo {
+                partition_number,
+                starting_offset,
+                partition_length,
+            });
+        }
+    }
+    Some(ParsedDriveLayout {
+        partition_style,
+        gpt_usable_end,
+        partitions,
+    })
+}
+
+fn query_disk_length_bytes(handle: HANDLE) -> Option<i64> {
+    let mut length: i64 = 0;
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_LENGTH_INFO,
+            ptr::null(),
+            0,
+            (&mut length as *mut i64).cast(),
+            std::mem::size_of::<i64>() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    (ok != 0 && returned >= 8 && length > 0).then_some(length)
+}
+
+fn query_bytes_per_sector(handle: HANDLE) -> i64 {
+    let mut geom: DiskGeometry = unsafe { std::mem::zeroed() };
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY,
+            ptr::null(),
+            0,
+            (&mut geom as *mut DiskGeometry).cast(),
+            std::mem::size_of::<DiskGeometry>() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok != 0 && geom.bytes_per_sector >= 512 {
+        i64::from(geom.bytes_per_sector)
+    } else {
+        512
+    }
+}
+
+/// Fast native Win32 mount path for already-partitioned/formatted L2 volumes (0 powershell.exe).
+/// Returns `Ok(Some(dev))` on success, `Ok(None)` if the disk is unformatted RAW and needs init.
+fn try_mount_volume_win32_fast(
+    disk_num: u32,
+    spec: &MountSpec,
+    drive_letter: Option<char>,
+    norm_dir: &str,
+) -> Result<Option<String>, String> {
+    let disk_path = format!("\\\\.\\PhysicalDrive{disk_num}");
+    let disk_guard = open_device_handle(&disk_path, GENERIC_READ | GENERIC_WRITE)
+        .ok_or_else(|| format!("open {disk_path} failed: {}", io::Error::last_os_error()))?;
+
+    ioctl_disk_update_properties(disk_guard.0);
+    let _ = ioctl_set_disk_online_rw(disk_guard.0, spec.read_only);
+    ioctl_disk_update_properties(disk_guard.0);
+
+    let layout = query_drive_layout_ex(disk_guard.0);
+    let is_raw = layout.as_ref().is_some_and(|l| {
+        l.partition_style == PARTITION_STYLE_RAW || l.partitions.is_empty()
+    });
+    if is_raw {
+        return Ok(None);
+    }
+
+    // Wait briefly for Windows Volume Manager to expose the volume after Online transition.
+    let mut vol_guid = find_largest_volume_guid_on_disk(disk_num);
+    if vol_guid.is_none() {
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(25));
+            vol_guid = find_largest_volume_guid_on_disk(disk_num);
+            if vol_guid.is_some() {
+                break;
+            }
+        }
+    }
+    let Some(vol_guid) = vol_guid else {
+        return Ok(None);
+    };
+
+    if let Some(letter) = drive_letter {
+        let mount_path = format!("{letter}:\\");
+        let mp_w = to_wide(&mount_path);
+        let vol_w = to_wide(&vol_guid);
+        unsafe {
+            let _ = DeleteVolumeMountPointW(mp_w.as_ptr());
+        }
+        if unsafe { SetVolumeMountPointW(mp_w.as_ptr(), vol_w.as_ptr()) } == 0 {
+            return Err(format!(
+                "SetVolumeMountPointW({mount_path}, {vol_guid}) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let dev_path = format!("\\\\.\\{letter}:");
+        if let Ok(mut list) = WIN_L2_VOLUMES.lock()
+            && !list.iter().any(|p| p.eq_ignore_ascii_case(&dev_path))
+        {
+            list.push(dev_path);
+        }
+    } else {
+        let mount_path = if norm_dir.ends_with('\\') {
+            norm_dir.to_string()
+        } else {
+            format!("{norm_dir}\\")
+        };
+        let mp_w = to_wide(&mount_path);
+        let vol_w = to_wide(&vol_guid);
+        unsafe {
+            let _ = DeleteVolumeMountPointW(mp_w.as_ptr());
+        }
+        if unsafe { SetVolumeMountPointW(mp_w.as_ptr(), vol_w.as_ptr()) } == 0 {
+            return Err(format!(
+                "SetVolumeMountPointW({mount_path}, {vol_guid}) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let vol_dev = vol_guid.trim_end_matches('\\');
+        if !vol_dev.is_empty()
+            && let Ok(mut list) = WIN_L2_VOLUMES.lock()
+            && !list.iter().any(|p| p.eq_ignore_ascii_case(vol_dev))
+        {
+            list.push(vol_dev.to_string());
+        }
+    }
+
+    Ok(Some(format!("PhysicalDrive{disk_num}")))
+}
+
 fn mount_volume(spec: &MountSpec) -> Result<String, String> {
     let disk_num = resolve_windows_disk_number(spec)?;
-    let fs_name = match spec.fs_type.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("refs") => "ReFS",
-        Some("exfat") => "exFAT",
-        Some("fat32") | Some("vfat") => "FAT32",
-        _ => "NTFS",
-    };
-    let label = spec.label.as_deref().unwrap_or("");
-    let ro_bool = if spec.read_only { "$true" } else { "$false" };
     let drive_letter = parse_drive_letter(&spec.target);
 
     let mut norm_dir = spec.target.replace('/', "\\");
@@ -646,8 +1351,24 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
             .map_err(|e| format!("mkdir {} failed: {e}", norm_dir))?;
     }
 
-    // Refresh partition manager cache (`IOCTL_DISK_UPDATE_PROPERTIES`), bring disk online,
-    // reconcile readonly flag, and initialize RAW blank disks when writable.
+    // Fast native Win32 path: IOCTL_DISK_SET_DISK_ATTRIBUTES + FindFirstVolumeW +
+    // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS + SetVolumeMountPointW (0 powershell.exe spawns).
+    if let Ok(Some(mounted_dev)) = try_mount_volume_win32_fast(disk_num, spec, drive_letter, &norm_dir)
+    {
+        return Ok(mounted_dev);
+    }
+
+    // Fallback to single PowerShell script only for brand-new unpartitioned RAW volumes
+    // (or if Win32 mount point assignment failed).
+    let fs_name = match spec.fs_type.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("refs") => "ReFS",
+        Some("exfat") => "exFAT",
+        Some("fat32") | Some("vfat") => "FAT32",
+        _ => "NTFS",
+    };
+    let label = spec.label.as_deref().unwrap_or("");
+    let ro_bool = if spec.read_only { "$true" } else { "$false" };
+
     let init_script = format!(
         "Update-Disk -Number {disk_num} -ErrorAction SilentlyContinue; \
          $disk = Get-Disk -Number {disk_num} -ErrorAction Stop; \
@@ -684,13 +1405,30 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
     let vol_guid = vol_guid_path.trim();
 
     if let Some(letter) = drive_letter {
-        let assign_script = format!(
-            "$p = Get-Partition -DiskNumber {disk_num} -PartitionNumber {part_num} -ErrorAction Stop; \
-             if ($p.DriveLetter -ne '{letter}') {{ \
-               Set-Partition -DiskNumber {disk_num} -PartitionNumber {part_num} -NewDriveLetter '{letter}' -ErrorAction Stop \
-             }}"
-        );
-        run_powershell(&assign_script)?;
+        let mount_path = format!("{letter}:\\");
+        let mp_w = to_wide(&mount_path);
+        let mut mounted = false;
+        if !vol_guid.is_empty() {
+            let vol_norm = if vol_guid.ends_with('\\') {
+                vol_guid.to_string()
+            } else {
+                format!("{vol_guid}\\")
+            };
+            let vol_w = to_wide(&vol_norm);
+            unsafe {
+                let _ = DeleteVolumeMountPointW(mp_w.as_ptr());
+                mounted = SetVolumeMountPointW(mp_w.as_ptr(), vol_w.as_ptr()) != 0;
+            }
+        }
+        if !mounted {
+            let assign_script = format!(
+                "$p = Get-Partition -DiskNumber {disk_num} -PartitionNumber {part_num} -ErrorAction Stop; \
+                 if ($p.DriveLetter -ne '{letter}') {{ \
+                   Set-Partition -DiskNumber {disk_num} -PartitionNumber {part_num} -NewDriveLetter '{letter}' -ErrorAction Stop \
+                 }}"
+            );
+            run_powershell(&assign_script)?;
+        }
         let dev_path = format!("\\\\.\\{letter}:");
         if let Ok(mut list) = WIN_L2_VOLUMES.lock()
             && !list.iter().any(|p| p.eq_ignore_ascii_case(&dev_path))
@@ -703,27 +1441,30 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
         } else {
             format!("{norm_dir}\\")
         };
-        let access_script = format!(
-            "$existing = (Get-Partition -DiskNumber {disk_num} -PartitionNumber {part_num} -ErrorAction SilentlyContinue).AccessPaths; \
-             if (-not ($existing -and ($existing -contains {mp_slash} -or $existing -contains {mp}))) {{ \
-               Add-PartitionAccessPath -DiskNumber {disk_num} -PartitionNumber {part_num} -AccessPath {mp} -ErrorAction Stop \
-             }}",
-            mp = ps_quote(&norm_dir),
-            mp_slash = ps_quote(&mount_path),
-        );
-        if let Err(ps_err) = run_powershell(&access_script) {
-            if !vol_guid.is_empty() {
-                let mp_w = to_wide(&mount_path);
-                let vol_w = to_wide(vol_guid);
-                if unsafe { SetVolumeMountPointW(mp_w.as_ptr(), vol_w.as_ptr()) } == 0 {
-                    return Err(format!(
-                        "Add-PartitionAccessPath failed ({ps_err}); SetVolumeMountPointW failed ({})",
-                        io::Error::last_os_error()
-                    ));
-                }
+        let mut mounted = false;
+        if !vol_guid.is_empty() {
+            let vol_norm = if vol_guid.ends_with('\\') {
+                vol_guid.to_string()
             } else {
-                return Err(ps_err);
+                format!("{vol_guid}\\")
+            };
+            let mp_w = to_wide(&mount_path);
+            let vol_w = to_wide(&vol_norm);
+            unsafe {
+                let _ = DeleteVolumeMountPointW(mp_w.as_ptr());
+                mounted = SetVolumeMountPointW(mp_w.as_ptr(), vol_w.as_ptr()) != 0;
             }
+        }
+        if !mounted {
+            let access_script = format!(
+                "$existing = (Get-Partition -DiskNumber {disk_num} -PartitionNumber {part_num} -ErrorAction SilentlyContinue).AccessPaths; \
+                 if (-not ($existing -and ($existing -contains {mp_slash} -or $existing -contains {mp}))) {{ \
+                   Add-PartitionAccessPath -DiskNumber {disk_num} -PartitionNumber {part_num} -AccessPath {mp} -ErrorAction Stop \
+                 }}",
+                mp = ps_quote(&norm_dir),
+                mp_slash = ps_quote(&mount_path),
+            );
+            run_powershell(&access_script)?;
         }
         let vol_dev = vol_guid.trim_end_matches('\\');
         if !vol_dev.is_empty()
@@ -735,6 +1476,155 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
     }
 
     Ok(format!("PhysicalDrive{disk_num}"))
+}
+
+fn try_resize_windows_root_win32(letter: char) -> Result<(), String> {
+    let vol_dev = format!("\\\\.\\{letter}:");
+    let extent = query_volume_primary_extent(&vol_dev)
+        .ok_or_else(|| format!("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({vol_dev}) failed"))?;
+
+    let disk_path = format!("\\\\.\\PhysicalDrive{}", extent.disk_number);
+    let disk_guard = open_device_handle(&disk_path, GENERIC_READ | GENERIC_WRITE)
+        .ok_or_else(|| format!("open {disk_path} failed: {}", io::Error::last_os_error()))?;
+
+    ioctl_disk_update_properties(disk_guard.0);
+    let disk_len = query_disk_length_bytes(disk_guard.0)
+        .ok_or_else(|| format!("IOCTL_DISK_GET_LENGTH_INFO({disk_path}) failed"))?;
+    let sector_bytes = query_bytes_per_sector(disk_guard.0);
+    let layout = query_drive_layout_ex(disk_guard.0)
+        .ok_or_else(|| format!("IOCTL_DISK_GET_DRIVE_LAYOUT_EX({disk_path}) failed"))?;
+
+    let target_part = layout
+        .partitions
+        .iter()
+        .find(|p| p.starting_offset == extent.starting_offset)
+        .copied()
+        .ok_or_else(|| "could not locate root partition in drive layout".to_string())?;
+
+    let default_end = if layout.partition_style == PARTITION_STYLE_GPT {
+        let gpt_reserve = 33 * sector_bytes;
+        let max_by_disk = disk_len.saturating_sub(gpt_reserve);
+        layout
+            .gpt_usable_end
+            .map(|u| u.max(max_by_disk))
+            .unwrap_or(max_by_disk)
+    } else if layout.partition_style == PARTITION_STYLE_MBR {
+        disk_len
+    } else {
+        return Err("unsupported root partition style".into());
+    };
+
+    let mut max_end = default_end;
+    for p in &layout.partitions {
+        if p.starting_offset > target_part.starting_offset && p.starting_offset < max_end {
+            max_end = p.starting_offset;
+        }
+    }
+
+    let current_end = target_part
+        .starting_offset
+        .saturating_add(target_part.partition_length);
+    let raw_grow = max_end.saturating_sub(current_end);
+    // Align growth down to 1 MiB boundary to stay cleanly within GPT usable bounds.
+    let bytes_to_grow = (raw_grow / (1024 * 1024)) * (1024 * 1024);
+
+    if bytes_to_grow >= 1024 * 1024 {
+        let grow = DiskGrowPartition {
+            partition_number: target_part.partition_number,
+            _pad: 0,
+            bytes_to_grow,
+        };
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                disk_guard.0,
+                IOCTL_DISK_GROW_PARTITION,
+                (&grow as *const DiskGrowPartition).cast(),
+                std::mem::size_of::<DiskGrowPartition>() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "IOCTL_DISK_GROW_PARTITION failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        ioctl_disk_update_properties(disk_guard.0);
+    }
+
+    let vol_guard = open_device_handle(&vol_dev, GENERIC_READ | GENERIC_WRITE)
+        .ok_or_else(|| format!("open {vol_dev} failed: {}", io::Error::last_os_error()))?;
+    let new_vol_bytes = query_disk_length_bytes(vol_guard.0)
+        .unwrap_or_else(|| target_part.partition_length.saturating_add(bytes_to_grow));
+    let new_sectors: i64 = new_vol_bytes / sector_bytes.max(512);
+    if new_sectors > 0 {
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                vol_guard.0,
+                FSCTL_EXTEND_VOLUME,
+                (&new_sectors as *const i64).cast(),
+                std::mem::size_of::<i64>() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "FSCTL_EXTEND_VOLUME failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resize_windows_root_volume(warnings: &mut Vec<String>) -> bool {
+    let letter = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|s| s.chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
+
+    match try_resize_windows_root_win32(letter) {
+        Ok(()) => return true,
+        Err(ioctl_err) => {
+            // Single `diskpart.exe` fallback handles GPT backup-header relocation cleanly.
+            let script = format!("select volume {letter}\nextend\nexit\n");
+            match run_stdin_tool("diskpart.exe", &[], &script) {
+                Ok(_) => return true,
+                Err(dp_err) => {
+                    warnings.push(format!(
+                        "resize {letter}: failed (win32: {ioctl_err}; diskpart: {dp_err})"
+                    ));
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn impl_setup_tier2_rootfs(
+    _spec: &Tier2RootfsSpec,
+    _mounts: &[MountSpec],
+    _bind_mounts: &[GuestBindMountSpec],
+    _root_disk_resize: bool,
+    _root_disk_resized: &mut bool,
+    warnings: &mut Vec<String>,
+) -> bool {
+    warnings.push("tier2 chroot + binfmt_misc runtime is only supported on Linux guests".into());
+    false
+}
+
+pub(super) fn impl_map_guest_path(path: &str) -> PathBuf {
+    PathBuf::from(path)
 }
 
 pub(super) fn impl_init_instance(req: &InitInstanceRequest) -> InitInstanceResponse {
@@ -758,6 +1648,9 @@ pub(super) fn impl_init_instance(req: &InitInstanceRequest) -> InitInstanceRespo
     }
     if let Some(ref net) = req.network {
         resp.network_configured = configure_network(net, &mut resp.warnings);
+    }
+    if req.root_disk_resize {
+        resp.root_disk_resized = resize_windows_root_volume(&mut resp.warnings);
     }
     for m in &req.mounts {
         match mount_volume(m) {

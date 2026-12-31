@@ -5,11 +5,15 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(not(unix))]
 use std::sync::Mutex;
+
+pub use crate::qcow2_delta::{
+    DELTA_QCOW2_CLUSTER_BITS, DELTA_QCOW2_CLUSTER_SIZE, PackedDeltaLayer, apply_delta_qcow2_zstd,
+    apply_qcow2_delta_to_raw, clone_raw_cow_or_sparse, pack_delta_qcow2_zstd,
+};
 
 use sha2::{Digest, Sha256};
 use tar::{Archive, Builder as TarBuilder};
@@ -406,7 +410,7 @@ pub fn decompress_zstd_chunk_to_sparse<R: Read>(
 
 /// Finds the next data offset in `file` at or after `start` using `SEEK_DATA` when supported.
 #[cfg(target_os = "linux")]
-fn seek_next_data(file: &File, start: u64, file_len: u64) -> Option<u64> {
+pub(crate) fn seek_next_data(file: &File, start: u64, file_len: u64) -> Option<u64> {
     use std::os::unix::io::AsRawFd;
     let res = unsafe { libc::lseek(file.as_raw_fd(), start as libc::off_t, libc::SEEK_DATA) };
     if res >= 0 {
@@ -423,7 +427,7 @@ fn seek_next_data(file: &File, start: u64, file_len: u64) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn seek_next_data(file: &File, start: u64, file_len: u64) -> Option<u64> {
+pub(crate) fn seek_next_data(file: &File, start: u64, file_len: u64) -> Option<u64> {
     use std::os::unix::io::AsRawFd;
     let res = unsafe { libc::lseek(file.as_raw_fd(), start as libc::off_t, libc::SEEK_DATA) };
     if res >= 0 {
@@ -439,7 +443,7 @@ fn seek_next_data(file: &File, start: u64, file_len: u64) -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn seek_next_data(_file: &File, start: u64, file_len: u64) -> Option<u64> {
+pub(crate) fn seek_next_data(_file: &File, start: u64, file_len: u64) -> Option<u64> {
     if start < file_len { Some(start) } else { None }
 }
 
@@ -897,101 +901,6 @@ pub fn unpack_boot_tar_zstd<R: Read>(
         }
     }
     Ok(digest)
-}
-
-/// Decompresses a `qcow2+zstd` delta layer and merges it with `base_raw` into a new standalone
-/// sparse `output_raw` using `qemu-img` (never mutating the input read-only `base_raw`).
-pub fn apply_qcow2_delta_to_raw(
-    base_raw: &Path,
-    delta_zstd_path: &Path,
-    output_raw: &Path,
-    seal_readonly: bool,
-) -> Result<()> {
-    let parent = output_raw
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-
-    let token = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
-    let tmp_qcow2 = parent.join(format!(".delta-{token}.qcow2"));
-    let tmp_raw = parent.join(format!(".merged-{token}.raw.tmp"));
-
-    let outcome = (|| -> Result<()> {
-        {
-            let input = File::open(delta_zstd_path)?;
-            let mut decoder = zstd::stream::read::Decoder::new(input)?;
-            let mut out = File::create(&tmp_qcow2)?;
-            io::copy(&mut decoder, &mut out)?;
-            out.sync_all()?;
-        }
-
-        // Re-anchor delta onto local base_raw if it references a backing file.
-        let info_out = Command::new("qemu-img")
-            .args(["info", "--output=json"])
-            .arg(&tmp_qcow2)
-            .output()
-            .map_err(|e| ImageError::ExternalTool {
-                tool: "qemu-img".to_string(),
-                message: e.to_string(),
-            })?;
-        if !info_out.status.success() {
-            return Err(ImageError::ExternalTool {
-                tool: "qemu-img".to_string(),
-                message: String::from_utf8_lossy(&info_out.stderr).trim().to_string(),
-            });
-        }
-        let info: serde_json::Value = serde_json::from_slice(&info_out.stdout)?;
-        if info.get("backing-filename").is_some() {
-            let rebase_out = Command::new("qemu-img")
-                .args(["rebase", "-u", "-f", "qcow2", "-F", "raw", "-b"])
-                .arg(base_raw)
-                .arg(&tmp_qcow2)
-                .output()
-                .map_err(|e| ImageError::ExternalTool {
-                    tool: "qemu-img".to_string(),
-                    message: e.to_string(),
-                })?;
-            if !rebase_out.status.success() {
-                return Err(ImageError::ExternalTool {
-                    tool: "qemu-img".to_string(),
-                    message: String::from_utf8_lossy(&rebase_out.stderr)
-                        .trim()
-                        .to_string(),
-                });
-            }
-        }
-
-        let convert_out = Command::new("qemu-img")
-            .args(["convert", "-f", "qcow2", "-O", "raw", "-S", "64k"])
-            .arg(&tmp_qcow2)
-            .arg(&tmp_raw)
-            .output()
-            .map_err(|e| ImageError::ExternalTool {
-                tool: "qemu-img".to_string(),
-                message: e.to_string(),
-            })?;
-        if !convert_out.status.success() {
-            return Err(ImageError::ExternalTool {
-                tool: "qemu-img".to_string(),
-                message: String::from_utf8_lossy(&convert_out.stderr)
-                    .trim()
-                    .to_string(),
-            });
-        }
-
-        if seal_readonly {
-            seal_file_readonly(&tmp_raw)?;
-        }
-        fs::rename(&tmp_raw, output_raw)?;
-        Ok(())
-    })();
-
-    let _ = fs::remove_file(&tmp_qcow2);
-    if outcome.is_err() {
-        let _ = fs::remove_file(&tmp_raw);
-    }
-    outcome
 }
 
 /// Sets a file to read-only (`0444` on Unix).

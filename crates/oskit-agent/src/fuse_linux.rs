@@ -17,11 +17,12 @@ use oskit_proto::{
     linux_to_proto_open_flags, linux_to_proto_rename_flags, DirEntryPlus, FileKind, FlushReq,
     FsyncReq, GetattrReq, GuestBindMountSpec, LinkReq, LookupReq, MkdirReq, NodeTarget, Opcode,
     OpenReq, OpenResp, OpendirReq, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq,
-    ReaddirPlusResp, ReadlinkReq, ReadlinkResp, ReleaseReq, ReleasedirReq, RenameReq, RmdirReq,
-    SetattrReq, StatAttr, StatFsInfo, StatfsReq, SymlinkReq, UnlinkReq, WriteHeader, WriteReq,
-    PROTO_O_CREAT, SETATTR_ATIME, SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE,
+    ReaddirPlusResp, ReadlinkReq, ReadlinkResp, RenameReq, RmdirReq, SetattrReq, StatAttr,
+    StatFsInfo, StatfsReq, SymlinkReq, UnlinkReq, WriteHeader, WriteReq, PROTO_O_CREAT,
+    SETATTR_ATIME, SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE,
 };
 
+use crate::batch_release::ReleaseBatcher;
 use crate::server::HostRpcClient;
 
 // Linux FUSE kernel ABI 7.31+ constants
@@ -579,6 +580,7 @@ struct FuseSession {
     vol_id: u32,
     read_only: bool,
     rpc: Arc<HostRpcClient>,
+    release_batcher: ReleaseBatcher,
     inodes: Mutex<InodeTable>,
     dirs: Mutex<HashMap<u64, DirCache>>,
     stop: AtomicBool,
@@ -718,7 +720,10 @@ impl FuseSession {
             FUSE_GETXATTR | FUSE_LISTXATTR => Err(libc::ENODATA),
             FUSE_SETXATTR | FUSE_REMOVEXATTR => Err(libc::ENOSYS),
             FUSE_FALLOCATE | FUSE_LSEEK => Err(libc::ENOSYS),
-            FUSE_DESTROY => Ok(Vec::new()),
+            FUSE_DESTROY => {
+                self.release_batcher.flush_sync();
+                Ok(Vec::new())
+            }
             _ => Err(libc::ENOSYS),
         }
     }
@@ -902,6 +907,7 @@ impl FuseSession {
         if self.read_only {
             return Err(libc::EROFS);
         }
+        self.release_batcher.flush_sync();
         let (name, _) = parse_cstr(body)?;
         let parent_path = self.inode_path(parent)?;
         let rel = join_rel(&parent_path, name)?;
@@ -919,6 +925,7 @@ impl FuseSession {
         if self.read_only {
             return Err(libc::EROFS);
         }
+        self.release_batcher.flush_sync();
         let (name, _) = parse_cstr(body)?;
         let parent_path = self.inode_path(parent)?;
         let rel = join_rel(&parent_path, name)?;
@@ -936,6 +943,7 @@ impl FuseSession {
         if self.read_only {
             return Err(libc::EROFS);
         }
+        self.release_batcher.flush_sync();
         let (newdir, proto_flags, name_bytes) = if is_v2 {
             let req = read_struct::<FuseRename2In>(body)?;
             let pf = linux_to_proto_rename_flags(req.flags)?;
@@ -1104,17 +1112,12 @@ impl FuseSession {
 
     fn op_release(&self, body: &[u8]) -> Result<Vec<u8>, i32> {
         let req = read_struct::<FuseReleaseIn>(body)?;
-        let payload = ReleaseReq {
-            vol_id: self.vol_id,
-            fh: req.fh,
-            flags: req.flags,
-        }
-        .encode();
-        let _ = self.rpc_call(Opcode::Release, &payload)?;
+        self.release_batcher.enqueue(self.vol_id, req.fh);
         Ok(Vec::new())
     }
 
     fn op_fsync(&self, body: &[u8]) -> Result<Vec<u8>, i32> {
+        self.release_batcher.flush_sync();
         let req = read_struct::<FuseFsyncIn>(body)?;
         let payload = FsyncReq {
             vol_id: self.vol_id,
@@ -1327,12 +1330,7 @@ impl FuseSession {
             .map_err(|_| libc::EIO)?
             .remove(&req.fh);
         let dh = cache.map(|c| c.host_dh).unwrap_or(req.fh);
-        let payload = ReleasedirReq {
-            vol_id: self.vol_id,
-            dh,
-        }
-        .encode();
-        let _ = self.rpc_call(Opcode::Releasedir, &payload)?;
+        self.release_batcher.enqueue(self.vol_id, dh);
         Ok(Vec::new())
     }
 
@@ -1426,6 +1424,7 @@ impl FuseMount {
         if self.session.stop.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.session.release_batcher.shutdown();
         // Detach without blocking on worker joins so busy guest mountpoints cannot hang teardown.
         detach_umount(&self.target);
     }
@@ -1507,11 +1506,13 @@ fn mount_single(spec: &GuestBindMountSpec, rpc: Arc<HostRpcClient>) -> Result<Fu
         return Err(format!("mount fuse on {target} failed: {last_err}"));
     }
 
+    let release_batcher = ReleaseBatcher::new(Arc::clone(&rpc));
     let session = Arc::new(FuseSession {
         fd,
         vol_id: spec.vol_id,
         read_only: spec.read_only,
         rpc,
+        release_batcher,
         inodes: Mutex::new(InodeTable::new()),
         dirs: Mutex::new(HashMap::new()),
         stop: AtomicBool::new(false),

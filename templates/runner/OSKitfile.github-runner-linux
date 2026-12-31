@@ -12,7 +12,7 @@ FROM ${BASE_IMAGE}
 
 RESOURCES cpus=4 memory=6G disk=64G
 
-LABEL org.opencontainers.image.title="OSKit GitHub Actions Runner" \
+LABEL org.opencontainers.image.title="OSKit GitHub Actions Runner (Linux)" \
       org.opencontainers.image.description="Ephemeral self-hosted GitHub Actions runner tuned for OSKit L1/L2 caching and fast snapshot restore" \
       io.oskit.template="runner/github-runner-linux" \
       io.oskit.runner.version="${RUNNER_VERSION}" \
@@ -30,7 +30,7 @@ RUN chmod 0755 /opt/oskit-runner/bootstrap-actions-runner.sh && \
         --user runner \
         --cache-dir /cache \
         --work-dir /workspace && \
-    rm -rf /opt/oskit-runner
+    rm -f /opt/oskit-runner/bootstrap-actions-runner.sh
 
 ENV RUNNER_INSTALL_DIR=/opt/actions-runner \
     RUNNER_USER=runner \
@@ -45,6 +45,8 @@ ENV RUNNER_INSTALL_DIR=/opt/actions-runner \
     NPM_CONFIG_CACHE=/cache/npm \
     SCCACHE_DIR=/cache/sccache \
     UV_CACHE_DIR=/cache/uv \
+    HOMEBREW_CACHE=/cache/homebrew \
+    ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/oskit-runner/job-started-hook.sh \
     DEBIAN_FRONTEND=noninteractive \
     PATH=/cache/cargo/bin:/cache/pnpm:/opt/actions-runner:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 

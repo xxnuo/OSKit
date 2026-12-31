@@ -1087,3 +1087,153 @@ async fn dns_over_tcp_through_smoltcp_gateway() {
     att.detach().await;
     mgr.shutdown_all().await;
 }
+
+#[test]
+fn tap_vhost_validation_attachment_qemu_args_and_capability_diagnostics() {
+    use oskit_net::{
+        DEFAULT_TAP_QUEUES, TapError, TapVhostAvailability, TapVhostConfig,
+        build_tap_vhost_attachment, ensure_tap_vhost_available, prepare_tap_vhost,
+        validate_tap_ifname,
+    };
+
+    let mac = [0x52, 0x55, 0x0a, 0x58, 0x00, 0x77];
+
+    // Interface name validation boundaries.
+    assert!(validate_tap_ifname("osktap0").is_ok());
+    assert!(validate_tap_ifname("osktap%d").is_ok());
+    assert!(validate_tap_ifname("tap_12345678901").is_ok()); // 15 chars
+    assert!(matches!(
+        validate_tap_ifname(""),
+        Err(TapError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        validate_tap_ifname("tap_123456789012"), // 16 chars > IFNAMSIZ - 1
+        Err(TapError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        validate_tap_ifname("../eth0"),
+        Err(TapError::InvalidConfig(_))
+    ));
+
+    // Concrete attachment rejects unresolved `%d` template and invalid MTU / 0 queues.
+    assert!(matches!(
+        build_tap_vhost_attachment("osktap%d", mac, DEFAULT_MTU, DEFAULT_TAP_QUEUES),
+        Err(TapError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        build_tap_vhost_attachment("osktap0", mac, 40, DEFAULT_TAP_QUEUES),
+        Err(TapError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        build_tap_vhost_attachment("osktap0", mac, DEFAULT_MTU, 0),
+        Err(TapError::InvalidConfig(_))
+    ));
+
+    // Valid TapVhost attachment produces multiqueue vhost=on QEMU CLI arguments.
+    let att = build_tap_vhost_attachment("osktap0", mac, DEFAULT_MTU, 4).unwrap();
+    assert_eq!(att.mac(), mac);
+    assert_eq!(att.mtu(), DEFAULT_MTU);
+    let args = att.qemu_args("net0");
+    assert_eq!(
+        args,
+        vec![
+            "-netdev",
+            "tap,id=net0,ifname=osktap0,script=no,downscript=no,vhost=on,queues=4",
+            "-device",
+            "virtio-net-pci,netdev=net0,mac=52:55:0a:58:00:77,mq=on,vectors=10,rx_queue_size=1024,tx_queue_size=1024,host_mtu=9000,mrg_rxbuf=on",
+        ]
+    );
+
+    // Diagnostic reporting on synthetic availability permutations.
+    let full = TapVhostAvailability {
+        tun_available: true,
+        vhost_net_available: true,
+        has_net_admin: true,
+    };
+    assert!(full.is_supported());
+    assert!(full.missing_prerequisites().is_empty());
+
+    let no_cap = TapVhostAvailability {
+        tun_available: true,
+        vhost_net_available: false,
+        has_net_admin: false,
+    };
+    assert!(!no_cap.is_supported());
+    assert_eq!(
+        no_cap.missing_prerequisites(),
+        vec![
+            "/dev/vhost-net rw access".to_string(),
+            "CAP_NET_ADMIN".to_string()
+        ]
+    );
+    let diag = no_cap.diagnostic_message();
+    #[cfg(target_os = "linux")]
+    {
+        assert!(diag.contains("CAP_NET_ADMIN"));
+        assert!(diag.contains("/dev/vhost-net"));
+        assert!(matches!(
+            no_cap.ensure_supported(),
+            Err(TapError::PermissionDenied { .. })
+        ));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(diag.contains("only supported on Linux"));
+        assert!(matches!(
+            no_cap.ensure_supported(),
+            Err(TapError::UnsupportedPlatform { .. })
+        ));
+    }
+
+    // Real host probe & prepare_tap_vhost verification.
+    let host_avail = detect_tap_vhost();
+    let mut cfg = TapVhostConfig::new(mac);
+    cfg.ifname = Some(format!("oskt{}", std::process::id() % 10_000));
+    cfg.host_ipv4 = Some((Ipv4Addr::new(10, 199, 0, 1), 24));
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(!host_avail.is_supported());
+        assert!(matches!(
+            ensure_tap_vhost_available(),
+            Err(TapError::UnsupportedPlatform { .. })
+        ));
+        assert!(matches!(
+            prepare_tap_vhost(&cfg),
+            Err(TapError::UnsupportedPlatform { .. })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if host_avail.is_supported() {
+            ensure_tap_vhost_available().expect("host supports tap-vhost");
+            let handle = prepare_tap_vhost(&cfg).expect("provision persistent TAP");
+            assert!(handle.ifname().starts_with("oskt"));
+            assert_eq!(handle.attachment().mtu(), DEFAULT_MTU);
+            assert!(
+                std::path::Path::new("/sys/class/net")
+                    .join(handle.ifname())
+                    .exists(),
+                "TAP interface should appear in /sys/class/net"
+            );
+            let created_ifname = handle.ifname().to_string();
+            handle.teardown().expect("teardown persistent TAP");
+            assert!(
+                !std::path::Path::new("/sys/class/net")
+                    .join(&created_ifname)
+                    .exists(),
+                "TAP interface should be removed after teardown"
+            );
+        } else {
+            let err = prepare_tap_vhost(&cfg).expect_err("unprivileged host must report diagnostic error");
+            assert!(
+                matches!(
+                    err,
+                    TapError::PermissionDenied { .. } | TapError::DeviceUnavailable { .. }
+                ),
+                "unexpected error variant: {err:?}"
+            );
+        }
+    }
+}

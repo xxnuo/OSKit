@@ -45,6 +45,12 @@ pub async fn cmd_run(
     if let Some(ref vnc_spec) = args.vnc {
         labels.insert("io.oskit.vnc".to_string(), vnc_spec.clone());
     }
+    if let Some(ref net_drv) = args.network_driver {
+        labels.insert("io.oskit.network_driver".to_string(), net_drv.clone());
+    }
+    if let Some(ref tier) = args.tier {
+        labels.insert("io.oskit.tier".to_string(), tier.clone());
+    }
 
     let mut exposed_ports: HashMap<String, Value> = HashMap::new();
     let mut port_bindings: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
@@ -654,15 +660,34 @@ pub async fn cmd_build(
         bargs.insert(k.to_string(), v.to_string());
     }
 
+    let rel_dockerfile = match args.file.as_deref() {
+        Some(f) => {
+            let fp = Path::new(f);
+            let canon_ctx = std::fs::canonicalize(&args.context).ok();
+            let canon_f = std::fs::canonicalize(fp).ok();
+            if let (Some(c_ctx), Some(c_f)) = (canon_ctx.as_ref(), canon_f.as_ref())
+                && let Ok(rel) = c_f.strip_prefix(c_ctx)
+            {
+                Some(rel.to_string_lossy().replace('\\', "/"))
+            } else if let Ok(rel) = fp.strip_prefix(&args.context) {
+                Some(rel.to_string_lossy().replace('\\', "/"))
+            } else {
+                Some(f.to_string())
+            }
+        }
+        None => None,
+    };
+
     let primary_tag = args.tags.first().map(String::as_str);
     let mut stream = client
-        .build_image(
+        .build_image_with_opts(
             TarInput::Path(args.context.clone()),
-            args.file.as_deref(),
+            rel_dockerfile.as_deref(),
             primary_tag,
             args.platform.as_deref(),
             (!bargs.is_empty()).then_some(&bargs),
             args.no_cache,
+            args.squash,
         )
         .await?;
 
@@ -709,15 +734,89 @@ pub async fn cmd_commit(
     };
     let change_refs: Vec<&str> = args.changes.iter().map(String::as_str).collect();
     let resp = client
-        .commit_container(
+        .commit_container_with_opts(
             &args.container,
             repo,
             tag,
             args.message.as_deref(),
             (!change_refs.is_empty()).then_some(&change_refs),
+            args.squash,
         )
         .await?;
     println!("{}", resp.id);
+    Ok(0)
+}
+
+pub async fn cmd_save(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    images: &[String],
+    output: Option<&Path>,
+) -> Result<i32> {
+    use tokio::io::AsyncWriteExt;
+
+    if output.is_none() && io::IsTerminal::is_terminal(&io::stdout()) {
+        bail!("cowardly refusing to save to a terminal. Use the -o flag or redirect");
+    }
+
+    let client = connect_or_autostart(paths, host_override).await?;
+    let mut stream = client.save_images_stream(images).await?;
+
+    if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut file = tokio::fs::File::create(out_path)
+            .await
+            .with_context(|| format!("failed creating output file `{}`", out_path.display()))?;
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            file.write_all(&bytes).await?;
+        }
+        file.flush().await?;
+    } else {
+        let mut out = tokio::io::stdout();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            out.write_all(&bytes).await?;
+        }
+        out.flush().await?;
+    }
+    Ok(0)
+}
+
+pub async fn cmd_load(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    input: Option<&Path>,
+    quiet: bool,
+) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
+    let mut stream = if let Some(in_path) = input {
+        let file = tokio::fs::File::open(in_path)
+            .await
+            .with_context(|| format!("failed opening archive `{}`", in_path.display()))?;
+        client.load_images_stream(file, quiet).await?
+    } else {
+        client
+            .load_images_stream(tokio::io::stdin(), quiet)
+            .await?
+    };
+
+    while let Some(item) = stream.next().await {
+        let prog = item?;
+        if let Some(err) = prog.error {
+            bail!("{err}");
+        }
+        if let Some(s) = prog.stream {
+            print!("{s}");
+            let _ = io::stdout().flush();
+        } else if let Some(st) = prog.status {
+            println!("{st}");
+        }
+    }
     Ok(0)
 }
 

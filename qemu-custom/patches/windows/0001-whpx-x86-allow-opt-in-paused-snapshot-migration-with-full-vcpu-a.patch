@@ -4,16 +4,9 @@ Date: Mon, 28 Dec 2026 21:58:32 +0800
 Subject: [PATCH] whpx/x86: allow opt-in paused snapshot migration with full
  vCPU/APIC/XSAVE restore
 
----
- accel/whpx/whpx-common.c       | 49 ++++++++++++++++++++++++-
- include/system/whpx-common.h   |  1 +
- include/system/whpx-internal.h |  2 ++
- target/i386/whpx/whpx-all.c    | 65 +++++++++++++++++++++++++---------
- target/i386/whpx/whpx-apic.c   | 40 ++++++++++++++++-----
- 5 files changed, 131 insertions(+), 26 deletions(-)
 
 diff --git a/accel/whpx/whpx-common.c b/accel/whpx/whpx-common.c
-index 20c6846..f9a89ec 100644
+index 20c684638b05a0ca851e2f8695ace7879385fbfe..f9a89ec005bcfc969b62b688865d592e1a8c6ea0 100644
 --- a/accel/whpx/whpx-common.c
 +++ b/accel/whpx/whpx-common.c
 @@ -48,7 +48,13 @@ struct WHPDispatch whp_dispatch;
@@ -123,7 +116,7 @@ index 20c6846..f9a89ec 100644
      whpx_arch_accel_class_init(oc);
  }
 diff --git a/include/system/whpx-common.h b/include/system/whpx-common.h
-index 79710e2..27b8e9f 100644
+index 79710e2fb3c96edda813fadbda5f8ceabcc5afac..27b8e9fa0c15c0dffe390ee1a9812afd3b1d7980 100644
 --- a/include/system/whpx-common.h
 +++ b/include/system/whpx-common.h
 @@ -9,6 +9,7 @@ struct AccelCPUState {
@@ -135,7 +128,7 @@ index 79710e2..27b8e9f 100644
      WHV_RUN_VP_EXIT_CONTEXT exit_ctx;
  };
 diff --git a/include/system/whpx-internal.h b/include/system/whpx-internal.h
-index b15f3d8..67e635f 100644
+index b15f3d8faf68e7f83fb1690bb832d8f9bd5b9f36..67e635fdb8f6892b314d9d8e9e6391269bb790f6 100644
 --- a/include/system/whpx-internal.h
 +++ b/include/system/whpx-internal.h
 @@ -51,6 +51,8 @@ struct whpx_state {
@@ -148,7 +141,7 @@ index b15f3d8..67e635f 100644
  
  extern struct whpx_state whpx_global;
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
-index 1c868a0..13129d5 100644
+index 1c868a010e72e69880dbe82adc96322b489d2cc0..13129d561e3d7a7f0aad2e31478002ff5f689afa 100644
 --- a/target/i386/whpx/whpx-all.c
 +++ b/target/i386/whpx/whpx-all.c
 @@ -588,7 +588,12 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
@@ -272,7 +265,7 @@ index 1c868a0..13129d5 100644
          0x80000002, 0x80000003, 0x80000004, 0x80000007, 0x80000008,
          0x8000000A, 0x80000021, 0x80000022, 0xC0000000, 0xC0000001};
 diff --git a/target/i386/whpx/whpx-apic.c b/target/i386/whpx/whpx-apic.c
-index cc272f8..9f47fad 100644
+index cc272f82a5ad6af22371c06d906fe9ebebbb84d8..9f47fad22fcd3a9cdc06b79fbb7d9b033bccedb7 100644
 --- a/target/i386/whpx/whpx-apic.c
 +++ b/target/i386/whpx/whpx-apic.c
 @@ -28,20 +28,30 @@ struct whpx_lapic_state {

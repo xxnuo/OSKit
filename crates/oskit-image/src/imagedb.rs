@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,21 +11,25 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::archive::{ArchiveExportReport, ArchiveImportReport, export_image_tar, import_image_tar};
 use crate::chunker::{
-    DEFAULT_PULL_CONCURRENCY, LocalChunkSource, PackOptions, copy_sparse_raw,
-    make_file_writable, pack_boot_dir_to_tar_zstd, pack_sparse_raw_to_chunks, seal_file_readonly,
-    sparse_allocated_bytes, unpack_chunks_to_sparse_raw,
+    DEFAULT_PULL_CONCURRENCY, LocalChunkSource, PackOptions, apply_qcow2_delta_to_raw,
+    clone_raw_cow_or_sparse, copy_sparse_raw, make_file_writable, pack_boot_dir_to_tar_zstd,
+    pack_delta_qcow2_zstd, pack_sparse_raw_to_chunks, seal_file_readonly, sparse_allocated_bytes,
+    unpack_chunks_to_sparse_raw,
 };
 use crate::error::{ImageError, Result};
-use crate::reference::{ImageRef, is_loopback_host, strip_port};
+use crate::reference::{ImageRef, is_loopback_host, normalize_arch, normalize_os, strip_port};
 use crate::spec::{
-    OciImageManifest, VmImageConfig, digest_hex, sha256_digest,
+    MEDIA_TYPE_OCI_MANIFEST, MEDIA_TYPE_VM_DISK_CHUNK, MEDIA_TYPE_VM_DISK_DELTA, OciDescriptor,
+    OciImageIndex, OciImageManifest, OciPlatform, VmImageConfig, digest_hex, sha256_digest,
 };
 
 const TABLE_IMAGES: TableDefinition<&str, &str> = TableDefinition::new("images");
 const TABLE_TAGS: TableDefinition<&str, &str> = TableDefinition::new("tags");
 const TABLE_BLOB_REFS: TableDefinition<&str, u64> = TableDefinition::new("blob_refs");
 const TABLE_BUILD_CACHE: TableDefinition<&str, &str> = TableDefinition::new("build_cache");
+const TABLE_MANIFEST_LISTS: TableDefinition<&str, &str> = TableDefinition::new("manifest_lists");
 const TABLE_CONFIG: TableDefinition<&str, &str> = TableDefinition::new("config");
 
 const KEY_REGISTRY_CONFIG: &str = "registry_config";
@@ -55,14 +59,44 @@ impl RegistryConfig {
         })
     }
 
-    /// Returns configured mirror hosts for `registry` (empty if none).
+    /// Returns configured mirror endpoints for `registry` (empty if none).
     pub fn mirrors_for(&self, registry: &str) -> Vec<String> {
-        let key = registry.trim().to_ascii_lowercase();
+        let key = normalize_upstream_registry_key(registry);
+        if let Some(list) = self.registry_mirrors.get(&key) {
+            return list.clone();
+        }
+        let raw_key = registry.trim().to_ascii_lowercase();
         self.registry_mirrors
-            .get(&key)
+            .get(&raw_key)
             .cloned()
             .unwrap_or_default()
     }
+}
+
+fn normalize_upstream_registry_key(upstream: &str) -> String {
+    let clean = upstream
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if matches!(clean.as_str(), "index.docker.io" | "registry-1.docker.io") {
+        "docker.io".to_string()
+    } else {
+        clean
+    }
+}
+
+fn normalize_mirror_endpoint(mirror: &str) -> String {
+    mirror.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn strip_mirror_scheme(mirror: &str) -> &str {
+    mirror
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
 }
 
 /// Metadata record persisted for each local OSKit image.
@@ -103,6 +137,47 @@ pub struct LocalImportRequest {
     pub boot_dir: Option<PathBuf>,
     pub pack_options: PackOptions,
     pub seal_readonly: bool,
+}
+
+/// Request parameters for [`ImageDb::import_delta_image`].
+#[derive(Debug, Clone)]
+pub struct DeltaImportRequest {
+    /// Parent image reference or ID in `ImageDb`.
+    pub parent_ref_or_id: String,
+    /// Optional tag to assign to the newly imported image (`None` for untagged build cache steps).
+    pub tag: Option<ImageRef>,
+    /// Updated VM configuration for the derived image.
+    pub config: VmImageConfig,
+    /// Modified disk path (`instance.qcow2` overlay or Reflink-cloned `instance.raw`).
+    /// When `None` or identical to parent's `base.raw`, zero new delta blobs are emitted and the
+    /// parent image's disk layers are inherited directly.
+    pub modified_disk_path: Option<PathBuf>,
+    /// Optional replacement boot directory (`None` inherits the parent's boot layer & directory).
+    pub boot_dir: Option<PathBuf>,
+    /// Compression options (`zstd_level`, `threads`).
+    pub pack_options: PackOptions,
+    /// Seal materialized `images/<id>/base.raw` as `0444` read-only.
+    pub seal_readonly: bool,
+}
+
+/// Member descriptor inside a locally staged multi-architecture manifest list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestListMember {
+    pub reference: String,
+    pub digest: String,
+    pub size: u64,
+    pub media_type: String,
+    pub platform: OciPlatform,
+}
+
+/// Locally staged multi-architecture OCI Image Index (`oskit manifest create` / `inspect` / `push`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedManifestList {
+    pub name: String,
+    pub members: Vec<ManifestListMember>,
+    pub index: OciImageIndex,
+    pub digest: String,
+    pub updated_at: String,
 }
 
 /// Summary returned by [`ImageDb::remove`].
@@ -146,6 +221,7 @@ impl ImageDb {
             let _ = write_txn.open_table(TABLE_TAGS).map_err(db_err)?;
             let _ = write_txn.open_table(TABLE_BLOB_REFS).map_err(db_err)?;
             let _ = write_txn.open_table(TABLE_BUILD_CACHE).map_err(db_err)?;
+            let _ = write_txn.open_table(TABLE_MANIFEST_LISTS).map_err(db_err)?;
             let _ = write_txn.open_table(TABLE_CONFIG).map_err(db_err)?;
         }
         write_txn.commit().map_err(db_err)?;
@@ -289,7 +365,162 @@ impl ImageDb {
         Ok(record)
     }
 
-    /// Reconstructs `images/<id>/base.raw` from locally stored chunk blobs if missing.
+    /// Creates a derived VM image inheriting its parent's `boot` layer, `base-disk` chunks, and
+    /// prior `delta-layer`s while appending at most one compact `qcow2+zstd` delta layer
+    /// (`application/vnd.oskit.vm.disk.delta.v1.qcow2+zstd`).
+    ///
+    /// - If `req.modified_disk_path` is `None` or has zero `256 KiB` cluster differences compared
+    ///   to the parent's `base.raw`, no empty delta layer is created and only `vm.config.v1+json`
+    ///   is updated.
+    /// - Locally materializes a flattened `0444 base.raw` by CoW-Reflink cloning the parent's
+    ///   `base.raw` and applying changed clusters in place (zero runtime backing-chain overhead).
+    pub fn import_delta_image(&self, req: DeltaImportRequest) -> Result<ImageRecord> {
+        let parent = self.inspect(&req.parent_ref_or_id)?;
+        let parent_base_raw = match parent.base_raw_path.as_ref().filter(|p| p.is_file()) {
+            Some(p) => p.clone(),
+            None => self.materialize_base_raw(&parent.id, DEFAULT_PULL_CONCURRENCY, true)?,
+        };
+
+        let blobs_dir = self.blobs_dir();
+        let next_seq = parent
+            .manifest
+            .delta_layers()
+            .iter()
+            .map(|d| d.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+
+        let maybe_delta = match req.modified_disk_path {
+            Some(ref mod_disk) => pack_delta_qcow2_zstd(
+                &parent_base_raw,
+                mod_disk,
+                &blobs_dir,
+                next_seq,
+                &req.pack_options,
+            )?,
+            None => None,
+        };
+
+        let mut layers: Vec<OciDescriptor> = Vec::new();
+        let mut blob_digests: Vec<String> = Vec::new();
+        let mut chunk_digests: Vec<String> = Vec::new();
+
+        // 1. Boot layer (override if requested, otherwise inherit parent's boot layer).
+        if let Some(ref boot_override) = req.boot_dir {
+            let boot_layer = pack_boot_dir_to_tar_zstd(
+                boot_override,
+                &blobs_dir,
+                req.pack_options.zstd_level,
+                req.pack_options.threads,
+            )?;
+            blob_digests.push(boot_layer.digest.clone());
+            layers.push(boot_layer.to_descriptor());
+        } else if let Some(parent_boot_desc) = parent.manifest.boot_layer() {
+            blob_digests.push(parent_boot_desc.digest.clone());
+            layers.push(parent_boot_desc.clone());
+        }
+
+        // 2. Inherit parent's base-disk chunks and historical delta-layers in order.
+        for layer in &parent.manifest.layers {
+            match layer.media_type.as_str() {
+                MEDIA_TYPE_VM_DISK_CHUNK => {
+                    chunk_digests.push(layer.digest.clone());
+                    blob_digests.push(layer.digest.clone());
+                    layers.push(layer.clone());
+                }
+                MEDIA_TYPE_VM_DISK_DELTA => {
+                    blob_digests.push(layer.digest.clone());
+                    layers.push(layer.clone());
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Append the new delta-layer when disk clusters changed.
+        let disk_virtual_size = if let Some(ref delta) = maybe_delta {
+            blob_digests.push(delta.digest.clone());
+            layers.push(delta.to_descriptor());
+            delta.disk_virtual_size
+        } else {
+            parent.disk_virtual_size
+        };
+
+        let (config_bytes, config_desc) = req.config.to_json_and_descriptor()?;
+        let (config_digest, _, _) = self.write_blob_bytes(&config_bytes)?;
+        blob_digests.push(config_digest.clone());
+
+        let manifest = OciImageManifest::new_vm(config_desc, layers);
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        let (image_id, _, _) = self.write_blob_bytes(&manifest_bytes)?;
+        blob_digests.push(image_id.clone());
+
+        let img_dir = self.image_dir(&image_id)?;
+        fs::create_dir_all(&img_dir)?;
+
+        let dest_raw = img_dir.join("base.raw");
+        if !dest_raw.exists() {
+            if let Some(ref delta) = maybe_delta {
+                apply_qcow2_delta_to_raw(
+                    &parent_base_raw,
+                    &delta.blob_path,
+                    &dest_raw,
+                    req.seal_readonly,
+                )?;
+            } else {
+                clone_raw_cow_or_sparse(&parent_base_raw, &dest_raw)?;
+                if req.seal_readonly {
+                    seal_file_readonly(&dest_raw)?;
+                }
+            }
+        } else if req.seal_readonly {
+            seal_file_readonly(&dest_raw)?;
+        }
+
+        let boot_src_to_copy = req.boot_dir.as_ref().or(parent.boot_dir.as_ref());
+        let dest_boot = if let Some(boot_src) = boot_src_to_copy.filter(|p| p.is_dir()) {
+            let target = img_dir.join("boot");
+            if boot_src != &target {
+                copy_dir_recursive(boot_src, &target)?;
+            }
+            Some(target)
+        } else {
+            None
+        };
+
+        fs::write(img_dir.join("config.json"), &config_bytes)?;
+        fs::write(img_dir.join("manifest.json"), &manifest_bytes)?;
+
+        let allocated_size = sparse_allocated_bytes(&dest_raw);
+        let raw_fingerprint = compute_raw_fingerprint(&dest_raw)?;
+        let initial_tags = req
+            .tag
+            .as_ref()
+            .map(|t| vec![t.canonical()])
+            .unwrap_or_default();
+
+        let record = ImageRecord {
+            id: image_id,
+            config_digest,
+            config: req.config,
+            manifest,
+            tags: initial_tags,
+            base_raw_path: Some(dest_raw),
+            boot_dir: dest_boot,
+            rootfs_dir: None,
+            disk_virtual_size,
+            allocated_size,
+            chunk_digests,
+            blob_digests,
+            raw_fingerprint: Some(raw_fingerprint),
+            created_at: now_rfc3339(),
+        };
+
+        self.put_image(record.clone(), req.tag.as_ref())?;
+        Ok(record)
+    }
+
+    /// Reconstructs `images/<id>/base.raw` from locally stored chunk and delta blobs.
     pub fn materialize_base_raw(
         &self,
         ref_or_id: &str,
@@ -298,8 +529,13 @@ impl ImageDb {
     ) -> Result<PathBuf> {
         let record = self.inspect(ref_or_id)?;
         let img_dir = self.image_dir(&record.id)?;
+        fs::create_dir_all(&img_dir)?;
         let dest_raw = img_dir.join("base.raw");
+        if dest_raw.exists() {
+            let _ = make_file_writable(&dest_raw);
+        }
         let chunks = record.manifest.disk_chunks()?;
+        let deltas = record.manifest.delta_layers();
         let mut sources = Vec::with_capacity(chunks.len());
         for c in chunks {
             sources.push(LocalChunkSource {
@@ -315,14 +551,67 @@ impl ImageDb {
         } else {
             concurrency
         };
-        unpack_chunks_to_sparse_raw(
-            &sources,
-            &dest_raw,
-            record.disk_virtual_size,
-            workers,
-            seal_readonly,
-        )?;
+        if deltas.is_empty() {
+            unpack_chunks_to_sparse_raw(
+                &sources,
+                &dest_raw,
+                record.disk_virtual_size,
+                workers,
+                seal_readonly,
+            )?;
+        } else {
+            let mut current_raw = img_dir.join(format!(
+                ".mat-base-{}-{}.raw.tmp",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            unpack_chunks_to_sparse_raw(
+                &sources,
+                &current_raw,
+                record.disk_virtual_size,
+                workers,
+                false,
+            )?;
+            for (idx, delta) in deltas.iter().enumerate() {
+                let is_last = idx + 1 == deltas.len();
+                let next_raw = if is_last {
+                    dest_raw.clone()
+                } else {
+                    img_dir.join(format!(
+                        ".mat-delta-{}-{}.raw.tmp",
+                        idx,
+                        uuid::Uuid::new_v4()
+                    ))
+                };
+                let delta_blob = self.blob_path(&delta.digest)?;
+                let res = apply_qcow2_delta_to_raw(
+                    &current_raw,
+                    &delta_blob,
+                    &next_raw,
+                    is_last && seal_readonly,
+                );
+                let _ = make_file_writable(&current_raw);
+                let _ = fs::remove_file(&current_raw);
+                res?;
+                current_raw = next_raw;
+            }
+        }
         Ok(dest_raw)
+    }
+
+    /// Streams one or more images from `ImageDb` into a dual Docker + OCI tar archive (`docker save`).
+    pub fn export_image_tar<W: Write>(
+        &self,
+        refs: &[String],
+        writer: W,
+    ) -> Result<ArchiveExportReport> {
+        export_image_tar(self, refs, writer)
+    }
+
+    /// Imports one or more images from a Docker / OCI tar stream (`docker load`), verifying
+    /// SHA-256 digests and reconstructing sparse `base.raw` images.
+    pub fn import_image_tar<R: Read>(&self, reader: R) -> Result<ArchiveImportReport> {
+        import_image_tar(self, reader)
     }
 
     /// Persists an [`ImageRecord`], updates tag mapping, and atomically adjusts blob refcounts.
@@ -659,27 +948,226 @@ impl ImageDb {
         Ok(self.registry_config()?.is_insecure(host))
     }
 
-    /// Registers a mirror endpoint for `registry`.
-    pub fn add_registry_mirror(&self, registry: &str, mirror: &str) -> Result<RegistryConfig> {
-        let key = registry.trim().to_ascii_lowercase();
-        let val = mirror.trim().to_ascii_lowercase();
+    /// Registers a mirror endpoint for `upstream` (preserving explicit `http://` or `https://`).
+    pub fn add_registry_mirror(&self, upstream: &str, mirror: &str) -> Result<RegistryConfig> {
+        let key = normalize_upstream_registry_key(upstream);
+        let val = normalize_mirror_endpoint(mirror);
+        if key.is_empty() || val.is_empty() {
+            return Err(ImageError::InvalidReference {
+                input: format!("{upstream}={mirror}"),
+                reason: "upstream and mirror cannot be empty".to_string(),
+            });
+        }
         let mut cfg = self.registry_config()?;
         let entry = cfg.registry_mirrors.entry(key).or_default();
-        if !entry.contains(&val) {
+        let val_bare = strip_mirror_scheme(&val);
+        if let Some(existing) = entry
+            .iter_mut()
+            .find(|e| e.as_str() == val || strip_mirror_scheme(e) == val_bare)
+        {
+            *existing = val;
+        } else {
             entry.push(val);
         }
         self.save_registry_config(&cfg)?;
         Ok(cfg)
     }
 
-    /// Removes all configured mirrors for `registry`.
-    pub fn remove_registry_mirror(&self, registry: &str) -> Result<RegistryConfig> {
-        let key = registry.trim().to_ascii_lowercase();
+    /// Removes a specific `mirror` from `upstream` when `mirror` is `Some`, or removes all
+    /// configured mirrors for `upstream` when `mirror` is `None`.
+    pub fn remove_registry_mirror(
+        &self,
+        upstream: &str,
+        mirror: Option<&str>,
+    ) -> Result<RegistryConfig> {
+        let key = normalize_upstream_registry_key(upstream);
         let mut cfg = self.registry_config()?;
-        cfg.registry_mirrors.remove(&key);
+        match mirror {
+            None => {
+                cfg.registry_mirrors.remove(&key);
+            }
+            Some(target) => {
+                let norm_target = normalize_mirror_endpoint(target);
+                let target_bare = strip_mirror_scheme(&norm_target);
+                if let Some(list) = cfg.registry_mirrors.get_mut(&key) {
+                    list.retain(|entry| {
+                        entry != &norm_target && strip_mirror_scheme(entry) != target_bare
+                    });
+                    if list.is_empty() {
+                        cfg.registry_mirrors.remove(&key);
+                    }
+                }
+            }
+        }
         self.save_registry_config(&cfg)?;
         Ok(cfg)
     }
+
+    /// Returns all configured `upstream -> [mirror...]` mappings.
+    pub fn list_registry_mirrors(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        Ok(self.registry_config()?.registry_mirrors)
+    }
+
+    /// Creates or amends a locally staged multi-architecture manifest list (`oskit manifest create`).
+    pub fn create_manifest_list(
+        &self,
+        list_ref: &str,
+        member_refs: &[String],
+        amend: bool,
+    ) -> Result<StagedManifestList> {
+        if member_refs.is_empty() {
+            return Err(ImageError::InvalidManifest(
+                "manifest list requires at least one member image".to_string(),
+            ));
+        }
+        let target_canonical = ImageRef::parse(list_ref)?.canonical();
+
+        let mut members: Vec<ManifestListMember> = if amend {
+            self.get_manifest_list(&target_canonical)
+                .map(|existing| existing.members)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        for raw_member in member_refs {
+            let rec = self.inspect(raw_member)?;
+            let member_canonical = ImageRef::parse(raw_member)
+                .map(|r| r.canonical())
+                .unwrap_or_else(|_| rec.id.clone());
+            let mf_bytes = serde_json::to_vec(&rec.manifest)?;
+            let digest = sha256_digest(&mf_bytes);
+            let size = mf_bytes.len() as u64;
+            let media_type = rec
+                .manifest
+                .media_type
+                .clone()
+                .unwrap_or_else(|| MEDIA_TYPE_OCI_MANIFEST.to_string());
+            let platform = OciPlatform {
+                os: normalize_os(&rec.config.os),
+                architecture: normalize_arch(&rec.config.architecture),
+                variant: None,
+                os_version: None,
+            };
+
+            let new_member = ManifestListMember {
+                reference: member_canonical,
+                digest,
+                size,
+                media_type,
+                platform: platform.clone(),
+            };
+
+            if let Some(pos) = members.iter().position(|m| {
+                m.reference == new_member.reference || m.platform == platform
+            }) {
+                members[pos] = new_member;
+            } else {
+                members.push(new_member);
+            }
+        }
+
+        let staged = build_staged_manifest_list(target_canonical, members)?;
+        self.put_manifest_list(staged.clone())?;
+        Ok(staged)
+    }
+
+    /// Stores a [`StagedManifestList`] directly into `images.db`.
+    pub fn put_manifest_list(&self, mut list: StagedManifestList) -> Result<()> {
+        if let Ok(parsed) = ImageRef::parse(&list.name) {
+            list.name = parsed.canonical();
+        }
+        let index_bytes = serde_json::to_vec(&list.index)?;
+        list.digest = sha256_digest(&index_bytes);
+        let json = serde_json::to_string(&list)?;
+
+        let write_txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let mut tbl = write_txn.open_table(TABLE_MANIFEST_LISTS).map_err(db_err)?;
+            tbl.insert(list.name.as_str(), json.as_str())
+                .map_err(db_err)?;
+        }
+        write_txn.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Retrieves a locally staged manifest list by reference name.
+    pub fn get_manifest_list(&self, list_ref: &str) -> Result<StagedManifestList> {
+        let read_txn = self.db.begin_read().map_err(db_err)?;
+        let tbl = read_txn.open_table(TABLE_MANIFEST_LISTS).map_err(db_err)?;
+        if let Some(val) = tbl.get(list_ref).map_err(db_err)? {
+            return Ok(serde_json::from_str(val.value())?);
+        }
+        if let Ok(parsed) = ImageRef::parse(list_ref) {
+            let canonical = parsed.canonical();
+            if let Some(val) = tbl.get(canonical.as_str()).map_err(db_err)? {
+                return Ok(serde_json::from_str(val.value())?);
+            }
+        }
+        Err(ImageError::ImageNotFound(list_ref.to_string()))
+    }
+
+    /// Alias of [`ImageDb::get_manifest_list`] for `oskit manifest inspect`.
+    pub fn inspect_manifest_list(&self, list_ref: &str) -> Result<StagedManifestList> {
+        self.get_manifest_list(list_ref)
+    }
+
+    /// Lists all locally staged manifest lists sorted by canonical name.
+    pub fn list_manifest_lists(&self) -> Result<Vec<StagedManifestList>> {
+        let read_txn = self.db.begin_read().map_err(db_err)?;
+        let tbl = read_txn.open_table(TABLE_MANIFEST_LISTS).map_err(db_err)?;
+        let mut out: Vec<StagedManifestList> = Vec::new();
+        for item in tbl.iter().map_err(db_err)? {
+            let (_, v) = item.map_err(db_err)?;
+            out.push(serde_json::from_str(v.value())?);
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Deletes a locally staged manifest list, returning `true` if it existed.
+    pub fn remove_manifest_list(&self, list_ref: &str) -> Result<bool> {
+        let canonical = ImageRef::parse(list_ref).ok().map(|r| r.canonical());
+        let write_txn = self.db.begin_write().map_err(db_err)?;
+        let removed = {
+            let mut tbl = write_txn.open_table(TABLE_MANIFEST_LISTS).map_err(db_err)?;
+            let mut did_remove = tbl.remove(list_ref).map_err(db_err)?.is_some();
+            if !did_remove
+                && let Some(ref c) = canonical
+            {
+                did_remove = tbl.remove(c.as_str()).map_err(db_err)?.is_some();
+            }
+            did_remove
+        };
+        write_txn.commit().map_err(db_err)?;
+        Ok(removed)
+    }
+}
+
+fn build_staged_manifest_list(
+    name: String,
+    members: Vec<ManifestListMember>,
+) -> Result<StagedManifestList> {
+    let descriptors: Vec<OciDescriptor> = members
+        .iter()
+        .map(|m| OciDescriptor {
+            media_type: m.media_type.clone(),
+            digest: m.digest.clone(),
+            size: m.size,
+            annotations: None,
+            platform: Some(m.platform.clone()),
+        })
+        .collect();
+    let index = OciImageIndex::new(descriptors);
+    let index_bytes = serde_json::to_vec(&index)?;
+    let digest = sha256_digest(&index_bytes);
+    Ok(StagedManifestList {
+        name,
+        members,
+        index,
+        digest,
+        updated_at: now_rfc3339(),
+    })
 }
 
 fn db_err(e: impl std::fmt::Display) -> ImageError {

@@ -3,34 +3,41 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use bytes::Bytes;
 use oskit_client::{
     CommitResponse, ContainerConfig, ContainerVncResponse, DoctorCheck, DoctorReport, ErrorDetail,
-    ImageInspect,
-    ImageProgress, ImageRootFS, ImageSummary, Ipam, IpamConfig, NetworkConnectRequest,
-    NetworkContainer, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest,
-    NetworkInspect, ManifestMemberInfo, ManifestPushRequest, ManifestPushResponse, ReclaimRequest,
+    ImageInspect, ImageProgress, ImageRootFS, ImageSummary, Ipam, IpamConfig,
+    ManifestCreateRequest, ManifestCreateResponse, ManifestMemberInfo, ManifestPushRequest,
+    ManifestPushResponse, NetworkConnectRequest, NetworkContainer, NetworkCreateRequest,
+    NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect, ReclaimRequest,
     ReclaimResponse, RegistryAuth, RegistryConfig as ApiRegistryConfig, RegistryInsecureRequest,
-    SnapshotPruneResponse,
-    SnapshotSummary, StorageStatus, Volume, VolumeCreateRequest, VolumeListResponse,
-    VolumePruneResponse, VolumeUsageData, WarmupRequest, WarmupResponse,
+    RegistryMirrorAddRequest, RegistryMirrorRemoveRequest, SnapshotPruneResponse, SnapshotSummary,
+    StorageStatus, Volume, VolumeCreateRequest, VolumeListResponse, VolumePruneResponse,
+    VolumeUsageData, WarmupRequest, WarmupResponse,
 };
 use oskit_image::{
-    BootMode, ImageRef, LocalImportRequest, MEDIA_TYPE_OCI_MANIFEST, OciDescriptor, OciImageIndex,
-    OciPlatform, PackOptions, Platform, PullOptions, RegistryClient, VmImageConfig,
-    apply_instruction_to_config, normalize_arch, normalize_os, parse_oskitfile, sha256_digest,
+    BootMode, DeltaImportRequest, ImageRef, LocalImportRequest, MEDIA_TYPE_OCI_MANIFEST,
+    ManifestDocument, OciDescriptor, OciImageIndex, OciPlatform, PackOptions, Platform,
+    PullOptions, RegistryClient, VmImageConfig, apply_instruction_to_config, normalize_arch,
+    normalize_os, parse_oskitfile, sha256_digest,
 };
-use oskit_net::{Ipv4Subnet, NetworkConfig, VmEndpointConfig, format_mac};
+use oskit_net::{
+    Ipv4Subnet, NetworkConfig, VmEndpointConfig, detect_tap_vhost, ensure_tap_vhost_available,
+    format_mac,
+};
 use oskit_store::{
-    VolumeCreateOpts, VolumeFsType, parse_size_bytes, probe_reflink_capability, punch_zero_holes,
-    seal_readonly_base, unseal_writable,
+    VolumeCreateOpts, VolumeFsType, VolumeMountMode, parse_size_bytes, probe_reflink_capability,
+    punch_zero_holes, seal_readonly_base, unseal_writable,
 };
-use oskit_vmm::{Arch, probe_host_capabilities};
+use oskit_vmm::{Arch, TierPolicy, VmState, probe_host_capabilities};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -76,6 +83,12 @@ impl OskitEngine {
             let list = self.build_image_summaries(all)?;
             return HttpResp::json(200, &list);
         }
+        if method == "GET" && path == "/images/get" {
+            return self.handle_images_get(&req).await;
+        }
+        if method == "POST" && path == "/images/load" {
+            return self.handle_images_load(req).await;
+        }
         if method == "POST" && path == "/images/create" {
             return self.handle_image_pull(&req).await;
         }
@@ -83,6 +96,11 @@ impl OskitEngine {
             return self.handle_images_prune();
         }
         if let Some(rest) = path.strip_prefix("/images/") {
+            if let Some(name) = rest.strip_suffix("/get")
+                && method == "GET"
+            {
+                return self.handle_image_get_single(name).await;
+            }
             if let Some(name) = rest.strip_suffix("/json")
                 && method == "GET"
             {
@@ -552,6 +570,95 @@ impl OskitEngine {
         HttpResp::json(200, &items)
     }
 
+    async fn handle_images_get(&self, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let names: Vec<String> = req
+            .query_params("names")
+            .chain(req.query_params("name"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        self.stream_export_images_tar(names)
+    }
+
+    async fn handle_image_get_single(&self, name: &str) -> Result<HttpResp, HttpError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(HttpError::bad_request("missing image name"));
+        }
+        self.stream_export_images_tar(vec![trimmed.to_string()])
+    }
+
+    fn stream_export_images_tar(&self, names: Vec<String>) -> Result<HttpResp, HttpError> {
+        for n in &names {
+            self.image_db
+                .inspect(n)
+                .map_err(|_| HttpError::not_found(format!("No such image: {n}")))?;
+        }
+
+        let (tx, resp) = HttpResp::chunked_stream("application/x-tar");
+        let image_db = self.image_db.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut writer = ChannelTarWriter::new(tx);
+            if image_db.export_image_tar(&names, &mut writer).is_ok() {
+                let _ = io::Write::flush(&mut writer);
+            }
+        });
+        Ok(resp)
+    }
+
+    async fn handle_images_load(self: &Arc<Self>, mut req: HttpReq) -> Result<HttpResp, HttpError> {
+        let body_rx = match req.body_stream.take() {
+            Some(rx) => rx,
+            None => {
+                let (btx, brx) = tokio::sync::mpsc::channel(2);
+                if !req.body.is_empty() {
+                    let _ = btx.send(Ok(req.body.clone())).await;
+                }
+                brx
+            }
+        };
+
+        let image_db = self.image_db.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            let reader = ChannelTarReader::new(body_rx);
+            image_db.import_image_tar(reader)
+        })
+        .await
+        .map_err(|e| HttpError::internal(format!("image load worker failed: {e}")))?
+        .map_err(|e| HttpError::bad_request(format!("failed loading image tar archive: {e}")))?;
+
+        let mut body = Vec::new();
+        for loaded in &report.loaded_images {
+            let msg = if loaded.starts_with("sha256:") {
+                format!("Loaded image ID: {loaded}\n")
+            } else {
+                format!("Loaded image: {loaded}\n")
+            };
+            let prog = ImageProgress {
+                stream: Some(msg),
+                ..Default::default()
+            };
+            if let Ok(mut line) = serde_json::to_vec(&prog) {
+                line.push(b'\n');
+                body.extend_from_slice(&line);
+            }
+            self.emit_event(
+                "image",
+                "load",
+                loaded,
+                HashMap::from([("name".to_string(), loaded.clone())]),
+            );
+        }
+
+        Ok(HttpResp::Buffered {
+            status: 200,
+            content_type: Some("application/json".to_string()),
+            extra_headers: Vec::new(),
+            body: Bytes::from(body),
+        })
+    }
+
     fn handle_images_prune(&self) -> Result<HttpResp, HttpError> {
         let rep = self
             .image_db
@@ -666,6 +773,7 @@ impl OskitEngine {
             }
         }
 
+        let squash = req.query_bool("squash");
         let repo = req.query_param("repo").map(str::trim).filter(|s| !s.is_empty());
         let tag = req.query_param("tag").map(str::trim).filter(|s| !s.is_empty());
         let temp_name = format!("oskit-commit-tmp:{}", Uuid::new_v4().simple());
@@ -677,23 +785,45 @@ impl OskitEngine {
         let target_ref = ImageRef::parse(&target_tag_str)
             .map_err(|e| HttpError::bad_request(format!("invalid commit repo/tag: {e}")))?;
 
-        let imported = self
-            .image_db
-            .import_local_raw_image(LocalImportRequest {
-                tag: target_ref.clone(),
-                config: new_cfg,
-                raw_path: staged_raw,
-                boot_dir: base_rec.boot_dir,
-                pack_options: PackOptions::default(),
-                seal_readonly: true,
-            })
-            .map_err(|e| {
-                let _ = fs::remove_dir_all(&stage_dir);
-                HttpError::internal(format!("commit import failed: {e}"))
-            })?;
+        let image_db = self.image_db.clone();
+        let parent_id = base_rec.id.clone();
+        let boot_dir = base_rec.boot_dir.clone();
+        let target_for_import = target_ref.clone();
+        let has_repo = repo.is_some();
+        let imported = tokio::task::spawn_blocking(move || {
+            if squash {
+                image_db.import_local_raw_image(LocalImportRequest {
+                    tag: target_for_import,
+                    config: new_cfg,
+                    raw_path: staged_raw,
+                    boot_dir,
+                    pack_options: PackOptions::default(),
+                    seal_readonly: true,
+                })
+            } else {
+                image_db.import_delta_image(DeltaImportRequest {
+                    parent_ref_or_id: parent_id,
+                    tag: has_repo.then_some(target_for_import),
+                    config: new_cfg,
+                    modified_disk_path: Some(staged_raw),
+                    boot_dir: None,
+                    pack_options: PackOptions::default(),
+                    seal_readonly: true,
+                })
+            }
+        })
+        .await
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&stage_dir);
+            HttpError::internal(format!("commit worker failed: {e}"))
+        })?
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&stage_dir);
+            HttpError::internal(format!("commit import failed: {e}"))
+        })?;
         let _ = fs::remove_dir_all(&stage_dir);
 
-        if repo.is_none() {
+        if squash && repo.is_none() {
             // Leave image untagged if caller did not specify `repo`.
             let _ = self.image_db.remove(&temp_name, false);
         }
@@ -712,6 +842,7 @@ impl OskitEngine {
         let dockerfile = req.query_param("dockerfile").map(str::to_string);
         let platform = req.query_param("platform").map(str::to_string);
         let no_cache = req.query_bool("nocache");
+        let squash = req.query_bool("squash");
         let build_args: HashMap<String, String> = match req.query_param("buildargs") {
             Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
                 .map_err(|e| HttpError::bad_request(format!("invalid `buildargs` JSON: {e}")))?,
@@ -737,6 +868,7 @@ impl OskitEngine {
             platform,
             build_args,
             no_cache,
+            squash,
         };
         tokio::spawn(run_build_pipeline(
             engine,
@@ -1082,6 +1214,22 @@ impl OskitEngine {
             return Err(HttpError::bad_request("network name cannot be empty"));
         }
 
+        let driver = create_req
+            .driver
+            .clone()
+            .unwrap_or_else(|| "bridge".to_string());
+        if driver.eq_ignore_ascii_case("tap-vhost") {
+            ensure_tap_vhost_available()
+                .map_err(|e| HttpError::bad_request(e.to_string()))?;
+        } else if !matches!(
+            driver.to_ascii_lowercase().as_str(),
+            "bridge" | "oskit" | "default"
+        ) {
+            return Err(HttpError::bad_request(format!(
+                "network driver `{driver}` not found (supported: `bridge`, `tap-vhost`)"
+            )));
+        }
+
         if self.net_mgr.get_network(name).is_some() {
             return Err(HttpError::conflict(format!(
                 "network with name {name} already exists"
@@ -1117,7 +1265,7 @@ impl OskitEngine {
         let persisted = PersistedNetwork {
             id: info.id.clone(),
             name: info.name.clone(),
-            driver: create_req.driver.unwrap_or_else(|| "bridge".to_string()),
+            driver,
             subnet_cidr: Some(info.subnet.to_string()),
             gateway: Some(info.gateway.to_string()),
             internal: info.internal,
@@ -1317,8 +1465,9 @@ impl OskitEngine {
 
         match (method, path) {
             ("POST", "/oskit/v1/snapshots/warmup") => {
+                let tier = req.query_param("tier");
                 let wreq: WarmupRequest = req.json_body()?;
-                let resp = self.warmup_image(wreq).await?;
+                let resp = self.warmup_image_with_tier(wreq, tier).await?;
                 HttpResp::json(200, &resp)
             }
             ("GET", "/oskit/v1/snapshots") => self.handle_snapshots_list(),
@@ -1327,6 +1476,13 @@ impl OskitEngine {
                 let ireq: LocalImageImportRequest = req.json_body()?;
                 self.handle_import_local(ireq).await
             }
+            ("POST", "/oskit/v1/images/manifest-create") => {
+                let creq: ManifestCreateRequest = req.json_body()?;
+                self.handle_manifest_create(creq)
+            }
+            ("GET", "/oskit/v1/images/manifest-inspect") => {
+                self.handle_manifest_inspect(&req).await
+            }
             ("POST", "/oskit/v1/images/manifest-push") => {
                 let mreq: ManifestPushRequest = req.json_body()?;
                 self.handle_manifest_push(&req, mreq).await
@@ -1334,9 +1490,11 @@ impl OskitEngine {
             ("GET", "/oskit/v1/storage/status") => self.handle_storage_status(),
             ("POST", "/oskit/v1/storage/reclaim") => {
                 let rreq: ReclaimRequest = req.json_body()?;
-                self.handle_storage_reclaim(rreq)
+                self.handle_storage_reclaim(rreq).await
             }
-            ("GET", "/oskit/v1/registry/config") => self.handle_registry_config_get(),
+            ("GET", "/oskit/v1/registry/config") | ("GET", "/oskit/v1/registry/mirrors") => {
+                self.handle_registry_config_get()
+            }
             ("POST", "/oskit/v1/registry/insecure") => {
                 let ireq: RegistryInsecureRequest = req.json_body()?;
                 self.handle_registry_insecure_add(&ireq.host_port)
@@ -1349,6 +1507,18 @@ impl OskitEngine {
                     body.host_port
                 };
                 self.handle_registry_insecure_remove(&hp)
+            }
+            ("POST", "/oskit/v1/registry/mirrors") => {
+                let mreq: RegistryMirrorAddRequest = req.json_body()?;
+                self.handle_registry_mirror_add(&mreq.upstream, &mreq.mirror)
+            }
+            ("DELETE", "/oskit/v1/registry/mirrors") => {
+                if let Some(upstream) = req.query_param("upstream") {
+                    self.handle_registry_mirror_remove(upstream, req.query_param("mirror"))
+                } else {
+                    let body: RegistryMirrorRemoveRequest = req.json_body()?;
+                    self.handle_registry_mirror_remove(&body.upstream, body.mirror.as_deref())
+                }
             }
             ("GET", "/oskit/v1/doctor") => self.handle_doctor(),
             _ => {
@@ -1396,6 +1566,14 @@ impl OskitEngine {
     }
 
     pub async fn warmup_image(&self, wreq: WarmupRequest) -> Result<WarmupResponse, HttpError> {
+        self.warmup_image_with_tier(wreq, None).await
+    }
+
+    pub async fn warmup_image_with_tier(
+        &self,
+        wreq: WarmupRequest,
+        tier: Option<&str>,
+    ) -> Result<WarmupResponse, HttpError> {
         let img_name = wreq.image.trim();
         if img_name.is_empty() {
             return Err(HttpError::bad_request("warmup `image` cannot be empty"));
@@ -1411,7 +1589,7 @@ impl OskitEngine {
             .unwrap_or(record.config.defaults.memory_mib)
             .max(64);
 
-        let spec = self.build_vm_spec_for_image(
+        let mut spec = self.build_vm_spec_for_image(
             &format!("warmup-{}", &Uuid::new_v4().simple().to_string()[..8]),
             &record,
             cpus,
@@ -1419,6 +1597,10 @@ impl OskitEngine {
             None,
             true,
         )?;
+        if let Some(raw_tier) = tier.map(str::trim).filter(|s| !s.is_empty()) {
+            spec.tier_policy =
+                TierPolicy::from_str(raw_tier).map_err(|e| HttpError::bad_request(e.to_string()))?;
+        }
         let key = self
             .vm_mgr
             .snapshot_key_for(&spec)
@@ -1901,15 +2083,112 @@ impl OskitEngine {
         )
     }
 
+    fn handle_manifest_create(
+        &self,
+        creq: ManifestCreateRequest,
+    ) -> Result<HttpResp, HttpError> {
+        let target = creq.target.trim();
+        if target.is_empty() {
+            return Err(HttpError::bad_request("manifest list target cannot be empty"));
+        }
+        if creq.sources.is_empty() {
+            return Err(HttpError::bad_request(
+                "manifest create requires at least one member image",
+            ));
+        }
+        let staged = self
+            .image_db
+            .create_manifest_list(target, &creq.sources, creq.amend)
+            .map_err(|e| match e {
+                oskit_image::ImageError::ImageNotFound(m) => {
+                    HttpError::not_found(format!("No such image: {m}"))
+                }
+                other => HttpError::bad_request(other.to_string()),
+            })?;
+        let manifests: Vec<ManifestMemberInfo> = staged
+            .members
+            .into_iter()
+            .map(|m| ManifestMemberInfo {
+                reference: m.reference,
+                digest: m.digest,
+                size: m.size,
+                os: m.platform.os,
+                architecture: m.platform.architecture,
+            })
+            .collect();
+        HttpResp::json(
+            201,
+            &ManifestCreateResponse {
+                name: staged.name,
+                digest: staged.digest,
+                manifests,
+            },
+        )
+    }
+
+    async fn handle_manifest_inspect(&self, req: &HttpReq) -> Result<HttpResp, HttpError> {
+        let reference = req
+            .query_param("ref")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HttpError::bad_request("missing `ref` query parameter"))?;
+        let force_remote = req.query_bool("remote");
+        let allow_insecure = req.query_bool("insecure");
+
+        if !force_remote
+            && let Ok(staged) = self.image_db.inspect_manifest_list(reference)
+        {
+            return HttpResp::json(200, &staged.index);
+        }
+
+        let img_ref = ImageRef::parse(reference).map_err(|e| {
+            HttpError::bad_request(format!("invalid manifest reference `{reference}`: {e}"))
+        })?;
+        let mut reg_cfg = self
+            .image_db
+            .registry_config()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        if allow_insecure {
+            let host_lc = img_ref.registry.to_ascii_lowercase();
+            if !reg_cfg.insecure_registries.contains(&host_lc) {
+                reg_cfg.insecure_registries.push(host_lc);
+            }
+        }
+        let reg_client =
+            RegistryClient::new(reg_cfg).map_err(|e| HttpError::internal(e.to_string()))?;
+        apply_registry_auth_header(&reg_client, req, &img_ref.registry);
+
+        let (doc, _digest) = reg_client.fetch_manifest(&img_ref).await.map_err(|e| match e {
+            oskit_image::ImageError::ImageNotFound(_) => {
+                HttpError::not_found(format!("No such manifest: {reference}"))
+            }
+            oskit_image::ImageError::RegistryHttp { status: 404, .. } => {
+                HttpError::not_found(format!("No such manifest: {reference}"))
+            }
+            other => HttpError::bad_request(format!("manifest inspect failed: {other}")),
+        })?;
+
+        match doc {
+            ManifestDocument::Index(idx) => HttpResp::json(200, &idx),
+            ManifestDocument::Manifest(mf) => HttpResp::json(200, &mf),
+        }
+    }
+
     async fn handle_manifest_push(
         &self,
         http_req: &HttpReq,
-        mreq: ManifestPushRequest,
+        mut mreq: ManifestPushRequest,
     ) -> Result<HttpResp, HttpError> {
+        let purge = http_req.query_bool("purge");
         if mreq.sources.is_empty() {
-            return Err(HttpError::bad_request(
-                "`sources` must include at least one member image reference",
-            ));
+            if let Ok(staged) = self.image_db.get_manifest_list(&mreq.target) {
+                mreq.sources = staged.members.into_iter().map(|m| m.reference).collect();
+            } else {
+                return Err(HttpError::not_found(format!(
+                    "no staged manifest list `{}` found and no member images provided",
+                    mreq.target
+                )));
+            }
         }
         let target_ref = ImageRef::parse(&mreq.target).map_err(|e| {
             HttpError::bad_request(format!("invalid target index `{}`: {e}", mreq.target))
@@ -2003,6 +2282,10 @@ impl OskitEngine {
             .await
             .map_err(|e| HttpError::internal(format!("failed pushing OCI image index: {e}")))?;
 
+        if purge {
+            let _ = self.image_db.remove_manifest_list(&mreq.target);
+        }
+
         self.emit_event(
             "image",
             "push",
@@ -2050,47 +2333,93 @@ impl OskitEngine {
         HttpResp::json(200, &status)
     }
 
-    fn handle_storage_reclaim(&self, rreq: ReclaimRequest) -> Result<HttpResp, HttpError> {
+    async fn handle_storage_reclaim(&self, rreq: ReclaimRequest) -> Result<HttpResp, HttpError> {
         let mut reclaimed_bytes = 0u64;
         let mut details = Vec::new();
 
+        // 1. Trigger online `trim_fs` + `sync_fs` (5s timeout) on running VMs first.
+        let running_vms: Vec<(
+            String,
+            Arc<crate::daemon::engine::ActiveContainerRuntime>,
+            Vec<(String, VolumeMountMode)>,
+        )> = {
+            let guard = self.running.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .map(|(cid, rt)| {
+                    let vols = rt
+                        .volume_leases
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .map(|l| (l.volume_name.clone(), l.mode))
+                        .collect::<Vec<_>>();
+                    (cid.clone(), Arc::clone(rt), vols)
+                })
+                .collect()
+        };
+
+        for (cid, rt, vols) in &running_vms {
+            let relevant = match rreq.volume.as_deref() {
+                Some(target_vol) => vols.iter().any(|(vname, _)| vname == target_vol),
+                None => true,
+            };
+            if !relevant {
+                continue;
+            }
+            if let Some(ref ag) = rt.agent {
+                if let Ok(Ok(trim_resp)) =
+                    tokio::time::timeout(Duration::from_secs(5), ag.trim_fs(Vec::new())).await
+                    && trim_resp.trimmed_bytes > 0
+                {
+                    details.push(format!(
+                        "container `{}`: guest FITRIM trimmed {} bytes",
+                        &cid[..cid.len().min(12)],
+                        trim_resp.trimmed_bytes
+                    ));
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), ag.sync_fs()).await;
+            }
+        }
+
+        // 2. Reclaim requested volume (supporting both offline volumes and online ExclusiveRw raw volumes).
         if let Some(ref vol_name) = rreq.volume {
-            let stats = self
-                .volume_mgr
-                .reclaim_volume(vol_name)
-                .map_err(|e| HttpError::conflict(e.to_string()))?;
-            reclaimed_bytes += stats.punched_bytes;
-            details.push(format!(
-                "volume `{vol_name}`: punched {} bytes",
-                stats.punched_bytes
-            ));
+            let (bytes, line) = self
+                .reclaim_single_volume(vol_name, &running_vms)
+                .await?;
+            reclaimed_bytes += bytes;
+            details.push(line);
         } else {
             if let Ok(vols) = self.volume_mgr.list_volumes() {
                 for v in vols {
-                    if v.active_exclusive_owner.is_none()
-                        && let Ok(stats) = self.volume_mgr.reclaim_volume(&v.metadata.name)
+                    if let Ok((bytes, line)) = self
+                        .reclaim_single_volume(&v.metadata.name, &running_vms)
+                        .await
                     {
-                        reclaimed_bytes += stats.punched_bytes;
-                        details.push(format!(
-                            "volume `{}`: punched {} bytes",
-                            v.metadata.name, stats.punched_bytes
-                        ));
+                        reclaimed_bytes += bytes;
+                        details.push(line);
                     }
                 }
             }
             if let Ok(snaps) = self.vm_mgr.snapshots().list_snapshots() {
                 for (art, meta) in snaps {
                     if art.ram_bin.is_file() {
-                        let _ = unseal_writable(&art.ram_bin);
-                        if let Ok(stats) = punch_zero_holes(&art.ram_bin) {
+                        let ram_path = art.ram_bin.clone();
+                        let fp = meta.fingerprint[..meta.fingerprint.len().min(12)].to_string();
+                        if let Ok(Ok(stats)) = tokio::task::spawn_blocking(move || {
+                            let _ = unseal_writable(&ram_path);
+                            let res = punch_zero_holes(&ram_path);
+                            let _ = seal_readonly_base(&ram_path);
+                            res
+                        })
+                        .await
+                        {
                             reclaimed_bytes += stats.punched_bytes;
                             details.push(format!(
-                                "snapshot `{}`: punched {} bytes",
-                                &meta.fingerprint[..12],
+                                "snapshot `{fp}`: punched {} bytes",
                                 stats.punched_bytes
                             ));
                         }
-                        let _ = seal_readonly_base(&art.ram_bin);
                     }
                 }
             }
@@ -2104,6 +2433,65 @@ impl OskitEngine {
                 details,
             },
         )
+    }
+
+    async fn reclaim_single_volume(
+        &self,
+        vol_name: &str,
+        running_vms: &[(
+            String,
+            Arc<crate::daemon::engine::ActiveContainerRuntime>,
+            Vec<(String, VolumeMountMode)>,
+        )],
+    ) -> Result<(u64, String), HttpError> {
+        let active_excl = running_vms.iter().find_map(|(_, rt, vols)| {
+            vols.iter()
+                .any(|(vn, mode)| vn == vol_name && *mode == VolumeMountMode::ExclusiveRw)
+                .then(|| Arc::clone(rt))
+        });
+
+        if let Some(rt) = active_excl {
+            let info = self
+                .volume_mgr
+                .inspect_volume(vol_name)
+                .map_err(|e| HttpError::not_found(e.to_string()))?;
+            let mut vm = rt.vm.lock().await;
+            let was_running = vm.state() == VmState::Running;
+            if was_running {
+                let _ = vm.pause().await;
+            }
+            let path = info.path.clone();
+            let punch_res = tokio::task::spawn_blocking(move || punch_zero_holes(&path))
+                .await
+                .map_err(|e| HttpError::internal(format!("reclaim worker failed: {e}")))?;
+            if was_running {
+                let _ = vm.unpause().await;
+            }
+            let stats = punch_res.map_err(|e| HttpError::internal(e.to_string()))?;
+            Ok((
+                stats.punched_bytes,
+                format!(
+                    "volume `{vol_name}` (online): punched {} bytes",
+                    stats.punched_bytes
+                ),
+            ))
+        } else {
+            let mgr = self.volume_mgr.clone();
+            let vn = vol_name.to_string();
+            let stats = tokio::task::spawn_blocking(move || mgr.reclaim_volume(&vn))
+                .await
+                .map_err(|e| HttpError::internal(format!("reclaim worker failed: {e}")))?
+                .map_err(|e| match e {
+                    oskit_store::StoreError::VolumeNotFound { .. } => {
+                        HttpError::not_found(e.to_string())
+                    }
+                    other => HttpError::conflict(other.to_string()),
+                })?;
+            Ok((
+                stats.punched_bytes,
+                format!("volume `{vol_name}`: punched {} bytes", stats.punched_bytes),
+            ))
+        }
     }
 
     fn handle_registry_config_get(&self) -> Result<HttpResp, HttpError> {
@@ -2135,6 +2523,34 @@ impl OskitEngine {
             .image_db
             .remove_insecure_registry(trimmed)
             .map_err(|e| HttpError::internal(e.to_string()))?;
+        HttpResp::json(200, &to_api_registry_config(&cfg))
+    }
+
+    fn handle_registry_mirror_add(
+        &self,
+        upstream: &str,
+        mirror: &str,
+    ) -> Result<HttpResp, HttpError> {
+        let cfg = self
+            .image_db
+            .add_registry_mirror(upstream, mirror)
+            .map_err(|e| HttpError::bad_request(e.to_string()))?;
+        HttpResp::json(200, &to_api_registry_config(&cfg))
+    }
+
+    fn handle_registry_mirror_remove(
+        &self,
+        upstream: &str,
+        mirror: Option<&str>,
+    ) -> Result<HttpResp, HttpError> {
+        let trimmed = upstream.trim();
+        if trimmed.is_empty() {
+            return Err(HttpError::bad_request("`upstream` cannot be empty"));
+        }
+        let cfg = self
+            .image_db
+            .remove_registry_mirror(trimmed, mirror.filter(|s| !s.trim().is_empty()))
+            .map_err(|e| HttpError::bad_request(e.to_string()))?;
         HttpResp::json(200, &to_api_registry_config(&cfg))
     }
 
@@ -2233,6 +2649,14 @@ impl OskitEngine {
             hint: None,
         });
 
+        let tap_avail = detect_tap_vhost();
+        checks.push(DoctorCheck {
+            name: "tap-vhost".to_string(),
+            status: if tap_avail.is_supported() { "ok" } else { "info" }.to_string(),
+            message: tap_avail.diagnostic_message(),
+            hint: None,
+        });
+
         let report = DoctorReport {
             healthy: qemu_ok,
             platform: caps
@@ -2261,6 +2685,104 @@ fn to_api_registry_config(cfg: &oskit_image::RegistryConfig) -> ApiRegistryConfi
     ApiRegistryConfig {
         insecure_registries: cfg.insecure_registries.clone(),
         mirrors,
+        registry_mirrors: cfg.registry_mirrors.clone(),
+    }
+}
+
+struct ChannelTarWriter {
+    tx: tokio::sync::mpsc::Sender<Bytes>,
+    buf: Vec<u8>,
+}
+
+impl ChannelTarWriter {
+    const FLUSH_THRESHOLD: usize = 64 * 1024;
+
+    fn new(tx: tokio::sync::mpsc::Sender<Bytes>) -> Self {
+        Self {
+            tx,
+            buf: Vec::with_capacity(Self::FLUSH_THRESHOLD),
+        }
+    }
+
+    fn flush_buf(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = Bytes::copy_from_slice(&self.buf);
+        self.buf.clear();
+        self.tx
+            .blocking_send(chunk)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client closed tar download"))
+    }
+}
+
+impl io::Write for ChannelTarWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut offset = 0;
+        while offset < data.len() {
+            let space = Self::FLUSH_THRESHOLD.saturating_sub(self.buf.len());
+            let take = space.min(data.len() - offset);
+            self.buf.extend_from_slice(&data[offset..offset + take]);
+            offset += take;
+            if self.buf.len() >= Self::FLUSH_THRESHOLD {
+                self.flush_buf()?;
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buf()
+    }
+}
+
+struct ChannelTarReader {
+    rx: tokio::sync::mpsc::Receiver<io::Result<Bytes>>,
+    cur: Bytes,
+    eof: bool,
+}
+
+impl ChannelTarReader {
+    fn new(rx: tokio::sync::mpsc::Receiver<io::Result<Bytes>>) -> Self {
+        Self {
+            rx,
+            cur: Bytes::new(),
+            eof: false,
+        }
+    }
+}
+
+impl io::Read for ChannelTarReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.cur.is_empty() {
+                let take = self.cur.len().min(out.len());
+                let slice = self.cur.split_to(take);
+                out[..take].copy_from_slice(&slice);
+                return Ok(take);
+            }
+            if self.eof {
+                return Ok(0);
+            }
+            match self.rx.blocking_recv() {
+                None => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Some(Err(e)) => {
+                    self.eof = true;
+                    return Err(e);
+                }
+                Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        self.cur = chunk;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2269,13 +2791,11 @@ fn has_explicit_tag(image: &str) -> bool {
     image[last_slash..].contains(':')
 }
 
-fn build_registry_client_with_auth(
-    image_db: &oskit_image::ImageDb,
+fn apply_registry_auth_header(
+    client: &RegistryClient,
     req: &HttpReq,
     registry_host: &str,
-) -> Result<RegistryClient, HttpError> {
-    let client =
-        RegistryClient::from_db(image_db).map_err(|e| HttpError::internal(e.to_string()))?;
+) {
     if let Some(raw_auth) = req.header("X-Registry-Auth") {
         let decoded = base64::engine::general_purpose::URL_SAFE
             .decode(raw_auth.trim())
@@ -2289,6 +2809,16 @@ fn build_registry_client_with_auth(
             client.set_credentials(host, u, p);
         }
     }
+}
+
+fn build_registry_client_with_auth(
+    image_db: &oskit_image::ImageDb,
+    req: &HttpReq,
+    registry_host: &str,
+) -> Result<RegistryClient, HttpError> {
+    let client =
+        RegistryClient::from_db(image_db).map_err(|e| HttpError::internal(e.to_string()))?;
+    apply_registry_auth_header(&client, req, registry_host);
     Ok(client)
 }
 

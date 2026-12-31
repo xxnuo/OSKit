@@ -1,0 +1,1229 @@
+//! Pure-Rust zero-`qemu-img` standalone `qcow2 v3` delta packer (`256 KiB` clusters + multithreaded
+//! `zstd`) and CoW/sparse raw disk delta merger.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use flate2::read::DeflateDecoder;
+use sha2::{Digest, Sha256};
+
+use crate::chunker::{
+    PackOptions, SPARSE_WRITE_BLOCK, copy_sparse_raw, is_all_zero, make_file_writable,
+    seal_file_readonly, seek_next_data,
+};
+use crate::error::{ImageError, Result};
+use crate::spec::{
+    ANN_DISK_VIRTUAL_SIZE, ANN_LAYER_SEQ, ANN_ROLE, MEDIA_TYPE_VM_DISK_DELTA, OciDescriptor,
+    ROLE_DELTA_LAYER,
+};
+
+/// Fixed cluster shift (`18` -> `256 KiB` clusters) for exported OSKit delta `qcow2 v3` blobs.
+pub const DELTA_QCOW2_CLUSTER_BITS: u32 = 18;
+/// Fixed cluster byte size (`256 KiB`) for exported OSKit delta `qcow2 v3` blobs.
+pub const DELTA_QCOW2_CLUSTER_SIZE: u64 = 1 << DELTA_QCOW2_CLUSTER_BITS;
+
+const QCOW2_MAGIC: &[u8; 4] = b"QFI\xfb";
+const QCOW2_VERSION_2: u32 = 2;
+const QCOW2_VERSION_3: u32 = 3;
+const QCOW2_HEADER_LEN_V3: u32 = 104;
+const QCOW2_REFCOUNT_ORDER_16BIT: u32 = 4;
+
+const QCOW2_INCOMPAT_DIRTY: u64 = 1 << 0;
+const QCOW2_INCOMPAT_COMPRESSION: u64 = 1 << 3;
+const QCOW2_INCOMPAT_EXTL2: u64 = 1 << 4;
+
+const QCOW2_OFLAG_COPIED: u64 = 1 << 63;
+const QCOW2_OFLAG_COMPRESSED: u64 = 1 << 62;
+const QCOW2_OFLAG_ZERO: u64 = 1;
+const QCOW2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
+
+/// Metadata produced when packing a `qcow2+zstd` delta disk layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedDeltaLayer {
+    /// Monotonically increasing delta layer sequence (`io.oskit.layer.seq`, 1-based).
+    pub seq: u32,
+    /// Logical virtual size of the modified disk in bytes.
+    pub disk_virtual_size: u64,
+    /// Total number of `256 KiB` clusters differing from `base_raw` (`data_clusters + zeroed_clusters`).
+    pub changed_clusters: u64,
+    /// Clusters that became all-zero compared to non-zero clusters in `base_raw`.
+    pub zeroed_clusters: u64,
+    /// Clusters carrying modified non-zero data blocks.
+    pub data_clusters: u64,
+    /// Logical byte size of the uncompressed standalone `qcow2 v3` stream.
+    pub uncompressed_qcow2_size: u64,
+    /// Compressed `qcow2+zstd` blob size in bytes.
+    pub compressed_size: u64,
+    /// Content digest (`sha256:<hex>`) of the compressed `qcow2+zstd` blob.
+    pub digest: String,
+    /// Local path of the content-addressed blob under `out_dir`.
+    pub blob_path: PathBuf,
+}
+
+impl PackedDeltaLayer {
+    /// Builds the OCI layer descriptor (`application/vnd.oskit.vm.disk.delta.v1.qcow2+zstd`)
+    /// carrying `io.oskit.role=delta-layer`, `io.oskit.layer.seq`, and `io.oskit.disk.virtual_size`.
+    pub fn to_descriptor(&self) -> OciDescriptor {
+        let mut annotations = BTreeMap::new();
+        annotations.insert(ANN_ROLE.to_string(), ROLE_DELTA_LAYER.to_string());
+        annotations.insert(ANN_LAYER_SEQ.to_string(), self.seq.to_string());
+        annotations.insert(
+            ANN_DISK_VIRTUAL_SIZE.to_string(),
+            self.disk_virtual_size.to_string(),
+        );
+        OciDescriptor {
+            media_type: MEDIA_TYPE_VM_DISK_DELTA.to_string(),
+            digest: self.digest.clone(),
+            size: self.compressed_size,
+            annotations: Some(annotations),
+            platform: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterDeltaKind {
+    Zeroed,
+    Data,
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    written: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            written: 0,
+        }
+    }
+
+    fn finalize(mut self) -> io::Result<(String, u64)> {
+        self.inner.flush()?;
+        Ok((
+            format!("sha256:{}", hex::encode(self.hasher.finalize())),
+            self.written,
+        ))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.written += n as u64;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(unix)]
+fn pread_exact_or_eof(file: &File, mut offset: u64, mut dst: &mut [u8]) -> Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut total = 0usize;
+    while !dst.is_empty() {
+        let n = file.read_at(dst, offset)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        offset += n as u64;
+        dst = &mut dst[n..];
+    }
+    Ok(total)
+}
+
+#[cfg(not(unix))]
+fn pread_exact_or_eof(file: &File, offset: u64, dst: &mut [u8]) -> Result<usize> {
+    let mut clone = file.try_clone()?;
+    clone.seek(SeekFrom::Start(offset))?;
+    let mut total = 0usize;
+    while total < dst.len() {
+        let n = clone.read(&mut dst[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+fn read_base_cluster_padded(base_file: &File, base_len: u64, offset: u64, dst: &mut [u8]) -> Result<()> {
+    dst.fill(0);
+    if offset >= base_len {
+        return Ok(());
+    }
+    let avail = ((base_len - offset) as usize).min(dst.len());
+    let n = pread_exact_or_eof(base_file, offset, &mut dst[..avail])?;
+    if n < avail {
+        return Err(ImageError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected EOF reading base.raw cluster",
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.write_at(buf, offset)?;
+        if n == 0 {
+            return Err(ImageError::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "write_at returned 0",
+            )));
+        }
+        offset += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn pwrite_all(file: &File, offset: u64, buf: &[u8]) -> Result<()> {
+    let mut clone = file.try_clone()?;
+    clone.seek(SeekFrom::Start(offset))?;
+    clone.write_all(buf)?;
+    Ok(())
+}
+
+fn zero_range_in_raw(file: &File, offset: u64, len: usize, zero_scratch: &[u8]) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset as libc::off_t,
+                len as libc::off_t,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+    let mut pos = offset;
+    let mut rem = len;
+    while rem > 0 {
+        let step = rem.min(zero_scratch.len());
+        pwrite_all(file, pos, &zero_scratch[..step])?;
+        pos += step as u64;
+        rem -= step;
+    }
+    Ok(())
+}
+
+/// Clones `src_raw` into a writable `dst_raw` using OS-level CoW Reflink (`FICLONE` on Linux,
+/// `clonefile` on macOS) when supported, falling back to `SEEK_DATA` sparse copy.
+pub fn clone_raw_cow_or_sparse(src_raw: &Path, dst_raw: &Path) -> Result<bool> {
+    if let Some(parent) = dst_raw.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "arm"
+        )
+    ))]
+    {
+        use std::os::unix::io::AsRawFd;
+        const FICLONE_IOCTL: u32 = 0x4004_9409;
+        let src = File::open(src_raw)?;
+        let dst = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(dst_raw)?;
+        let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE_IOCTL as _, src.as_raw_fd()) };
+        if rc == 0 {
+            drop(dst);
+            let _ = make_file_writable(dst_raw);
+            return Ok(true);
+        }
+        drop(dst);
+        let _ = fs::remove_file(dst_raw);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if dst_raw.exists() {
+            let _ = make_file_writable(dst_raw);
+            let _ = fs::remove_file(dst_raw);
+        }
+        if let (Ok(c_src), Ok(c_dst)) = (
+            CString::new(src_raw.as_os_str().as_bytes()),
+            CString::new(dst_raw.as_os_str().as_bytes()),
+        ) {
+            let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+            if rc == 0 {
+                make_file_writable(dst_raw)?;
+                return Ok(true);
+            }
+        }
+    }
+
+    copy_sparse_raw(src_raw, dst_raw, false)?;
+    Ok(false)
+}
+
+/// Pure-Rust reader for `qcow2` v2/v3 images (standard L2, `extended_l2=on`, deflate/zstd clusters).
+struct Qcow2Reader {
+    file: File,
+    file_len: u64,
+    cluster_bits: u32,
+    cluster_size: u64,
+    virtual_size: u64,
+    l1_entries: Vec<u64>,
+    ext_l2: bool,
+    compression_type: u8,
+}
+
+impl Qcow2Reader {
+    fn is_qcow2_file(path: &Path) -> Result<bool> {
+        let mut f = File::open(path)?;
+        let mut magic = [0u8; 4];
+        let n = f.read(&mut magic)?;
+        Ok(n == 4 && &magic == QCOW2_MAGIC)
+    }
+
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < 72 {
+            return Err(ImageError::InvalidManifest(
+                "qcow2 image header truncated (< 72 bytes)".to_string(),
+            ));
+        }
+
+        let mut hdr = [0u8; 112];
+        let hdr_read = file_len.min(112) as usize;
+        let got = pread_exact_or_eof(&file, 0, &mut hdr[..hdr_read])?;
+        if got < hdr_read || &hdr[0..4] != QCOW2_MAGIC {
+            return Err(ImageError::InvalidManifest(
+                "invalid qcow2 magic header".to_string(),
+            ));
+        }
+
+        let version = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+        if version != QCOW2_VERSION_2 && version != QCOW2_VERSION_3 {
+            return Err(ImageError::InvalidManifest(format!(
+                "unsupported qcow2 version {version}"
+            )));
+        }
+        let cluster_bits = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
+        if !(9..=21).contains(&cluster_bits) {
+            return Err(ImageError::InvalidManifest(format!(
+                "invalid qcow2 cluster_bits {cluster_bits}"
+            )));
+        }
+        let cluster_size = 1u64 << cluster_bits;
+        let virtual_size = u64::from_be_bytes(hdr[24..32].try_into().unwrap());
+        let crypt_method = u32::from_be_bytes(hdr[32..36].try_into().unwrap());
+        if crypt_method != 0 {
+            return Err(ImageError::InvalidManifest(
+                "encrypted qcow2 overlays are not supported".to_string(),
+            ));
+        }
+        let l1_size = u32::from_be_bytes(hdr[36..40].try_into().unwrap()) as usize;
+        let l1_table_offset = u64::from_be_bytes(hdr[40..48].try_into().unwrap());
+
+        let (ext_l2, compression_type) = if version == QCOW2_VERSION_3 {
+            if hdr_read < 104 {
+                return Err(ImageError::InvalidManifest(
+                    "qcow2 v3 header truncated (< 104 bytes)".to_string(),
+                ));
+            }
+            let incompat = u64::from_be_bytes(hdr[72..80].try_into().unwrap());
+            let supported =
+                QCOW2_INCOMPAT_DIRTY | QCOW2_INCOMPAT_COMPRESSION | QCOW2_INCOMPAT_EXTL2;
+            if (incompat & !supported) != 0 {
+                return Err(ImageError::InvalidManifest(format!(
+                    "unsupported qcow2 incompatible_features {incompat:#x}"
+                )));
+            }
+            let hdr_len = u32::from_be_bytes(hdr[100..104].try_into().unwrap()) as usize;
+            let comp_type = if (incompat & QCOW2_INCOMPAT_COMPRESSION) != 0 {
+                if hdr_len <= 104 || hdr_read <= 104 {
+                    return Err(ImageError::InvalidManifest(
+                        "qcow2 compression_type bit set with header_length <= 104".to_string(),
+                    ));
+                }
+                hdr[104]
+            } else {
+                0
+            };
+            if comp_type > 1 {
+                return Err(ImageError::InvalidManifest(format!(
+                    "unsupported qcow2 compression_type {comp_type}"
+                )));
+            }
+            let ext = (incompat & QCOW2_INCOMPAT_EXTL2) != 0;
+            if ext && cluster_bits < 14 {
+                return Err(ImageError::InvalidManifest(
+                    "qcow2 extended_l2 requires cluster_bits >= 14".to_string(),
+                ));
+            }
+            (ext, comp_type)
+        } else {
+            (false, 0)
+        };
+
+        let mut l1_entries = Vec::with_capacity(l1_size);
+        if l1_size > 0 && virtual_size > 0 {
+            let mut raw = vec![0u8; l1_size * 8];
+            let n = pread_exact_or_eof(&file, l1_table_offset, &mut raw)?;
+            if n < raw.len() {
+                return Err(ImageError::InvalidManifest(
+                    "qcow2 L1 table truncated".to_string(),
+                ));
+            }
+            for chunk in raw.chunks_exact(8) {
+                l1_entries.push(u64::from_be_bytes(chunk.try_into().unwrap()));
+            }
+        }
+
+        Ok(Self {
+            file,
+            file_len,
+            cluster_bits,
+            cluster_size,
+            virtual_size,
+            l1_entries,
+            ext_l2,
+            compression_type,
+        })
+    }
+
+    fn l2_entry_size(&self) -> usize {
+        if self.ext_l2 { 16 } else { 8 }
+    }
+
+    fn l2_entries_per_cluster(&self) -> u64 {
+        self.cluster_size / (self.l2_entry_size() as u64)
+    }
+
+    /// Collects every `256 KiB` (`DELTA_QCOW2_CLUSTER_SIZE`) cluster index touched by any allocated
+    /// or explicitly zeroed cluster/subcluster in this qcow2 image.
+    fn touched_delta_clusters(&self) -> Result<Vec<u64>> {
+        let mut set = BTreeSet::new();
+        if self.virtual_size == 0 || self.l1_entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let l2_entry_sz = self.l2_entry_size();
+        let l2_count = self.l2_entries_per_cluster() as usize;
+        let mut l2_buf = vec![0u8; self.cluster_size as usize];
+
+        for (l1_idx, &l1_entry) in self.l1_entries.iter().enumerate() {
+            let l2_off = l1_entry & QCOW2_OFFSET_MASK;
+            if l2_off == 0 {
+                continue;
+            }
+            let got = pread_exact_or_eof(&self.file, l2_off, &mut l2_buf)?;
+            if got < l2_buf.len() {
+                return Err(ImageError::InvalidManifest(
+                    "qcow2 L2 table truncated".to_string(),
+                ));
+            }
+            for l2_idx in 0..l2_count {
+                let guest_off =
+                    ((l1_idx as u64) * (l2_count as u64) + (l2_idx as u64)) * self.cluster_size;
+                if guest_off >= self.virtual_size {
+                    break;
+                }
+                let e_off = l2_idx * l2_entry_sz;
+                let desc = u64::from_be_bytes(l2_buf[e_off..e_off + 8].try_into().unwrap());
+                let touched = if (desc & QCOW2_OFLAG_COMPRESSED) != 0 {
+                    true
+                } else if !self.ext_l2 {
+                    (desc & QCOW2_OFLAG_ZERO) != 0 || (desc & QCOW2_OFFSET_MASK) != 0
+                } else {
+                    let bitmap =
+                        u64::from_be_bytes(l2_buf[e_off + 8..e_off + 16].try_into().unwrap());
+                    bitmap != 0
+                };
+                if touched {
+                    let span = self.cluster_size.min(self.virtual_size - guest_off);
+                    let first_dc = guest_off / DELTA_QCOW2_CLUSTER_SIZE;
+                    let last_dc = (guest_off + span - 1) / DELTA_QCOW2_CLUSTER_SIZE;
+                    for dc in first_dc..=last_dc {
+                        set.insert(dc);
+                    }
+                }
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    /// Overlays allocated and explicitly zeroed ranges from this qcow2 onto `buf` (which already
+    /// holds the underlying `base.raw` bytes for `[start_offset .. start_offset + buf.len()]`).
+    fn overlay_onto_buffer(&self, start_offset: u64, buf: &mut [u8]) -> Result<()> {
+        if buf.is_empty() || start_offset >= self.virtual_size || self.l1_entries.is_empty() {
+            return Ok(());
+        }
+        let end_offset = (start_offset + buf.len() as u64).min(self.virtual_size);
+        let l2_count = self.l2_entries_per_cluster();
+        let l2_entry_sz = self.l2_entry_size();
+
+        let first_c = start_offset / self.cluster_size;
+        let last_c = (end_offset - 1) / self.cluster_size;
+
+        let mut cached_l1_idx: Option<usize> = None;
+        let mut l2_buf = vec![0u8; self.cluster_size as usize];
+        let mut cluster_scratch = vec![0u8; self.cluster_size as usize];
+
+        for c_idx in first_c..=last_c {
+            let l1_idx = (c_idx / l2_count) as usize;
+            if l1_idx >= self.l1_entries.len() {
+                break;
+            }
+            let l2_off = self.l1_entries[l1_idx] & QCOW2_OFFSET_MASK;
+            if l2_off == 0 {
+                continue;
+            }
+            if cached_l1_idx != Some(l1_idx) {
+                let got = pread_exact_or_eof(&self.file, l2_off, &mut l2_buf)?;
+                if got < l2_buf.len() {
+                    return Err(ImageError::InvalidManifest(
+                        "qcow2 L2 table truncated".to_string(),
+                    ));
+                }
+                cached_l1_idx = Some(l1_idx);
+            }
+
+            let l2_idx = (c_idx % l2_count) as usize;
+            let e_off = l2_idx * l2_entry_sz;
+            let desc = u64::from_be_bytes(l2_buf[e_off..e_off + 8].try_into().unwrap());
+            let c_guest_start = c_idx * self.cluster_size;
+            let c_valid = self.cluster_size.min(self.virtual_size - c_guest_start) as usize;
+
+            if (desc & QCOW2_OFLAG_COMPRESSED) != 0 {
+                self.read_compressed_cluster(desc, &mut cluster_scratch[..c_valid])?;
+                let ov_start = start_offset.max(c_guest_start);
+                let ov_end = end_offset.min(c_guest_start + c_valid as u64);
+                let dst_slice =
+                    &mut buf[(ov_start - start_offset) as usize..(ov_end - start_offset) as usize];
+                let src_slice = &cluster_scratch
+                    [(ov_start - c_guest_start) as usize..(ov_end - c_guest_start) as usize];
+                dst_slice.copy_from_slice(src_slice);
+                continue;
+            }
+
+            let host_off = desc & QCOW2_OFFSET_MASK;
+            if !self.ext_l2 {
+                let ov_start = start_offset.max(c_guest_start);
+                let ov_end = end_offset.min(c_guest_start + c_valid as u64);
+                let dst_slice =
+                    &mut buf[(ov_start - start_offset) as usize..(ov_end - start_offset) as usize];
+                if (desc & QCOW2_OFLAG_ZERO) != 0 {
+                    dst_slice.fill(0);
+                } else if host_off != 0 {
+                    let read_off = host_off + (ov_start - c_guest_start);
+                    let got = pread_exact_or_eof(&self.file, read_off, dst_slice)?;
+                    if got < dst_slice.len() {
+                        return Err(ImageError::InvalidManifest(
+                            "qcow2 data cluster truncated".to_string(),
+                        ));
+                    }
+                }
+            } else {
+                let bitmap =
+                    u64::from_be_bytes(l2_buf[e_off + 8..e_off + 16].try_into().unwrap());
+                let alloc_bits = (bitmap & 0xffff_ffff) as u32;
+                let zero_bits = (bitmap >> 32) as u32;
+                if alloc_bits == 0 && zero_bits == 0 {
+                    continue;
+                }
+                let sub_size = self.cluster_size / 32;
+                for sub in 0..32u32 {
+                    let sub_start = c_guest_start + (sub as u64) * sub_size;
+                    if sub_start >= end_offset || sub_start >= self.virtual_size {
+                        break;
+                    }
+                    let sub_end = (sub_start + sub_size).min(self.virtual_size);
+                    if sub_end <= start_offset {
+                        continue;
+                    }
+                    let ov_start = start_offset.max(sub_start);
+                    let ov_end = end_offset.min(sub_end);
+                    let dst_slice = &mut buf
+                        [(ov_start - start_offset) as usize..(ov_end - start_offset) as usize];
+                    let bit = 1u32 << sub;
+                    if (zero_bits & bit) != 0 {
+                        dst_slice.fill(0);
+                    } else if (alloc_bits & bit) != 0 {
+                        if host_off == 0 {
+                            return Err(ImageError::InvalidManifest(
+                                "corrupt qcow2 extended L2 subcluster with zero host offset"
+                                    .to_string(),
+                            ));
+                        }
+                        let read_off = host_off + (sub as u64) * sub_size + (ov_start - sub_start);
+                        let got = pread_exact_or_eof(&self.file, read_off, dst_slice)?;
+                        if got < dst_slice.len() {
+                            return Err(ImageError::InvalidManifest(
+                                "qcow2 extended L2 subcluster truncated".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies all allocated and explicitly zeroed clusters/subclusters in-place onto `target_raw`.
+    fn apply_in_place(&self, target_raw: &File) -> Result<()> {
+        target_raw.set_len(self.virtual_size)?;
+        if self.virtual_size == 0 || self.l1_entries.is_empty() {
+            return Ok(());
+        }
+
+        let l2_entry_sz = self.l2_entry_size();
+        let l2_count = self.l2_entries_per_cluster() as usize;
+        let mut l2_buf = vec![0u8; self.cluster_size as usize];
+        let mut data_buf = vec![0u8; self.cluster_size as usize];
+        let zero_buf = vec![0u8; (self.cluster_size as usize).min(SPARSE_WRITE_BLOCK * 4)];
+
+        for (l1_idx, &l1_entry) in self.l1_entries.iter().enumerate() {
+            let l2_off = l1_entry & QCOW2_OFFSET_MASK;
+            if l2_off == 0 {
+                continue;
+            }
+            let got = pread_exact_or_eof(&self.file, l2_off, &mut l2_buf)?;
+            if got < l2_buf.len() {
+                return Err(ImageError::InvalidManifest(
+                    "qcow2 L2 table truncated".to_string(),
+                ));
+            }
+
+            for l2_idx in 0..l2_count {
+                let guest_off =
+                    ((l1_idx as u64) * (l2_count as u64) + (l2_idx as u64)) * self.cluster_size;
+                if guest_off >= self.virtual_size {
+                    break;
+                }
+                let e_off = l2_idx * l2_entry_sz;
+                let desc = u64::from_be_bytes(l2_buf[e_off..e_off + 8].try_into().unwrap());
+                let valid = self.cluster_size.min(self.virtual_size - guest_off) as usize;
+
+                if (desc & QCOW2_OFLAG_COMPRESSED) != 0 {
+                    self.read_compressed_cluster(desc, &mut data_buf[..valid])?;
+                    pwrite_all(target_raw, guest_off, &data_buf[..valid])?;
+                    continue;
+                }
+
+                let host_off = desc & QCOW2_OFFSET_MASK;
+                if !self.ext_l2 {
+                    if (desc & QCOW2_OFLAG_ZERO) != 0 {
+                        zero_range_in_raw(target_raw, guest_off, valid, &zero_buf)?;
+                    } else if host_off != 0 {
+                        let n = pread_exact_or_eof(&self.file, host_off, &mut data_buf[..valid])?;
+                        if n < valid {
+                            return Err(ImageError::InvalidManifest(
+                                "qcow2 data cluster truncated".to_string(),
+                            ));
+                        }
+                        pwrite_all(target_raw, guest_off, &data_buf[..valid])?;
+                    }
+                } else {
+                    let bitmap =
+                        u64::from_be_bytes(l2_buf[e_off + 8..e_off + 16].try_into().unwrap());
+                    let alloc_bits = (bitmap & 0xffff_ffff) as u32;
+                    let zero_bits = (bitmap >> 32) as u32;
+                    if alloc_bits == 0 && zero_bits == 0 {
+                        continue;
+                    }
+                    if alloc_bits == 0xffff_ffff {
+                        if host_off == 0 {
+                            return Err(ImageError::InvalidManifest(
+                                "corrupt qcow2 extended L2 cluster with zero host offset"
+                                    .to_string(),
+                            ));
+                        }
+                        let n = pread_exact_or_eof(&self.file, host_off, &mut data_buf[..valid])?;
+                        if n < valid {
+                            return Err(ImageError::InvalidManifest(
+                                "qcow2 extended L2 cluster truncated".to_string(),
+                            ));
+                        }
+                        pwrite_all(target_raw, guest_off, &data_buf[..valid])?;
+                        continue;
+                    }
+                    let sub_size = self.cluster_size / 32;
+                    for sub in 0..32u32 {
+                        let sub_guest_off = guest_off + (sub as u64) * sub_size;
+                        if sub_guest_off >= self.virtual_size {
+                            break;
+                        }
+                        let sub_len = sub_size.min(self.virtual_size - sub_guest_off) as usize;
+                        let bit = 1u32 << sub;
+                        if (zero_bits & bit) != 0 {
+                            zero_range_in_raw(target_raw, sub_guest_off, sub_len, &zero_buf)?;
+                        } else if (alloc_bits & bit) != 0 {
+                            if host_off == 0 {
+                                return Err(ImageError::InvalidManifest(
+                                    "corrupt qcow2 extended L2 subcluster with zero host offset"
+                                        .to_string(),
+                                ));
+                            }
+                            let sub_host_off = host_off + (sub as u64) * sub_size;
+                            let n = pread_exact_or_eof(
+                                &self.file,
+                                sub_host_off,
+                                &mut data_buf[..sub_len],
+                            )?;
+                            if n < sub_len {
+                                return Err(ImageError::InvalidManifest(
+                                    "qcow2 extended L2 subcluster truncated".to_string(),
+                                ));
+                            }
+                            pwrite_all(target_raw, sub_guest_off, &data_buf[..sub_len])?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_compressed_cluster(&self, desc: u64, dst: &mut [u8]) -> Result<()> {
+        let csize_bits = self.cluster_bits - 8;
+        let coff_bits = 62 - csize_bits;
+        let c_off = desc & ((1u64 << coff_bits) - 1);
+        let nb_csectors = ((desc >> coff_bits) & ((1u64 << csize_bits) - 1)) + 1;
+        let max_avail = self.file_len.saturating_sub(c_off);
+        let c_bytes_len = (nb_csectors * 512)
+            .saturating_sub(c_off & 511)
+            .min(max_avail) as usize;
+        let mut cbuf = vec![0u8; c_bytes_len];
+        let got = pread_exact_or_eof(&self.file, c_off, &mut cbuf)?;
+        cbuf.truncate(got);
+
+        match self.compression_type {
+            0 => {
+                let mut dec = DeflateDecoder::new(&cbuf[..]);
+                let mut filled = 0usize;
+                while filled < dst.len() {
+                    let n = dec.read(&mut dst[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled < dst.len() {
+                    return Err(ImageError::InvalidManifest(format!(
+                        "qcow2 deflate cluster underrun ({filled} < {})",
+                        dst.len()
+                    )));
+                }
+                Ok(())
+            }
+            1 => {
+                let mut cursor = io::Cursor::new(&cbuf[..]);
+                let mut filled = 0usize;
+                while filled < dst.len() {
+                    let mut dec =
+                        ruzstd::decoding::StreamingDecoder::new(&mut cursor).map_err(|e| {
+                            ImageError::InvalidManifest(format!("qcow2 zstd cluster error: {e}"))
+                        })?;
+                    while filled < dst.len() {
+                        let n = dec.read(&mut dst[filled..])?;
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                    }
+                    if cursor.position() as usize >= cbuf.len() {
+                        break;
+                    }
+                }
+                if filled < dst.len() {
+                    return Err(ImageError::InvalidManifest(format!(
+                        "qcow2 zstd cluster underrun ({filled} < {})",
+                        dst.len()
+                    )));
+                }
+                Ok(())
+            }
+            other => Err(ImageError::InvalidManifest(format!(
+                "unsupported qcow2 compression_type {other}"
+            ))),
+        }
+    }
+}
+
+/// Packs differences between `base_raw` and `modified_disk` (which may be either a `qcow2` overlay
+/// or a Reflink/cloned `raw` disk) into a standalone `256 KiB`-cluster `qcow2 v3` compressed with
+/// multithreaded `zstd` (`application/vnd.oskit.vm.disk.delta.v1.qcow2+zstd`).
+///
+/// **Zero-change boundary**: If `modified_disk` has the exact same virtual size and zero differing
+/// `256 KiB` clusters compared to `base_raw`, returns `Ok(None)` without writing an empty blob.
+pub fn pack_delta_qcow2_zstd(
+    base_raw: &Path,
+    modified_disk: &Path,
+    out_dir: &Path,
+    layer_seq: u32,
+    opts: &PackOptions,
+) -> Result<Option<PackedDeltaLayer>> {
+    fs::create_dir_all(out_dir)?;
+    let base_file = File::open(base_raw)?;
+    let base_len = base_file.metadata()?.len();
+
+    let is_qcow2 = Qcow2Reader::is_qcow2_file(modified_disk)?;
+
+    if is_qcow2 {
+        let qreader = Qcow2Reader::open(modified_disk)?;
+        let virtual_size = qreader.virtual_size;
+        let touched = qreader.touched_delta_clusters()?;
+        let mut diffs: Vec<(u64, ClusterDeltaKind)> = Vec::new();
+        let mut base_buf = vec![0u8; DELTA_QCOW2_CLUSTER_SIZE as usize];
+        let mut mod_buf = vec![0u8; DELTA_QCOW2_CLUSTER_SIZE as usize];
+
+        for dc_idx in touched {
+            let offset = dc_idx * DELTA_QCOW2_CLUSTER_SIZE;
+            if offset >= virtual_size {
+                break;
+            }
+            let valid = DELTA_QCOW2_CLUSTER_SIZE.min(virtual_size - offset) as usize;
+            read_base_cluster_padded(&base_file, base_len, offset, &mut base_buf[..valid])?;
+            mod_buf[..valid].copy_from_slice(&base_buf[..valid]);
+            qreader.overlay_onto_buffer(offset, &mut mod_buf[..valid])?;
+
+            if mod_buf[..valid] == base_buf[..valid] {
+                continue;
+            }
+            if is_all_zero(&mod_buf[..valid]) {
+                diffs.push((dc_idx, ClusterDeltaKind::Zeroed));
+            } else {
+                diffs.push((dc_idx, ClusterDeltaKind::Data));
+            }
+        }
+
+        if diffs.is_empty() && virtual_size == base_len {
+            return Ok(None);
+        }
+
+        stream_standalone_delta_qcow2_zstd(
+            virtual_size,
+            &diffs,
+            out_dir,
+            layer_seq,
+            opts,
+            |dc_idx, cluster_out| {
+                cluster_out.fill(0);
+                let offset = dc_idx * DELTA_QCOW2_CLUSTER_SIZE;
+                let valid = DELTA_QCOW2_CLUSTER_SIZE.min(virtual_size - offset) as usize;
+                read_base_cluster_padded(&base_file, base_len, offset, &mut cluster_out[..valid])?;
+                qreader.overlay_onto_buffer(offset, &mut cluster_out[..valid])
+            },
+        )
+        .map(Some)
+    } else {
+        let mod_file = File::open(modified_disk)?;
+        let virtual_size = mod_file.metadata()?.len();
+        let total_clusters = if virtual_size == 0 {
+            0
+        } else {
+            virtual_size.div_ceil(DELTA_QCOW2_CLUSTER_SIZE)
+        };
+
+        // Pre-skip sparse holes shared by both base_raw and modified_disk via SEEK_DATA.
+        let mut candidates = Vec::new();
+        let mut idx = 0u64;
+        while idx < total_clusters {
+            let c_start = idx * DELTA_QCOW2_CLUSTER_SIZE;
+            let c_end = (c_start + DELTA_QCOW2_CLUSTER_SIZE).min(virtual_size);
+            let next_base = if c_start < base_len {
+                seek_next_data(&base_file, c_start, base_len)
+            } else {
+                None
+            };
+            let next_mod = seek_next_data(&mod_file, c_start, virtual_size);
+            match (next_base, next_mod) {
+                (None, None) => break,
+                (a, b) => {
+                    let earliest = match (a, b) {
+                        (Some(x), Some(y)) => x.min(y),
+                        (Some(x), None) => x,
+                        (None, Some(y)) => y,
+                        (None, None) => unreachable!(),
+                    };
+                    if earliest >= c_end {
+                        idx = (earliest / DELTA_QCOW2_CLUSTER_SIZE).min(total_clusters);
+                        continue;
+                    }
+                }
+            }
+            candidates.push(idx);
+            idx += 1;
+        }
+
+        let diffs: Vec<(u64, ClusterDeltaKind)> = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            let workers = (opts.threads as usize).clamp(1, 8).min(candidates.len());
+            let batch_size = candidates.len().div_ceil(workers);
+            std::thread::scope(|scope| -> Result<Vec<(u64, ClusterDeltaKind)>> {
+                let mut handles = Vec::new();
+                for batch in candidates.chunks(batch_size) {
+                    let bf = &base_file;
+                    let mf = &mod_file;
+                    handles.push(scope.spawn(move || -> Result<Vec<(u64, ClusterDeltaKind)>> {
+                        let mut local = Vec::new();
+                        let mut b_buf = vec![0u8; DELTA_QCOW2_CLUSTER_SIZE as usize];
+                        let mut m_buf = vec![0u8; DELTA_QCOW2_CLUSTER_SIZE as usize];
+                        for &dc_idx in batch {
+                            let offset = dc_idx * DELTA_QCOW2_CLUSTER_SIZE;
+                            let valid =
+                                DELTA_QCOW2_CLUSTER_SIZE.min(virtual_size - offset) as usize;
+                            read_base_cluster_padded(bf, base_len, offset, &mut b_buf[..valid])?;
+                            m_buf[..valid].fill(0);
+                            let n = pread_exact_or_eof(mf, offset, &mut m_buf[..valid])?;
+                            if n < valid {
+                                return Err(ImageError::Io(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "unexpected EOF reading modified raw disk",
+                                )));
+                            }
+                            if m_buf[..valid] == b_buf[..valid] {
+                                continue;
+                            }
+                            if is_all_zero(&m_buf[..valid]) {
+                                local.push((dc_idx, ClusterDeltaKind::Zeroed));
+                            } else {
+                                local.push((dc_idx, ClusterDeltaKind::Data));
+                            }
+                        }
+                        Ok(local)
+                    }));
+                }
+                let mut merged = Vec::new();
+                for h in handles {
+                    merged.extend(h.join().expect("delta compare worker panicked")?);
+                }
+                Ok(merged)
+            })?
+        };
+
+        if diffs.is_empty() && virtual_size == base_len {
+            return Ok(None);
+        }
+
+        stream_standalone_delta_qcow2_zstd(
+            virtual_size,
+            &diffs,
+            out_dir,
+            layer_seq,
+            opts,
+            |dc_idx, cluster_out| {
+                cluster_out.fill(0);
+                let offset = dc_idx * DELTA_QCOW2_CLUSTER_SIZE;
+                let valid = DELTA_QCOW2_CLUSTER_SIZE.min(virtual_size - offset) as usize;
+                let n = pread_exact_or_eof(&mod_file, offset, &mut cluster_out[..valid])?;
+                if n < valid {
+                    return Err(ImageError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading modified raw cluster",
+                    )));
+                }
+                Ok(())
+            },
+        )
+        .map(Some)
+    }
+}
+
+fn stream_standalone_delta_qcow2_zstd<F>(
+    virtual_size: u64,
+    diffs: &[(u64, ClusterDeltaKind)],
+    out_dir: &Path,
+    layer_seq: u32,
+    opts: &PackOptions,
+    mut fill_data_cluster: F,
+) -> Result<PackedDeltaLayer>
+where
+    F: FnMut(u64, &mut [u8]) -> Result<()>,
+{
+    let cluster_size = DELTA_QCOW2_CLUSTER_SIZE;
+    let l2_entries_per_cluster = cluster_size / 8; // 32768 standard 8-byte L2 entries (8 GiB per L1 slot)
+    let l1_coverage = l2_entries_per_cluster * cluster_size;
+    let l1_size = if virtual_size == 0 {
+        0u32
+    } else {
+        virtual_size.div_ceil(l1_coverage) as u32
+    };
+    let l1_clusters = if l1_size == 0 {
+        1u64
+    } else {
+        (u64::from(l1_size) * 8).div_ceil(cluster_size)
+    };
+
+    let mut active_l1: BTreeMap<usize, Vec<(usize, ClusterDeltaKind)>> = BTreeMap::new();
+    let mut zeroed_clusters = 0u64;
+    let mut data_clusters = 0u64;
+    for &(dc_idx, kind) in diffs {
+        match kind {
+            ClusterDeltaKind::Zeroed => zeroed_clusters += 1,
+            ClusterDeltaKind::Data => data_clusters += 1,
+        }
+        let l1_idx = (dc_idx / l2_entries_per_cluster) as usize;
+        let l2_idx = (dc_idx % l2_entries_per_cluster) as usize;
+        active_l1.entry(l1_idx).or_default().push((l2_idx, kind));
+    }
+
+    let num_l2_clusters = active_l1.len() as u64;
+    let l1_start = 1u64;
+    let l2_start = l1_start + l1_clusters;
+    let reftable_start = l2_start + num_l2_clusters;
+
+    let entries_per_refblock = cluster_size / 2; // 131072 u16 refcounts
+    let entries_per_reftable = cluster_size / 8; // 32768 u64 offsets
+    let mut reftable_clusters = 1u64;
+    let mut refblock_clusters = 1u64;
+    loop {
+        let total = reftable_start + reftable_clusters + refblock_clusters + data_clusters;
+        let need_refblocks = total.div_ceil(entries_per_refblock).max(1);
+        let need_reftable = need_refblocks.div_ceil(entries_per_reftable).max(1);
+        if need_refblocks == refblock_clusters && need_reftable == reftable_clusters {
+            break;
+        }
+        refblock_clusters = need_refblocks;
+        reftable_clusters = need_reftable;
+    }
+
+    let refblock_start = reftable_start + reftable_clusters;
+    let data_start = refblock_start + refblock_clusters;
+    let total_clusters = data_start + data_clusters;
+    let uncompressed_qcow2_size = total_clusters * cluster_size;
+
+    let tmp_path = out_dir.join(format!(
+        ".delta-pack-{}-{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+
+    let write_res = (|| -> Result<(String, u64)> {
+        let out_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        let mut hash_writer = HashingWriter::new(out_file);
+        let mut encoder = zstd::stream::write::Encoder::new(&mut hash_writer, opts.zstd_level)?;
+        let threads = opts.threads.clamp(1, 16);
+        if threads > 1 {
+            let _ = encoder.multithread(threads);
+        }
+
+        // 1. Cluster 0: standalone qcow2 v3 header (no host backing_file path!).
+        let mut header_cluster = vec![0u8; cluster_size as usize];
+        header_cluster[0..4].copy_from_slice(QCOW2_MAGIC);
+        header_cluster[4..8].copy_from_slice(&QCOW2_VERSION_3.to_be_bytes());
+        header_cluster[8..16].copy_from_slice(&0u64.to_be_bytes()); // backing_file_offset = 0
+        header_cluster[16..20].copy_from_slice(&0u32.to_be_bytes()); // backing_file_size = 0
+        header_cluster[20..24].copy_from_slice(&DELTA_QCOW2_CLUSTER_BITS.to_be_bytes());
+        header_cluster[24..32].copy_from_slice(&virtual_size.to_be_bytes());
+        header_cluster[32..36].copy_from_slice(&0u32.to_be_bytes()); // crypt_method = none
+        header_cluster[36..40].copy_from_slice(&l1_size.to_be_bytes());
+        header_cluster[40..48].copy_from_slice(&(l1_start * cluster_size).to_be_bytes());
+        header_cluster[48..56].copy_from_slice(&(reftable_start * cluster_size).to_be_bytes());
+        header_cluster[56..60].copy_from_slice(&(reftable_clusters as u32).to_be_bytes());
+        header_cluster[60..64].copy_from_slice(&0u32.to_be_bytes()); // nb_snapshots = 0
+        header_cluster[64..72].copy_from_slice(&0u64.to_be_bytes()); // snapshots_offset = 0
+        header_cluster[72..80].copy_from_slice(&0u64.to_be_bytes()); // incompatible_features = 0
+        header_cluster[80..88].copy_from_slice(&0u64.to_be_bytes()); // compatible_features = 0
+        header_cluster[88..96].copy_from_slice(&0u64.to_be_bytes()); // autoclear_features = 0
+        header_cluster[96..100].copy_from_slice(&QCOW2_REFCOUNT_ORDER_16BIT.to_be_bytes());
+        header_cluster[100..104].copy_from_slice(&QCOW2_HEADER_LEN_V3.to_be_bytes());
+        encoder.write_all(&header_cluster)?;
+
+        // 2. L1 table clusters.
+        let mut l1_buf = vec![0u8; (l1_clusters * cluster_size) as usize];
+        for (slot_ord, (&l1_idx, _)) in active_l1.iter().enumerate() {
+            let l2_cluster = l2_start + (slot_ord as u64);
+            let l1_entry = QCOW2_OFLAG_COPIED | (l2_cluster * cluster_size);
+            let off = l1_idx * 8;
+            l1_buf[off..off + 8].copy_from_slice(&l1_entry.to_be_bytes());
+        }
+        encoder.write_all(&l1_buf)?;
+        drop(l1_buf);
+
+        // 3. Active L2 table clusters.
+        let mut l2_buf = vec![0u8; cluster_size as usize];
+        let mut next_data_cluster = data_start;
+        for entries in active_l1.values() {
+            l2_buf.fill(0);
+            for &(l2_idx, kind) in entries {
+                let l2_entry = match kind {
+                    ClusterDeltaKind::Zeroed => QCOW2_OFLAG_ZERO,
+                    ClusterDeltaKind::Data => {
+                        let c = next_data_cluster;
+                        next_data_cluster += 1;
+                        QCOW2_OFLAG_COPIED | (c * cluster_size)
+                    }
+                };
+                let off = l2_idx * 8;
+                l2_buf[off..off + 8].copy_from_slice(&l2_entry.to_be_bytes());
+            }
+            encoder.write_all(&l2_buf)?;
+        }
+        debug_assert_eq!(next_data_cluster, total_clusters);
+
+        // 4. Refcount table clusters.
+        let mut reftable_buf = vec![0u8; (reftable_clusters * cluster_size) as usize];
+        for rb_idx in 0..refblock_clusters {
+            let rb_off = (refblock_start + rb_idx) * cluster_size;
+            let off = (rb_idx as usize) * 8;
+            reftable_buf[off..off + 8].copy_from_slice(&rb_off.to_be_bytes());
+        }
+        encoder.write_all(&reftable_buf)?;
+        drop(reftable_buf);
+
+        // 5. Refcount block clusters (mark 0..total_clusters as refcount = 1).
+        let mut remaining_refs = total_clusters;
+        let mut refblock_buf = vec![0u8; cluster_size as usize];
+        for _ in 0..refblock_clusters {
+            refblock_buf.fill(0);
+            let count = remaining_refs.min(entries_per_refblock) as usize;
+            for i in 0..count {
+                refblock_buf[i * 2..i * 2 + 2].copy_from_slice(&1u16.to_be_bytes());
+            }
+            remaining_refs = remaining_refs.saturating_sub(count as u64);
+            encoder.write_all(&refblock_buf)?;
+        }
+
+        // 6. Data clusters in ascending guest cluster order.
+        let mut data_buf = vec![0u8; cluster_size as usize];
+        for &(dc_idx, kind) in diffs {
+            if kind == ClusterDeltaKind::Data {
+                fill_data_cluster(dc_idx, &mut data_buf)?;
+                encoder.write_all(&data_buf)?;
+            }
+        }
+
+        encoder.finish()?;
+        Ok(hash_writer.finalize()?)
+    })();
+
+    let (digest, compressed_size) = match write_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    let hex_part = digest
+        .split_once(':')
+        .map(|(_, h)| h)
+        .unwrap_or(digest.as_str());
+    let final_path = out_dir.join(hex_part);
+    if final_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    } else if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    Ok(PackedDeltaLayer {
+        seq: layer_seq,
+        disk_virtual_size: virtual_size,
+        changed_clusters: zeroed_clusters + data_clusters,
+        zeroed_clusters,
+        data_clusters,
+        uncompressed_qcow2_size,
+        compressed_size,
+        digest,
+        blob_path: final_path,
+    })
+}
+
+/// Pure-Rust `qcow2+zstd` delta merger: clones `base_raw` via OS CoW Reflink (falling back to
+/// sparse hole-preserving copy), decompresses `delta_zstd_path`, and applies every allocated or
+/// zeroed cluster/subcluster directly onto `output_raw` via positional `pwrite` / hole-punching
+/// with **zero dependency on external `qemu-img`**.
+pub fn apply_qcow2_delta_to_raw(
+    base_raw: &Path,
+    delta_zstd_path: &Path,
+    output_raw: &Path,
+    seal_readonly: bool,
+) -> Result<()> {
+    let parent = output_raw
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let token = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
+    let tmp_qcow2 = parent.join(format!(".delta-{token}.qcow2"));
+    let tmp_raw = parent.join(format!(".merged-{token}.raw.tmp"));
+
+    let outcome = (|| -> Result<()> {
+        {
+            let input = File::open(delta_zstd_path)?;
+            let mut decoder = zstd::stream::read::Decoder::new(input)?;
+            let mut out = File::create(&tmp_qcow2)?;
+            io::copy(&mut decoder, &mut out)?;
+            out.flush()?;
+        }
+
+        clone_raw_cow_or_sparse(base_raw, &tmp_raw)?;
+        let target_file = OpenOptions::new().read(true).write(true).open(&tmp_raw)?;
+        let reader = Qcow2Reader::open(&tmp_qcow2)?;
+        reader.apply_in_place(&target_file)?;
+        target_file.sync_all()?;
+        drop(target_file);
+
+        if seal_readonly {
+            seal_file_readonly(&tmp_raw)?;
+        }
+        if output_raw.exists() {
+            let _ = make_file_writable(output_raw);
+        }
+        fs::rename(&tmp_raw, output_raw)?;
+        Ok(())
+    })();
+
+    let _ = fs::remove_file(&tmp_qcow2);
+    if outcome.is_err() {
+        let _ = make_file_writable(&tmp_raw);
+        let _ = fs::remove_file(&tmp_raw);
+    }
+    outcome
+}
+
+/// Alias of [`apply_qcow2_delta_to_raw`] matching symmetric `pack_delta_qcow2_zstd` /
+/// `apply_delta_qcow2_zstd` naming.
+pub fn apply_delta_qcow2_zstd(
+    base_raw: &Path,
+    delta_zstd_path: &Path,
+    output_raw: &Path,
+    seal_readonly: bool,
+) -> Result<()> {
+    apply_qcow2_delta_to_raw(base_raw, delta_zstd_path, output_raw, seal_readonly)
+}

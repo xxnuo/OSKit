@@ -91,6 +91,25 @@ pub struct NetConfig {
     pub mtu: Option<u32>,
 }
 
+/// Tier 2 cross-architecture rootfs specification mounted inside a native Linux micro-VM
+/// with `binfmt_misc` (`F` / fix_binary) userspace translation and `chroot` scoping.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Tier2RootfsSpec {
+    /// Target guest architecture (e.g. `"aarch64"`/`"arm64"` or `"x86_64"`/`"amd64"`).
+    pub guest_arch: String,
+    /// Block device serial identifying the cross-architecture rootfs disk.
+    pub disk_serial: String,
+    /// Optional path to the static userspace translator binary inside the micro-VM.
+    #[serde(default)]
+    pub translator_bin: Option<String>,
+    /// Optional filesystem type hint (probes ext4/xfs/btrfs when omitted).
+    #[serde(default)]
+    pub fs_type: Option<String>,
+    /// Whether to mount the cross-architecture rootfs read-only.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 /// First-frame instance reconfiguration payload sent after SharedRam snapshot restore.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InitInstanceRequest {
@@ -107,6 +126,10 @@ pub struct InitInstanceRequest {
     pub env: Vec<(String, String)>,
     #[serde(default)]
     pub unix_time_ns: Option<u64>,
+    #[serde(default)]
+    pub root_disk_resize: bool,
+    #[serde(default)]
+    pub tier2_rootfs: Option<Tier2RootfsSpec>,
 }
 
 impl Default for InitInstanceRequest {
@@ -119,6 +142,8 @@ impl Default for InitInstanceRequest {
             bind_mounts: Vec::new(),
             env: Vec::new(),
             unix_time_ns: None,
+            root_disk_resize: false,
+            tier2_rootfs: None,
         }
     }
 }
@@ -129,6 +154,10 @@ pub struct InitInstanceResponse {
     pub hostname_set: bool,
     pub network_configured: bool,
     pub clock_set: bool,
+    #[serde(default)]
+    pub root_disk_resized: bool,
+    #[serde(default)]
+    pub tier2_ready: bool,
     #[serde(default)]
     pub mounted: Vec<String>,
     #[serde(default)]
@@ -408,10 +437,39 @@ mod tests {
             }],
             env: vec![("CI".into(), "true".into())],
             unix_time_ns: Some(1_760_000_000_000_000_000),
+            root_disk_resize: true,
+            tier2_rootfs: Some(Tier2RootfsSpec {
+                guest_arch: "aarch64".into(),
+                disk_serial: "OSKIT-TIER2-ROOT".into(),
+                translator_bin: Some("/usr/bin/qemu-aarch64-static".into()),
+                fs_type: Some("ext4".into()),
+                read_only: false,
+            }),
         };
         assert_eq!(
             decode_json::<InitInstanceRequest>(&encode_json(&init).unwrap()).unwrap(),
             init
+        );
+
+        let legacy_init_json = r#"{"entropy_seed":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]}"#;
+        let legacy_init: InitInstanceRequest = decode_json(legacy_init_json.as_bytes()).unwrap();
+        assert!(!legacy_init.root_disk_resize);
+        assert!(legacy_init.tier2_rootfs.is_none());
+
+        let init_resp = InitInstanceResponse {
+            entropy_injected: true,
+            hostname_set: true,
+            network_configured: true,
+            clock_set: true,
+            root_disk_resized: true,
+            tier2_ready: true,
+            mounted: vec!["/dev/vdb -> /cache".into()],
+            bind_mounted: vec!["/work".into()],
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            decode_json::<InitInstanceResponse>(&encode_json(&init_resp).unwrap()).unwrap(),
+            init_resp
         );
 
         let exec = ExecStartRequest {

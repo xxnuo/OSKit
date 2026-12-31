@@ -366,13 +366,31 @@ pub fn serve_connection(
                                 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                                 let _ = &rpc;
                             }
+                            if let Some(ref tier2_spec) = req.tier2_rootfs {
+                                resp.tier2_ready = platform::setup_tier2_rootfs(
+                                    tier2_spec,
+                                    &req.mounts,
+                                    &req.bind_mounts,
+                                    req.root_disk_resize,
+                                    &mut resp.root_disk_resized,
+                                    &mut resp.warnings,
+                                );
+                            }
                             let _ = w.send_json_response(Opcode::InitInstance, stream_id, &resp);
                         });
                 }
                 Err(e) => writer.send_error(Opcode::InitInstance, hdr.stream_id, 22, e.to_string()),
             },
             Opcode::ExecStart => {
-                handle_exec_start(hdr.stream_id, &payload, &state, &writer, &sessions);
+                let st = Arc::clone(&state);
+                let w = Arc::clone(&writer);
+                let sess = Arc::clone(&sessions);
+                let stream_id = hdr.stream_id;
+                let _ = thread::Builder::new()
+                    .name("oskit-exec".into())
+                    .spawn(move || {
+                        handle_exec_start(stream_id, &payload, &st, &w, &sess);
+                    });
             }
             Opcode::Stdin => {
                 let maybe_tx = sessions.lock().ok().and_then(|map| match map.get(&hdr.stream_id) {
@@ -456,28 +474,22 @@ pub fn serve_connection(
                 handle_archive_get(hdr.stream_id, &payload, &writer);
             }
             Opcode::SyncFs => {
+                let w = Arc::clone(&writer);
+                let stream_id = hdr.stream_id;
                 #[cfg(windows)]
-                {
-                    let w = Arc::clone(&writer);
-                    let mounts_slot = Arc::clone(&active_win_mounts);
-                    let stream_id = hdr.stream_id;
-                    let _ = thread::Builder::new()
-                        .name("oskit-sync".into())
-                        .spawn(move || {
-                            if let Ok(guard) = mounts_slot.lock() {
-                                for m in guard.iter() {
-                                    m.flush_now();
-                                }
+                let mounts_slot = Arc::clone(&active_win_mounts);
+                let _ = thread::Builder::new()
+                    .name("oskit-sync".into())
+                    .spawn(move || {
+                        #[cfg(windows)]
+                        if let Ok(guard) = mounts_slot.lock() {
+                            for m in guard.iter() {
+                                m.flush_now();
                             }
-                            let resp = platform::sync_fs();
-                            let _ = w.send_json_response(Opcode::SyncFs, stream_id, &resp);
-                        });
-                }
-                #[cfg(not(windows))]
-                {
-                    let resp = platform::sync_fs();
-                    writer.send_json_response(Opcode::SyncFs, hdr.stream_id, &resp)?;
-                }
+                        }
+                        let resp = platform::sync_fs();
+                        let _ = w.send_json_response(Opcode::SyncFs, stream_id, &resp);
+                    });
             }
             Opcode::TrimFs => match if payload.is_empty() {
                 Ok(TrimFsRequest::default())
@@ -491,28 +503,22 @@ pub fn serve_connection(
                 Err(e) => writer.send_error(Opcode::TrimFs, hdr.stream_id, 22, e.to_string()),
             },
             Opcode::PrepareSnapshot => {
+                let w = Arc::clone(&writer);
+                let stream_id = hdr.stream_id;
                 #[cfg(windows)]
-                {
-                    let w = Arc::clone(&writer);
-                    let mounts_slot = Arc::clone(&active_win_mounts);
-                    let stream_id = hdr.stream_id;
-                    let _ = thread::Builder::new()
-                        .name("oskit-prepsnap".into())
-                        .spawn(move || {
-                            if let Ok(guard) = mounts_slot.lock() {
-                                for m in guard.iter() {
-                                    m.flush_now();
-                                }
+                let mounts_slot = Arc::clone(&active_win_mounts);
+                let _ = thread::Builder::new()
+                    .name("oskit-prepsnap".into())
+                    .spawn(move || {
+                        #[cfg(windows)]
+                        if let Ok(guard) = mounts_slot.lock() {
+                            for m in guard.iter() {
+                                m.flush_now();
                             }
-                            let resp = platform::prepare_snapshot();
-                            let _ = w.send_json_response(Opcode::PrepareSnapshot, stream_id, &resp);
-                        });
-                }
-                #[cfg(not(windows))]
-                {
-                    let resp = platform::prepare_snapshot();
-                    writer.send_json_response(Opcode::PrepareSnapshot, hdr.stream_id, &resp)?;
-                }
+                        }
+                        let resp = platform::prepare_snapshot();
+                        let _ = w.send_json_response(Opcode::PrepareSnapshot, stream_id, &resp);
+                    });
             }
             Opcode::Shutdown => {
                 let req = if payload.is_empty() {
@@ -767,19 +773,18 @@ fn handle_archive_put_begin(
             return;
         }
     };
-    let target = Path::new(&req.path);
-    if let Err(e) = fs::create_dir_all(target) {
+    let target_buf = platform::map_guest_path(&req.path);
+    if let Err(e) = fs::create_dir_all(&target_buf) {
         writer.send_error(
             Opcode::ArchivePutBegin,
             stream_id,
             e.raw_os_error().unwrap_or(5),
-            format!("failed to create destination {}: {e}", target.display()),
+            format!("failed to create destination {}: {e}", target_buf.display()),
         );
         return;
     }
 
     let (tx, rx) = mpsc::sync_channel::<ArchiveMsg>(128);
-    let target_buf = target.to_path_buf();
     let w = Arc::clone(writer);
     let compression = req.compression;
     let worker = thread::spawn(move || -> Result<ArchivePutEndResponse, String> {
@@ -931,15 +936,15 @@ fn handle_archive_get(stream_id: u64, payload: &[u8], writer: &Arc<FrameWriter>)
             return;
         }
     };
-    let path = Path::new(&req.path);
-    let meta = match fs::symlink_metadata(path) {
+    let path_buf = platform::map_guest_path(&req.path);
+    let meta = match fs::symlink_metadata(&path_buf) {
         Ok(m) => m,
         Err(e) => {
             writer.send_error(
                 Opcode::ArchiveGet,
                 stream_id,
                 e.raw_os_error().unwrap_or(2),
-                format!("cannot access {}: {e}", path.display()),
+                format!("cannot access {}: {e}", path_buf.display()),
             );
             return;
         }
@@ -951,7 +956,6 @@ fn handle_archive_get(stream_id: u64, payload: &[u8], writer: &Arc<FrameWriter>)
         return;
     }
 
-    let path_buf = path.to_path_buf();
     let is_dir = meta.is_dir();
     let compression = req.compression;
     let w = Arc::clone(writer);

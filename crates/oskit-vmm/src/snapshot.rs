@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oskit_net::NetBackendAttachment;
-use oskit_proto::{GuestBindMountSpec, InitInstanceRequest, MountSpec, NetConfig};
+use oskit_proto::{GuestBindMountSpec, InitInstanceRequest, MountSpec, NetConfig, Tier2RootfsSpec};
 use oskit_store::{
     DiskAttachment, HostFsServer, OverlayStrategy, ROOT_DISK_SERIAL, RootDiskManager,
     RootDiskPrepareOpts, VhostUserFsDescriptor, allocated_bytes, create_sparse_raw,
@@ -303,7 +303,10 @@ pub struct RestoreSnapshotRequest {
     pub instance_dir: PathBuf,
     pub ephemeral: bool,
     pub base_raw_disk: Option<PathBuf>,
+    pub root_disk_instance_dir: Option<PathBuf>,
     pub root_disk_size_bytes: Option<u64>,
+    pub root_disk_resize: bool,
+    pub tier2_rootfs: Option<Tier2RootfsSpec>,
     pub overlay_strategy: OverlayStrategy,
     pub volumes: Vec<AttachedVolumeSpec>,
     pub bind_mounts: Vec<GuestBindMountSpec>,
@@ -704,13 +707,17 @@ impl SnapshotManager {
 
         // Step 1: 0ms Reflink (or 256K qcow2) clone of instance writable root disk.
         let t_clone = Instant::now();
+        let root_disk_dir = req
+            .root_disk_instance_dir
+            .as_ref()
+            .unwrap_or(&req.instance_dir);
         let root_disk = if let Some(ref base_raw) = req.base_raw_disk {
             let target_sz = req
                 .root_disk_size_bytes
                 .unwrap_or(meta.root_disk_size_bytes);
             let mut attachment = self.root_disk_mgr.prepare_root_disk(&RootDiskPrepareOpts {
                 base_raw: base_raw.clone(),
-                instance_dir: req.instance_dir.clone(),
+                instance_dir: root_disk_dir.clone(),
                 target_size_bytes: Some(target_sz),
                 vcpus: req.key.cpus,
                 ephemeral: req.ephemeral,
@@ -885,6 +892,23 @@ impl SnapshotManager {
                 };
 
                 qmp.cont().await?;
+                if req.root_disk_resize
+                    && let Some(ref root) = root_disk
+                    && root.virtual_size_bytes > 0
+                {
+                    let _ = qmp.notify_slot_resize(0, root.virtual_size_bytes).await;
+                }
+                for (idx, vol) in req.volumes.iter().enumerate() {
+                    if vol.attachment.virtual_size_bytes > 0 {
+                        let _ = qmp
+                            .notify_slot_resize(idx + 1, vol.attachment.virtual_size_bytes)
+                            .await;
+                    }
+                }
+                if req.root_disk_resize || !req.volumes.is_empty() {
+                    // Give guest kernel VirtIO config IRQ handler a few milliseconds to refresh `/sys/block/vd*/size`.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
 
                 // Step 5: Immediate `OP_INIT_INSTANCE` (fresh 32B entropy, hostname, net, L2 mounts, clock).
                 let t_agent = Instant::now();
@@ -965,6 +989,11 @@ impl SnapshotManager {
                         }
                     }
 
+                    let effective_resize = req.root_disk_resize
+                        || (meta.root_disk_size_bytes > 0
+                            && req
+                                .root_disk_size_bytes
+                                .is_some_and(|sz| sz > meta.root_disk_size_bytes));
                     let init_req = InitInstanceRequest {
                         entropy_seed: generate_entropy_seed(),
                         hostname: req.hostname.clone().or_else(|| Some(req.vm_id.clone())),
@@ -973,10 +1002,18 @@ impl SnapshotManager {
                         bind_mounts: req.bind_mounts.clone(),
                         env: req.env.clone(),
                         unix_time_ns: Some(now_unix_nanos()),
+                        root_disk_resize: effective_resize,
+                        tier2_rootfs: req.tier2_rootfs.clone(),
                     };
                     let init_resp = client.init_instance(&init_req).await?;
                     if !init_resp.warnings.is_empty() {
                         warn!(vm_id = %req.vm_id, warnings = ?init_resp.warnings, "OP_INIT_INSTANCE warnings");
+                    }
+                    if req.tier2_rootfs.is_some() && !init_resp.tier2_ready {
+                        return Err(VmmError::Backend(format!(
+                            "Tier 2 rootfs setup failed inside micro-VM: {:?}",
+                            init_resp.warnings
+                        )));
                     }
                     Some(client)
                 } else {

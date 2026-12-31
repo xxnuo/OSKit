@@ -4,12 +4,9 @@ Date: Mon, 28 Dec 2026 21:58:32 +0800
 Subject: [PATCH] io/channel-file: enable binary file: migration channels on
  Windows
 
----
- io/channel-file.c | 68 ++++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 65 insertions(+), 3 deletions(-)
 
 diff --git a/io/channel-file.c b/io/channel-file.c
-index 2487ada..97e12ad 100644
+index 2487adaea2ad7108310b94910153a4ffbf6eb094..97e12ad5abfed1bc6edef6593e893db7c7ae832b 100644
 --- a/io/channel-file.c
 +++ b/io/channel-file.c
 @@ -74,6 +74,9 @@ qio_channel_file_new_path(const char *path,

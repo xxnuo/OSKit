@@ -1005,12 +1005,46 @@ pub struct ReclaimResponse {
 pub struct RegistryConfig {
     pub insecure_registries: Vec<String>,
     pub mirrors: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub registry_mirrors: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Request body for `POST /oskit/v1/registry/insecure`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryInsecureRequest {
     pub host_port: String,
+}
+
+/// Request body for `POST /oskit/v1/registry/mirrors`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryMirrorAddRequest {
+    pub upstream: String,
+    pub mirror: String,
+}
+
+/// Request body for `DELETE /oskit/v1/registry/mirrors`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryMirrorRemoveRequest {
+    pub upstream: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
+}
+
+/// Request body for `POST /oskit/v1/images/manifest-create`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManifestCreateRequest {
+    pub target: String,
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub amend: bool,
+}
+
+/// Response from `POST /oskit/v1/images/manifest-create`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestCreateResponse {
+    pub name: String,
+    pub digest: String,
+    pub manifests: Vec<ManifestMemberInfo>,
 }
 
 /// Response from `GET /oskit/v1/doctor`.

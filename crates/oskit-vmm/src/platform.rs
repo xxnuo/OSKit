@@ -60,6 +60,48 @@ pub enum ExecutionTier {
     Tier3FullSystem,
 }
 
+/// User-configurable execution tier selection policy (`--tier auto|1|2|3` or `io.oskit.tier`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TierPolicy {
+    #[default]
+    Auto,
+    Tier1,
+    Tier2,
+    Tier3,
+}
+
+impl TierPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tier1 => "1",
+            Self::Tier2 => "2",
+            Self::Tier3 => "3",
+        }
+    }
+}
+
+impl fmt::Display for TierPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TierPolicy {
+    type Err = PlatformError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "1" | "tier1" | "tier-1" | "tier_1" | "native" => Ok(Self::Tier1),
+            "2" | "tier2" | "tier-2" | "tier_2" | "microvm" | "userspace" => Ok(Self::Tier2),
+            "3" | "tier3" | "tier-3" | "tier_3" | "full" | "tcg" | "mttcg" => Ok(Self::Tier3),
+            _ => Err(PlatformError::InvalidTierPolicy(s.to_string())),
+        }
+    }
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PlatformError {
     #[error("unsupported host OS/architecture combination: {os}/{arch}")]
@@ -67,6 +109,17 @@ pub enum PlatformError {
 
     #[error("unrecognized platform specifier '{0}'")]
     ParsePlatform(String),
+
+    #[error("unrecognized execution tier policy '{0}' (expected auto, 1, 2, or 3)")]
+    InvalidTierPolicy(String),
+
+    #[error("execution tier '{tier}' is unsupported for host {host} running guest {guest}: {reason}")]
+    TierUnsupported {
+        host: HostPlatform,
+        guest: GuestPlatform,
+        tier: TierPolicy,
+        reason: String,
+    },
 
     #[error(
         "guest platform {guest} requires Apple Silicon host (darwin-arm64) Virtualization.framework (current host: {host}); pull or run '{fallback}' instead, or enable MacosArm64Policy::FallbackToMacosAmd64"
@@ -428,6 +481,8 @@ pub struct AccelPlan {
     pub backend: AccelBackend,
     pub cpu_arg: String,
     pub fallback_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_override: Option<ExecutionTier>,
 }
 
 impl AccelPlan {
@@ -453,6 +508,7 @@ impl AccelPlan {
                             backend: AccelBackend::AppleVz,
                             cpu_arg: "apple-silicon-vz".to_string(),
                             fallback_note: None,
+                            tier_override: None,
                         });
                     }
                     return Err(PlatformError::MacosArm64RequiresAppleSilicon {
@@ -470,6 +526,7 @@ impl AccelPlan {
                             backend: AccelBackend::AppleVz,
                             cpu_arg: "apple-silicon-vz".to_string(),
                             fallback_note: None,
+                            tier_override: None,
                         });
                     }
                     (
@@ -489,6 +546,7 @@ impl AccelPlan {
                             backend: AccelBackend::Rootstock,
                             cpu_arg: "max".to_string(),
                             fallback_note: None,
+                            tier_override: None,
                         });
                     }
                     (guest, None)
@@ -519,7 +577,105 @@ impl AccelPlan {
             backend,
             cpu_arg,
             fallback_note,
+            tier_override: None,
         })
+    }
+
+    /// Resolves the 3-tier execution plan (`Tier1Native`, `Tier2UserspaceMicroVm`, or `Tier3FullSystem`)
+    /// taking into account explicit `tier_policy` and whether the workload requires a full guest kernel.
+    pub fn resolve_with_tier(
+        host: HostPlatform,
+        guest: GuestPlatform,
+        macos_policy: MacosArm64Policy,
+        tier_policy: TierPolicy,
+        requires_full_kernel: bool,
+    ) -> Result<Self, PlatformError> {
+        match tier_policy {
+            TierPolicy::Tier1 => {
+                let plan = Self::resolve_with_policy(host, guest, macos_policy)?;
+                if !plan.backend.is_native() {
+                    return Err(PlatformError::TierUnsupported {
+                        host,
+                        guest,
+                        tier: TierPolicy::Tier1,
+                        reason: "Tier 1 native hardware virtualization requires matching host and guest CPU architectures".to_string(),
+                    });
+                }
+                Ok(plan)
+            }
+            TierPolicy::Tier2 => {
+                if guest.os() != GuestOs::Linux {
+                    return Err(PlatformError::TierUnsupported {
+                        host,
+                        guest,
+                        tier: TierPolicy::Tier2,
+                        reason: "Tier 2 userspace translation micro-VM only supports Linux guests"
+                            .to_string(),
+                    });
+                }
+                if host.arch() == guest.arch() {
+                    return Err(PlatformError::TierUnsupported {
+                        host,
+                        guest,
+                        tier: TierPolicy::Tier2,
+                        reason: "host and guest share the same CPU architecture; use Tier 1 native virtualization".to_string(),
+                    });
+                }
+                Ok(Self::build_tier2_microvm_plan(host, guest))
+            }
+            TierPolicy::Tier3 => {
+                let plan = Self::resolve_with_policy(host, guest, macos_policy)?;
+                if !plan.backend.is_native() {
+                    return Ok(plan);
+                }
+                // Explicit `--tier 3` on a same-architecture guest forces software MTTCG.
+                let backend = AccelBackend::Mttcg {
+                    tb_size_mib: DEFAULT_MTTCG_TB_SIZE_MIB,
+                };
+                let effective_guest = plan.effective_guest;
+                let cpu_arg = build_cpu_arg(backend, effective_guest);
+                Ok(Self {
+                    host,
+                    requested_guest: guest,
+                    effective_guest,
+                    backend,
+                    cpu_arg,
+                    fallback_note: plan.fallback_note,
+                    tier_override: Some(ExecutionTier::Tier3FullSystem),
+                })
+            }
+            TierPolicy::Auto => {
+                if guest.os() == GuestOs::Linux
+                    && host.arch() != guest.arch()
+                    && !requires_full_kernel
+                {
+                    return Ok(Self::build_tier2_microvm_plan(host, guest));
+                }
+                Self::resolve_with_policy(host, guest, macos_policy)
+            }
+        }
+    }
+
+    fn build_tier2_microvm_plan(host: HostPlatform, requested_guest: GuestPlatform) -> Self {
+        let effective_guest = match host.arch() {
+            Arch::Amd64 => GuestPlatform::LinuxAmd64,
+            Arch::Arm64 => GuestPlatform::LinuxArm64,
+        };
+        let backend = match host.os() {
+            HostOs::Linux => AccelBackend::Kvm,
+            HostOs::Windows => AccelBackend::Whpx { migration_on: true },
+            HostOs::Darwin => AccelBackend::Hvf,
+        };
+        let cpu_arg = build_cpu_arg(backend, effective_guest);
+        Self {
+            host,
+            requested_guest,
+            effective_guest,
+            backend,
+            cpu_arg,
+            fallback_note: None,
+            tier_override: Some(ExecutionTier::Tier2UserspaceMicroVm),
+        }
     }
 
     pub const fn is_native(&self) -> bool {
@@ -531,6 +687,9 @@ impl AccelPlan {
     }
 
     pub const fn execution_tier(&self) -> ExecutionTier {
+        if let Some(tier) = self.tier_override {
+            return tier;
+        }
         match self.backend {
             AccelBackend::Kvm
             | AccelBackend::Whpx { .. }

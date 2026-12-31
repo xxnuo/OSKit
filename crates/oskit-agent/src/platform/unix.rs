@@ -5,27 +5,36 @@ use std::fs::{self, File};
 #[cfg(target_os = "linux")]
 use std::fs::OpenOptions;
 use std::io::{self, Read};
+#[cfg(any(target_os = "linux", test))]
+use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 
 #[cfg(target_os = "linux")]
 use oskit_proto::CAP_TRIM;
 use oskit_proto::{
-    ExecStartRequest, HelloResponse, InitInstanceRequest, InitInstanceResponse, MountSpec,
-    NetConfig, PrepareSnapshotResponse, SyncFsResponse, TrimFsRequest, TrimFsResponse,
-    CAP_ARCHIVE, CAP_OSKIT_FS, CAP_PTY, CAP_SIGNAL_PGID, CAP_SNAPSHOT_INIT, PROTOCOL_VERSION,
+    ExecStartRequest, GuestBindMountSpec, HelloResponse, InitInstanceRequest, InitInstanceResponse,
+    MountSpec, NetConfig, PrepareSnapshotResponse, SyncFsResponse, Tier2RootfsSpec, TrimFsRequest,
+    TrimFsResponse, CAP_ARCHIVE, CAP_OSKIT_FS, CAP_PTY, CAP_SIGNAL_PGID, CAP_SNAPSHOT_INIT,
+    PROTOCOL_VERSION,
 };
 
 use super::{ProcessWaiter, PtyControl, SignalControl, SpawnedProcess};
+
+#[cfg(any(target_os = "linux", test))]
+pub const TIER2_CHROOT_DIR: &str = "/mnt/tier2-root";
+
+#[cfg(target_os = "linux")]
+static TIER2_CHROOT: RwLock<Option<String>> = RwLock::new(None);
 
 #[cfg(target_os = "linux")]
 struct Pid1ReaperState {
@@ -228,7 +237,12 @@ pub(super) fn impl_init_instance(req: &InitInstanceRequest) -> InitInstanceRespo
         resp.network_configured = configure_network(net, &mut resp.warnings);
     }
 
-    // 5. Dynamic block device mounts
+    // 5. Online root disk resize (when requested and not overridden by Tier 2 rootfs)
+    if req.root_disk_resize && req.tier2_rootfs.is_none() {
+        resp.root_disk_resized = resize_root_disk(&mut resp.warnings);
+    }
+
+    // 6. Dynamic block device mounts
     for m in &req.mounts {
         match mount_volume(m) {
             Ok(dev) => resp.mounted.push(format!("{dev} -> {}", m.target)),
@@ -237,6 +251,1046 @@ pub(super) fn impl_init_instance(req: &InitInstanceRequest) -> InitInstanceRespo
     }
 
     resp
+}
+
+// ============================================================================
+// Online Root Disk Resize (Linux GPT/MBR + resize2fs, macOS APFS)
+// ============================================================================
+
+#[cfg(any(target_os = "linux", test))]
+fn split_linux_partition_device(dev: &str) -> Option<(String, u32)> {
+    let trimmed = dev.trim();
+    if !trimmed.starts_with("/dev/") {
+        return None;
+    }
+    let name = &trimmed[5..];
+    if name.is_empty() {
+        return None;
+    }
+    // nvme0n1p1, mmcblk0p2, loop0p1, nbd0p1
+    for prefix in ["nvme", "mmcblk", "loop", "nbd"] {
+        if name.starts_with(prefix) {
+            if let Some((base, pnum)) = name.rsplit_once('p')
+                && !base.is_empty()
+                && base.bytes().last().is_some_and(|b| b.is_ascii_digit())
+                && !pnum.is_empty()
+                && pnum.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(num) = pnum.parse::<u32>()
+                && num > 0
+            {
+                return Some((format!("/dev/{base}"), num));
+            }
+            return None;
+        }
+    }
+    // vda1, sda2, xvda1, hda1
+    let digit_start = name
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if digit_start > 0 && digit_start < name.len() {
+        let base = &name[..digit_start];
+        let pnum = &name[digit_start..];
+        if let Ok(num) = pnum.parse::<u32>()
+            && num > 0
+        {
+            return Some((format!("/dev/{base}"), num));
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ieee_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn grow_gpt_or_mbr_partition_in_stream<F: Read + Write + Seek>(
+    stream: &mut F,
+    disk_bytes: u64,
+    sector_size: u64,
+    part_num: u32,
+) -> Result<Option<(u64, u64)>, String> {
+    if part_num == 0 || sector_size < 512 || !sector_size.is_power_of_two() {
+        return Err(format!(
+            "invalid partition parameters (part_num={part_num}, sector_size={sector_size})"
+        ));
+    }
+    let total_sectors = disk_bytes / sector_size;
+    if total_sectors < 68 {
+        return Err(format!("disk too small for partition table ({disk_bytes} bytes)"));
+    }
+
+    let sec = sector_size as usize;
+    let mut lba0_and_1 = vec![0u8; sec * 2];
+    stream
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek LBA 0 failed: {e}"))?;
+    stream
+        .read_exact(&mut lba0_and_1)
+        .map_err(|e| format!("read LBA 0..1 failed: {e}"))?;
+
+    // Check GPT signature ("EFI PART") at LBA 1
+    if &lba0_and_1[sec..sec + 8] == b"EFI PART" {
+        let mut hdr = lba0_and_1[sec..sec * 2].to_vec();
+        let hdr_size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+        if hdr_size < 92 || hdr_size > sec {
+            return Err(format!("invalid GPT header size: {hdr_size}"));
+        }
+        let first_usable = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
+        let old_last_usable = u64::from_le_bytes(hdr[48..56].try_into().unwrap());
+        let entry_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+        let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap()) as usize;
+        let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
+
+        if num_entries == 0 || entry_size < 128 || entry_size > 1024 {
+            return Err(format!(
+                "unsupported GPT entry layout ({num_entries} x {entry_size})"
+            ));
+        }
+        let idx = (part_num - 1) as usize;
+        if idx >= num_entries {
+            return Err(format!(
+                "partition {part_num} exceeds GPT entry count {num_entries}"
+            ));
+        }
+
+        let entries_bytes_len = num_entries
+            .checked_mul(entry_size)
+            .ok_or_else(|| "GPT entries size overflow".to_string())?;
+        let entry_sectors = (entries_bytes_len as u64).div_ceil(sector_size);
+        let new_alt_lba = total_sectors - 1;
+        let new_backup_entries_lba = new_alt_lba
+            .checked_sub(entry_sectors)
+            .ok_or_else(|| "disk too small for backup GPT".to_string())?;
+        let new_last_usable = new_backup_entries_lba
+            .checked_sub(1)
+            .ok_or_else(|| "disk too small for GPT usable area".to_string())?;
+        if new_last_usable < first_usable {
+            return Err("invalid GPT usable LBA range".into());
+        }
+
+        let mut entries_buf = vec![0u8; entries_bytes_len];
+        stream
+            .seek(SeekFrom::Start(entry_lba * sector_size))
+            .map_err(|e| format!("seek GPT entries failed: {e}"))?;
+        stream
+            .read_exact(&mut entries_buf)
+            .map_err(|e| format!("read GPT entries failed: {e}"))?;
+
+        let target_off = idx * entry_size;
+        let target_type = &entries_buf[target_off..target_off + 16];
+        if target_type.iter().all(|&b| b == 0) {
+            return Err(format!("GPT partition {part_num} is empty"));
+        }
+        let part_start = u64::from_le_bytes(
+            entries_buf[target_off + 32..target_off + 40]
+                .try_into()
+                .unwrap(),
+        );
+        let part_end = u64::from_le_bytes(
+            entries_buf[target_off + 40..target_off + 48]
+                .try_into()
+                .unwrap(),
+        );
+
+        // Find the nearest following partition so we never overlap another partition.
+        let mut max_end = new_last_usable;
+        for i in 0..num_entries {
+            if i == idx {
+                continue;
+            }
+            let off = i * entry_size;
+            if entries_buf[off..off + 16].iter().all(|&b| b == 0) {
+                continue;
+            }
+            let other_start =
+                u64::from_le_bytes(entries_buf[off + 32..off + 40].try_into().unwrap());
+            if other_start > part_start && other_start - 1 < max_end {
+                max_end = other_start - 1;
+            }
+        }
+
+        if max_end <= part_end && new_last_usable <= old_last_usable {
+            return Ok(None);
+        }
+        let final_end = max_end.max(part_end);
+        entries_buf[target_off + 40..target_off + 48].copy_from_slice(&final_end.to_le_bytes());
+
+        let entries_crc = ieee_crc32(&entries_buf);
+        // Update primary GPT header
+        hdr[32..40].copy_from_slice(&new_alt_lba.to_le_bytes()); // AlternateLBA
+        hdr[48..56].copy_from_slice(&new_last_usable.to_le_bytes()); // LastUsableLBA
+        hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes()); // PartitionEntryArrayCRC32
+        hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+        let primary_crc = ieee_crc32(&hdr[..hdr_size]);
+        hdr[16..20].copy_from_slice(&primary_crc.to_le_bytes());
+
+        // Construct backup GPT header
+        let mut backup_hdr = hdr.clone();
+        backup_hdr[24..32].copy_from_slice(&new_alt_lba.to_le_bytes()); // MyLBA
+        backup_hdr[32..40].copy_from_slice(&1u64.to_le_bytes()); // AlternateLBA
+        backup_hdr[72..80].copy_from_slice(&new_backup_entries_lba.to_le_bytes()); // PartitionEntryLBA
+        backup_hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+        let backup_crc = ieee_crc32(&backup_hdr[..hdr_size]);
+        backup_hdr[16..20].copy_from_slice(&backup_crc.to_le_bytes());
+
+        // Update protective MBR 0xEE entry size if present
+        let mut mbr = lba0_and_1[..sec].to_vec();
+        if mbr[510] == 0x55 && mbr[511] == 0xAA {
+            for slot in 0..4usize {
+                let off = 446 + slot * 16;
+                if mbr[off + 4] == 0xEE {
+                    let prot_sectors = (total_sectors.saturating_sub(1)).min(u64::from(u32::MAX)) as u32;
+                    mbr[off + 12..off + 16].copy_from_slice(&prot_sectors.to_le_bytes());
+                }
+            }
+        }
+
+        // Write backup entries, backup header, primary entries, primary header, protective MBR.
+        stream
+            .seek(SeekFrom::Start(new_backup_entries_lba * sector_size))
+            .map_err(|e| format!("seek backup GPT entries failed: {e}"))?;
+        stream
+            .write_all(&entries_buf)
+            .map_err(|e| format!("write backup GPT entries failed: {e}"))?;
+
+        stream
+            .seek(SeekFrom::Start(new_alt_lba * sector_size))
+            .map_err(|e| format!("seek backup GPT header failed: {e}"))?;
+        stream
+            .write_all(&backup_hdr)
+            .map_err(|e| format!("write backup GPT header failed: {e}"))?;
+
+        stream
+            .seek(SeekFrom::Start(entry_lba * sector_size))
+            .map_err(|e| format!("seek primary GPT entries failed: {e}"))?;
+        stream
+            .write_all(&entries_buf)
+            .map_err(|e| format!("write primary GPT entries failed: {e}"))?;
+
+        stream
+            .seek(SeekFrom::Start(sector_size))
+            .map_err(|e| format!("seek primary GPT header failed: {e}"))?;
+        stream
+            .write_all(&hdr)
+            .map_err(|e| format!("write primary GPT header failed: {e}"))?;
+
+        stream
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("seek protective MBR failed: {e}"))?;
+        stream
+            .write_all(&mbr)
+            .map_err(|e| format!("write protective MBR failed: {e}"))?;
+
+        let start_bytes = part_start * sector_size;
+        let len_bytes = (final_end - part_start + 1) * sector_size;
+        return Ok(Some((start_bytes, len_bytes)));
+    }
+
+    // Fallback: MBR partition table (primary partitions 1..=4)
+    if lba0_and_1[510] == 0x55 && lba0_and_1[511] == 0xAA {
+        if !(1..=4).contains(&part_num) {
+            return Err(format!("MBR only supports primary partitions 1..=4, got {part_num}"));
+        }
+        let mut mbr = lba0_and_1[..sec].to_vec();
+        let idx = (part_num - 1) as usize;
+        let off = 446 + idx * 16;
+        let ptype = mbr[off + 4];
+        if ptype == 0 || ptype == 0xEE {
+            return Err(format!("MBR partition {part_num} is empty or protective"));
+        }
+        let start_lba = u32::from_le_bytes(mbr[off + 8..off + 12].try_into().unwrap()) as u64;
+        let cur_sectors = u32::from_le_bytes(mbr[off + 12..off + 16].try_into().unwrap()) as u64;
+        if start_lba == 0 || cur_sectors == 0 {
+            return Err(format!("MBR partition {part_num} has zero start or size"));
+        }
+        let mut max_end_exclusive = total_sectors.min(u64::from(u32::MAX));
+        for slot in 0..4usize {
+            if slot == idx {
+                continue;
+            }
+            let o = 446 + slot * 16;
+            if mbr[o + 4] == 0 {
+                continue;
+            }
+            let other_start = u32::from_le_bytes(mbr[o + 8..o + 12].try_into().unwrap()) as u64;
+            if other_start > start_lba && other_start < max_end_exclusive {
+                max_end_exclusive = other_start;
+            }
+        }
+        let new_sectors = max_end_exclusive
+            .saturating_sub(start_lba)
+            .min(u64::from(u32::MAX));
+        if new_sectors <= cur_sectors {
+            return Ok(None);
+        }
+        mbr[off + 12..off + 16].copy_from_slice(&(new_sectors as u32).to_le_bytes());
+        stream
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("seek MBR failed: {e}"))?;
+        stream
+            .write_all(&mbr)
+            .map_err(|e| format!("write MBR failed: {e}"))?;
+
+        return Ok(Some((start_lba * sector_size, new_sectors * sector_size)));
+    }
+
+    Err("no recognized GPT or MBR partition table on disk".into())
+}
+
+#[cfg(target_os = "linux")]
+fn find_linux_tool(candidates: &[&str]) -> Option<String> {
+    for &c in candidates {
+        if c.contains('/') {
+            if Path::new(c).exists() {
+                return Some(c.to_string());
+            }
+        } else if let Ok(path_env) = std::env::var("PATH") {
+            for dir in path_env.split(':') {
+                let p = Path::new(dir).join(c);
+                if p.exists() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_blkpg_resize_partition(
+    disk_file: &File,
+    part_num: u32,
+    start_bytes: u64,
+    len_bytes: u64,
+) -> Result<(), String> {
+    #[repr(C)]
+    struct BlkpgPartition {
+        start: i64,
+        length: i64,
+        pno: libc::c_int,
+        devname: [u8; 64],
+        volname: [u8; 64],
+    }
+    #[repr(C)]
+    struct BlkpgIoctlArg {
+        op: libc::c_int,
+        flags: libc::c_int,
+        datalen: libc::c_int,
+        data: *mut libc::c_void,
+    }
+    // BLKPG = _IO(0x12, 105) = 0x1269, BLKPG_RESIZE_PARTITION = 3
+    const BLKPG: libc::c_ulong = 0x1269;
+    const BLKPG_RESIZE_PARTITION: libc::c_int = 3;
+
+    let mut part = BlkpgPartition {
+        start: start_bytes as i64,
+        length: len_bytes as i64,
+        pno: part_num as libc::c_int,
+        devname: [0u8; 64],
+        volname: [0u8; 64],
+    };
+    let mut arg = BlkpgIoctlArg {
+        op: BLKPG_RESIZE_PARTITION,
+        flags: 0,
+        datalen: std::mem::size_of::<BlkpgPartition>() as libc::c_int,
+        data: (&mut part as *mut BlkpgPartition).cast(),
+    };
+    let rc = unsafe { libc::ioctl(disk_file.as_raw_fd(), BLKPG as _, &mut arg) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "BLKPG_RESIZE_PARTITION failed: {}",
+            io::Error::last_os_error()
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn grow_linux_partition(parent_disk: &str, part_num: u32) -> Result<(), String> {
+    // 1. Prefer system `growpart` if installed.
+    if let Some(growpart) = find_linux_tool(&["growpart", "/usr/bin/growpart", "/sbin/growpart"]) {
+        let pnum = part_num.to_string();
+        if let Ok(out) = Command::new(&growpart).args([parent_disk, &pnum]).output() {
+            if out.status.success() {
+                return Ok(());
+            }
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if out.status.code() == Some(1) && combined.contains("NOCHANGE") {
+                return Ok(());
+            }
+        }
+    }
+
+    // 2. Pure-Rust GPT/MBR tail-partition resize + kernel BLKPG notification.
+    // BLKGETSIZE64 = _IOR(0x12, 114, size_t) = 0x80081272
+    // BLKSSZGET    = _IO(0x12, 104)          = 0x1268
+    const BLKGETSIZE64: libc::c_ulong = 0x8008_1272;
+    const BLKSSZGET: libc::c_ulong = 0x1268;
+
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(parent_disk)
+        .map_err(|e| format!("open {parent_disk} failed: {e}"))?;
+
+    let mut disk_bytes: u64 = 0;
+    if unsafe { libc::ioctl(f.as_raw_fd(), BLKGETSIZE64 as _, &mut disk_bytes) } != 0 {
+        return Err(format!(
+            "BLKGETSIZE64({parent_disk}) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let mut sector_size: libc::c_int = 512;
+    if unsafe { libc::ioctl(f.as_raw_fd(), BLKSSZGET as _, &mut sector_size) } != 0
+        || sector_size < 512
+    {
+        sector_size = 512;
+    }
+
+    if let Some((start_bytes, len_bytes)) =
+        grow_gpt_or_mbr_partition_in_stream(&mut f, disk_bytes, sector_size as u64, part_num)?
+    {
+        let _ = f.sync_all();
+        if linux_blkpg_resize_partition(&f, part_num, start_bytes, len_bytes).is_err()
+            && let Some(partx) = find_linux_tool(&["partx", "/sbin/partx", "/usr/sbin/partx"])
+        {
+            let _ = run_cmd(&partx, &["-u", parent_disk]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn discover_linux_root_device() -> Option<(String, String)> {
+    let text = fs::read_to_string("/proc/mounts").ok()?;
+    let mut fallback: Option<(String, String)> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(dev) = parts.next() else { continue };
+        let Some(mp) = parts.next() else { continue };
+        let Some(fstype) = parts.next() else { continue };
+        if mp != "/" {
+            continue;
+        }
+        if matches!(dev, "rootfs" | "none" | "overlay" | "tmpfs") {
+            continue;
+        }
+        if dev == "/dev/root" {
+            fallback = Some((dev.to_string(), fstype.to_string()));
+            continue;
+        }
+        if dev.starts_with("/dev/") {
+            let resolved = fs::canonicalize(dev)
+                .ok()
+                .and_then(|p| p.into_os_string().into_string().ok())
+                .unwrap_or_else(|| dev.to_string());
+            return Some((resolved, fstype.to_string()));
+        }
+    }
+    // Resolve /dev/root via stat("/") device major:minor -> /sys/dev/block/<maj>:<min>
+    if let Some((_, fstype)) = fallback {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(c"/".as_ptr(), &mut st) } == 0 {
+            let maj = libc::major(st.st_dev);
+            let min = libc::minor(st.st_dev);
+            let sys_link = format!("/sys/dev/block/{maj}:{min}");
+            if let Ok(target) = fs::read_link(&sys_link)
+                && let Some(name) = target.file_name().and_then(|n| n.to_str())
+            {
+                let dev_path = format!("/dev/{name}");
+                if Path::new(&dev_path).exists() {
+                    return Some((dev_path, fstype));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn resize_linux_block_and_fs(
+    dev: &str,
+    fstype: &str,
+    mount_point: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    if let Some((parent_disk, part_num)) = split_linux_partition_device(dev) {
+        if let Err(e) = grow_linux_partition(&parent_disk, part_num) {
+            warnings.push(format!(
+                "grow partition {dev} ({parent_disk} #{part_num}) failed: {e}"
+            ));
+        }
+    }
+    let res = match fstype {
+        "ext4" | "ext3" | "ext2" => {
+            if let Some(bin) =
+                find_linux_tool(&["resize2fs", "/sbin/resize2fs", "/usr/sbin/resize2fs"])
+            {
+                run_cmd(&bin, &[dev])
+            } else {
+                Err("resize2fs binary not found in guest".into())
+            }
+        }
+        "xfs" => {
+            if let Some(bin) =
+                find_linux_tool(&["xfs_growfs", "/sbin/xfs_growfs", "/usr/sbin/xfs_growfs"])
+            {
+                run_cmd(&bin, &[mount_point])
+            } else {
+                Err("xfs_growfs binary not found in guest".into())
+            }
+        }
+        "btrfs" => {
+            if let Some(bin) = find_linux_tool(&["btrfs", "/sbin/btrfs", "/usr/bin/btrfs"]) {
+                run_cmd(&bin, &["filesystem", "resize", "max", mount_point])
+            } else {
+                Err("btrfs binary not found in guest".into())
+            }
+        }
+        other => Err(format!("online resize unsupported for filesystem '{other}'")),
+    };
+    match res {
+        Ok(()) => true,
+        Err(e) => {
+            warnings.push(format!("resize root filesystem {dev} ({fstype}) failed: {e}"));
+            false
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_root_apfs_disks(info_text: &str) -> (Option<String>, Option<String>) {
+    let mut container_disk: Option<String> = None;
+    let mut physical_whole: Option<String> = None;
+    for line in info_text.lines() {
+        let trimmed = line.trim();
+        if container_disk.is_none()
+            && let Some(rest) = trimmed.strip_prefix("Part of Whole:")
+        {
+            let tok = rest.trim().split_whitespace().next().unwrap_or("");
+            let dev = tok.strip_prefix("/dev/").unwrap_or(tok);
+            if is_macos_whole_disk_name(dev) {
+                container_disk = Some(dev.to_string());
+            }
+        } else if physical_whole.is_none()
+            && let Some(rest) = trimmed.strip_prefix("APFS Physical Store:")
+        {
+            let tok = rest.trim().split_whitespace().next().unwrap_or("");
+            let dev = tok.strip_prefix("/dev/").unwrap_or(tok);
+            if let Some(after_disk) = dev.strip_prefix("disk") {
+                let num_end = after_disk
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(after_disk.len());
+                if num_end > 0 {
+                    physical_whole = Some(format!("disk{}", &after_disk[..num_end]));
+                }
+            }
+        }
+    }
+    (container_disk, physical_whole)
+}
+
+fn resize_root_disk(warnings: &mut Vec<String>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Some((dev, fstype)) = discover_linux_root_device() else {
+            warnings.push("could not determine Linux root block device for online resize".into());
+            return false;
+        };
+        resize_linux_block_and_fs(&dev, &fstype, "/", warnings)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        wait_macos_diskarbitration_ready(std::time::Duration::from_secs(15));
+        let diskutil = macos_diskutil_bin();
+        let Ok(out) = Command::new(diskutil).args(["info", "/"]).output() else {
+            warnings.push("diskutil info / failed to spawn".into());
+            return false;
+        };
+        if !out.status.success() {
+            warnings.push(format!(
+                "diskutil info / failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+            return false;
+        }
+        let info_text = String::from_utf8_lossy(&out.stdout);
+        let (container_opt, physical_opt) = parse_macos_root_apfs_disks(&info_text);
+
+        // Non-interactive `diskutil repairDisk` updates the GPT backup header to the enlarged size.
+        if let Some(ref phys_disk) = physical_opt {
+            let repair_res = Command::new(diskutil)
+                .args(["repairDisk", phys_disk])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        let _ = stdin.write_all(b"y\n");
+                    }
+                    child.wait_with_output()
+                });
+            if let Ok(rep) = repair_res
+                && !rep.status.success()
+            {
+                warnings.push(format!(
+                    "diskutil repairDisk {phys_disk} warning: {}",
+                    String::from_utf8_lossy(&rep.stderr).trim()
+                ));
+            }
+        }
+
+        let Some(container) = container_opt else {
+            warnings.push("could not determine macOS root APFS container disk".into());
+            return false;
+        };
+        match Command::new(diskutil)
+            .args(["apfs", "resizeContainer", &container, "0"])
+            .output()
+        {
+            Ok(res) if res.status.success() => true,
+            Ok(res) => {
+                let msg = String::from_utf8_lossy(&res.stderr);
+                let out_msg = String::from_utf8_lossy(&res.stdout);
+                // Already at maximum size is idempotent success.
+                if msg.contains("no free space")
+                    || out_msg.contains("no free space")
+                    || msg.contains("Error: -69743")
+                {
+                    true
+                } else {
+                    warnings.push(format!(
+                        "diskutil apfs resizeContainer {container} 0 failed: {}",
+                        msg.trim()
+                    ));
+                    false
+                }
+            }
+            Err(e) => {
+                warnings.push(format!("diskutil apfs resizeContainer spawn failed: {e}"));
+                false
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        warnings.push("online root disk resize unsupported on this unix platform".into());
+        false
+    }
+}
+
+// ============================================================================
+// Tier 2 Cross-Arch chroot + binfmt_misc (F flag) Runtime
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+pub(super) fn active_chroot() -> Option<String> {
+    TIER2_CHROOT
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn active_chroot() -> Option<String> {
+    None
+}
+
+fn map_path_with_root(root: Option<&str>, path: &str) -> PathBuf {
+    let Some(root) = root else {
+        return PathBuf::from(path);
+    };
+    let mut normalized = PathBuf::new();
+    for comp in Path::new(path).components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(seg) => {
+                normalized.push(seg);
+            }
+        }
+    }
+    Path::new(root).join(normalized)
+}
+
+pub(super) fn impl_map_guest_path(path: &str) -> PathBuf {
+    let root = active_chroot();
+    map_path_with_root(root.as_deref(), path)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_binfmt_register_line(
+    guest_arch: &str,
+    translator_bin: &str,
+    flags: &str,
+) -> Result<(String, String), String> {
+    if translator_bin.is_empty() || translator_bin.contains(':') || translator_bin.contains('\n') {
+        return Err(format!("invalid translator binary path: '{translator_bin}'"));
+    }
+    let normalized = guest_arch.trim().to_ascii_lowercase();
+    let (name, magic, mask) = match normalized.as_str() {
+        "aarch64" | "arm64" => (
+            "oskit-aarch64",
+            r"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00",
+            r"\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff",
+        ),
+        "x86_64" | "amd64" => (
+            "oskit-x86_64",
+            r"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00",
+            r"\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff",
+        ),
+        other => {
+            return Err(format!(
+                "unsupported Tier 2 binfmt_misc guest architecture: '{other}'"
+            ));
+        }
+    };
+    Ok((
+        name.to_string(),
+        format!(":{name}:M::{magic}:{mask}:{translator_bin}:{flags}"),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_tier2_translator(guest_arch: &str, override_bin: Option<&str>) -> Result<String, String> {
+    if let Some(bin) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        if Path::new(bin).is_file() {
+            return Ok(bin.to_string());
+        }
+        return Err(format!("configured Tier 2 translator not found: {bin}"));
+    }
+    let candidates: &[&str] = match guest_arch.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => &[
+            "/usr/bin/qemu-aarch64-static",
+            "/usr/local/bin/qemu-aarch64-static",
+            "/usr/bin/qemu-aarch64",
+            "/bin/qemu-aarch64-static",
+        ],
+        "x86_64" | "amd64" => &[
+            "/mnt/rosetta/rosetta",
+            "/usr/bin/qemu-x86_64-static",
+            "/usr/local/bin/qemu-x86_64-static",
+            "/usr/bin/box64",
+            "/usr/bin/qemu-x86_64",
+            "/bin/qemu-x86_64-static",
+        ],
+        other => {
+            return Err(format!("unsupported Tier 2 guest architecture: '{other}'"));
+        }
+    };
+    for &c in candidates {
+        if Path::new(c).is_file() {
+            return Ok(c.to_string());
+        }
+    }
+    Err(format!(
+        "no userspace translator binary found for '{guest_arch}' (searched: {})",
+        candidates.join(", ")
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn register_binfmt_misc(guest_arch: &str, translator_override: Option<&str>) -> Result<String, String> {
+    let register_path = Path::new("/proc/sys/fs/binfmt_misc/register");
+    if !register_path.exists() {
+        let _ = fs::create_dir_all("/proc/sys/fs/binfmt_misc");
+        let rc = unsafe {
+            libc::mount(
+                c"binfmt_misc".as_ptr(),
+                c"/proc/sys/fs/binfmt_misc".as_ptr(),
+                c"binfmt_misc".as_ptr(),
+                0,
+                ptr::null(),
+            )
+        };
+        if rc != 0 && !register_path.exists() {
+            return Err(format!(
+                "mount binfmt_misc failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+
+    let translator = resolve_tier2_translator(guest_arch, translator_override)?;
+    let (entry_name, _) = format_binfmt_register_line(guest_arch, &translator, "F")?;
+    let existing_entry = format!("/proc/sys/fs/binfmt_misc/{entry_name}");
+    if Path::new(&existing_entry).exists() {
+        let _ = fs::write(&existing_entry, b"-1");
+    }
+
+    let mut last_err = String::new();
+    for flags in ["OCF", "CF", "F"] {
+        let (_, line) = format_binfmt_register_line(guest_arch, &translator, flags)?;
+        match fs::write(register_path, line.as_bytes()) {
+            Ok(()) => return Ok(format!("{entry_name} -> {translator} ({flags})")),
+            Err(e) => last_err = format!("register({flags}) failed: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_bind_mount(src: &str, dst: &str, recursive: bool) -> Result<(), String> {
+    if !Path::new(src).exists() {
+        return Err(format!("bind source does not exist: {src}"));
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {dst} failed: {e}"))?;
+    let c_src = CString::new(src).map_err(|e| e.to_string())?;
+    let c_dst = CString::new(dst).map_err(|e| e.to_string())?;
+    let flags = if recursive {
+        libc::MS_BIND | libc::MS_REC
+    } else {
+        libc::MS_BIND
+    };
+    let rc = unsafe {
+        libc::mount(
+            c_src.as_ptr(),
+            c_dst.as_ptr(),
+            ptr::null(),
+            flags,
+            ptr::null(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "bind mount {src} -> {dst} failed: {}",
+            io::Error::last_os_error()
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_file_into_chroot(host_file: &str, chroot_file: &str) {
+    let Ok(bytes) = fs::read(host_file) else {
+        return;
+    };
+    let dst = Path::new(chroot_file);
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    // Replace dangling symlinks (e.g. systemd-resolved `/etc/resolv.conf`).
+    if let Ok(meta) = fs::symlink_metadata(dst)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(dst);
+    }
+    let _ = fs::write(dst, bytes);
+}
+
+#[cfg(target_os = "linux")]
+fn mount_tier2_device(
+    base_dev: &str,
+    spec: &Tier2RootfsSpec,
+) -> Result<(String, String), String> {
+    let mut candidates = vec![base_dev.to_string()];
+    let p1 = if base_dev.bytes().last().is_some_and(|b| b.is_ascii_digit()) {
+        format!("{base_dev}p1")
+    } else {
+        format!("{base_dev}1")
+    };
+    if Path::new(&p1).exists() {
+        candidates.push(p1);
+    }
+    let fs_candidates: Vec<&str> = match spec.fs_type.as_deref() {
+        Some(f) if !f.is_empty() => vec![f],
+        _ => vec!["ext4", "xfs", "btrfs"],
+    };
+    let mut flags: libc::c_ulong = 0;
+    if spec.read_only {
+        flags |= libc::MS_RDONLY;
+    }
+    let c_tgt = CString::new(TIER2_CHROOT_DIR).map_err(|e| e.to_string())?;
+    let mut last_err = String::new();
+    for dev in candidates {
+        let c_dev = CString::new(dev.as_str()).map_err(|e| e.to_string())?;
+        for &fs_t in &fs_candidates {
+            let c_fs = CString::new(fs_t).map_err(|e| e.to_string())?;
+            let rc = unsafe {
+                libc::mount(
+                    c_dev.as_ptr(),
+                    c_tgt.as_ptr(),
+                    c_fs.as_ptr(),
+                    flags,
+                    ptr::null(),
+                )
+            };
+            if rc == 0 {
+                return Ok((dev, fs_t.to_string()));
+            }
+            if spec.read_only {
+                for ro_opt in [c"norecovery", c"noload"] {
+                    let rc_ro = unsafe {
+                        libc::mount(
+                            c_dev.as_ptr(),
+                            c_tgt.as_ptr(),
+                            c_fs.as_ptr(),
+                            flags,
+                            ro_opt.as_ptr().cast::<libc::c_void>(),
+                        )
+                    };
+                    if rc_ro == 0 {
+                        return Ok((dev, fs_t.to_string()));
+                    }
+                }
+            }
+            last_err = format!("mount({dev}, {fs_t}): {}", io::Error::last_os_error());
+        }
+    }
+    Err(last_err)
+}
+
+pub(super) fn impl_setup_tier2_rootfs(
+    spec: &Tier2RootfsSpec,
+    mounts: &[MountSpec],
+    bind_mounts: &[GuestBindMountSpec],
+    root_disk_resize: bool,
+    root_disk_resized: &mut bool,
+    warnings: &mut Vec<String>,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let lookup_spec = MountSpec {
+            device: None,
+            label: None,
+            serial: Some(spec.disk_serial.clone()),
+            target: TIER2_CHROOT_DIR.to_string(),
+            fs_type: spec.fs_type.clone(),
+            options: Vec::new(),
+            read_only: spec.read_only,
+        };
+        let Some(base_dev) = resolve_mount_device(&lookup_spec) else {
+            warnings.push(format!(
+                "tier2 rootfs disk with serial '{}' not found",
+                spec.disk_serial
+            ));
+            return false;
+        };
+
+        if let Ok(c_root) = CString::new(TIER2_CHROOT_DIR) {
+            unsafe {
+                let _ = libc::umount2(c_root.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+        if let Err(e) = fs::create_dir_all(TIER2_CHROOT_DIR) {
+            warnings.push(format!("mkdir {TIER2_CHROOT_DIR} failed: {e}"));
+            return false;
+        }
+
+        let (mounted_dev, mounted_fs) = match mount_tier2_device(&base_dev, spec) {
+            Ok(pair) => pair,
+            Err(e) => {
+                warnings.push(format!("mount tier2 rootfs {base_dev} failed: {e}"));
+                return false;
+            }
+        };
+
+        if root_disk_resize && !spec.read_only {
+            *root_disk_resized =
+                resize_linux_block_and_fs(&mounted_dev, &mounted_fs, TIER2_CHROOT_DIR, warnings);
+        }
+
+        // Mount fresh proc inside chroot (fallback to bind-mount if restricted).
+        let chroot_proc = format!("{TIER2_CHROOT_DIR}/proc");
+        let _ = fs::create_dir_all(&chroot_proc);
+        let proc_rc = CString::new(chroot_proc.as_str())
+            .map(|c_dst| unsafe {
+                libc::mount(
+                    c"proc".as_ptr(),
+                    c_dst.as_ptr(),
+                    c"proc".as_ptr(),
+                    0,
+                    ptr::null(),
+                )
+            })
+            .unwrap_or(-1);
+        if proc_rc != 0 {
+            if let Err(e) = linux_bind_mount("/proc", &chroot_proc, true) {
+                warnings.push(e);
+            }
+        }
+
+        for (src, rel, rec) in [
+            ("/sys", "sys", true),
+            ("/dev", "dev", true),
+            ("/dev/pts", "dev/pts", false),
+            ("/dev/shm", "dev/shm", false),
+        ] {
+            let dst = format!("{TIER2_CHROOT_DIR}/{rel}");
+            if Path::new(src).exists() {
+                if let Err(e) = linux_bind_mount(src, &dst, rec) {
+                    warnings.push(e);
+                }
+            }
+        }
+
+        sync_file_into_chroot("/etc/resolv.conf", &format!("{TIER2_CHROOT_DIR}/etc/resolv.conf"));
+        sync_file_into_chroot("/etc/hosts", &format!("{TIER2_CHROOT_DIR}/etc/hosts"));
+
+        // Propagate all L2 named block mounts and L3 host bind mounts into `/mnt/tier2-root/<target>`.
+        for m in mounts {
+            let rel = m.target.trim_start_matches('/');
+            if rel.is_empty() {
+                continue;
+            }
+            let dst = format!("{TIER2_CHROOT_DIR}/{rel}");
+            if let Err(e) = linux_bind_mount(&m.target, &dst, true) {
+                warnings.push(format!("tier2 propagate L2 {}: {e}", m.target));
+            }
+        }
+        for b in bind_mounts {
+            let rel = b.target.trim_start_matches('/');
+            if rel.is_empty() {
+                continue;
+            }
+            if b.target == "/run/oskit-tier2" || b.target.starts_with("/run/oskit-tier2/") {
+                continue;
+            }
+            let dst = format!("{TIER2_CHROOT_DIR}/{rel}");
+            if let Err(e) = linux_bind_mount(&b.target, &dst, true) {
+                warnings.push(format!("tier2 propagate L3 {}: {e}", b.target));
+            }
+        }
+
+        // Register binfmt_misc with F (fix_binary) so chroot children execute cross-arch ELFs
+        // without copying any translator binary into `/mnt/tier2-root`.
+        if let Err(e) = register_binfmt_misc(&spec.guest_arch, spec.translator_bin.as_deref()) {
+            warnings.push(format!("tier2 binfmt_misc setup failed: {e}"));
+            return false;
+        }
+
+        if let Ok(mut guard) = TIER2_CHROOT.write() {
+            *guard = Some(TIER2_CHROOT_DIR.to_string());
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (spec, mounts, bind_mounts, root_disk_resize, root_disk_resized);
+        warnings.push("tier2 chroot + binfmt_misc runtime is only supported on Linux guests".into());
+        false
+    }
 }
 
 fn inject_entropy(seed: &[u8; 32], warnings: &mut Vec<String>) -> bool {
@@ -743,6 +1797,29 @@ fn try_linux_mount(dev: &str, spec: &MountSpec) -> Result<(), String> {
             return Ok(());
         }
         last_err = io::Error::last_os_error().to_string();
+        if (flags & libc::MS_RDONLY) != 0 {
+            for extra in ["norecovery", "noload"] {
+                let merged = if data_joined.is_empty() {
+                    extra.to_string()
+                } else {
+                    format!("{data_joined},{extra}")
+                };
+                if let Ok(c_ro_data) = CString::new(merged) {
+                    let rc_ro = unsafe {
+                        libc::mount(
+                            c_dev.as_ptr(),
+                            c_tgt.as_ptr(),
+                            c_fs.as_ptr(),
+                            flags,
+                            c_ro_data.as_ptr().cast::<libc::c_void>(),
+                        )
+                    };
+                    if rc_ro == 0 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
     // Fallback to system `mount` utility if available.
     let mut cmd = Command::new("mount");
@@ -1547,7 +2624,11 @@ impl io::Write for PtyMasterWriter {
     }
 }
 
-fn resolve_executable(cmd: &str, env: &[(String, String)]) -> io::Result<CString> {
+fn resolve_executable(
+    cmd: &str,
+    env: &[(String, String)],
+    chroot_root: Option<&str>,
+) -> io::Result<CString> {
     if cmd.contains('/') {
         return CString::new(cmd)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in command path"));
@@ -1558,12 +2639,17 @@ fn resolve_executable(cmd: &str, env: &[(String, String)]) -> io::Result<CString
         .map(|(_, v)| v.as_str())
         .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     for dir in path_var.split(':') {
-        let candidate = Path::new(dir).join(cmd);
-        let Ok(cpath) = CString::new(candidate.as_os_str().as_bytes()) else {
+        let in_guest = Path::new(dir).join(cmd);
+        let probe_path = match chroot_root {
+            Some(root) => map_path_with_root(Some(root), &in_guest.to_string_lossy()),
+            None => in_guest.clone(),
+        };
+        let Ok(c_probe) = CString::new(probe_path.as_os_str().as_bytes()) else {
             continue;
         };
-        if unsafe { libc::access(cpath.as_ptr(), libc::X_OK) } == 0 {
-            return Ok(cpath);
+        if unsafe { libc::access(c_probe.as_ptr(), libc::X_OK) } == 0 {
+            return CString::new(in_guest.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in command path"));
         }
     }
     Err(io::Error::new(
@@ -1572,7 +2658,7 @@ fn resolve_executable(cmd: &str, env: &[(String, String)]) -> io::Result<CString
     ))
 }
 
-fn resolve_user_ids(user: &str) -> io::Result<(libc::uid_t, libc::gid_t)> {
+fn resolve_user_ids(user: &str, chroot_root: Option<&str>) -> io::Result<(libc::uid_t, libc::gid_t)> {
     if let Some((uid_s, gid_s)) = user.split_once(':') {
         if let (Ok(u), Ok(g)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
             return Ok((u, g));
@@ -1580,6 +2666,24 @@ fn resolve_user_ids(user: &str) -> io::Result<(libc::uid_t, libc::gid_t)> {
     }
     if let Ok(u) = user.parse::<u32>() {
         return Ok((u, u));
+    }
+    if let Some(root) = chroot_root {
+        let passwd_path = Path::new(root).join("etc/passwd");
+        if let Ok(text) = fs::read_to_string(&passwd_path) {
+            for line in text.lines() {
+                let mut cols = line.split(':');
+                let Some(name) = cols.next() else { continue };
+                if name != user {
+                    continue;
+                }
+                let _pw = cols.next();
+                if let (Some(u_s), Some(g_s)) = (cols.next(), cols.next())
+                    && let (Ok(u), Ok(g)) = (u_s.parse::<u32>(), g_s.parse::<u32>())
+                {
+                    return Ok((u, g));
+                }
+            }
+        }
     }
     let c_user = CString::new(user)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in user name"))?;
@@ -1609,7 +2713,16 @@ pub(super) fn impl_spawn_exec(
     req: &ExecStartRequest,
     env: &[(String, String)],
 ) -> io::Result<SpawnedProcess> {
-    let prog = resolve_executable(&req.cmd[0], env)?;
+    let chroot_root = active_chroot();
+    let chroot_cstr = match chroot_root.as_deref() {
+        Some(r) => Some(
+            CString::new(r)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in chroot path"))?,
+        ),
+        None => None,
+    };
+
+    let prog = resolve_executable(&req.cmd[0], env, chroot_root.as_deref())?;
     let argv_cstrs: Vec<CString> = req
         .cmd
         .iter()
@@ -1639,7 +2752,7 @@ pub(super) fn impl_spawn_exec(
         _ => None,
     };
     let uid_gid = match req.user.as_deref() {
-        Some(u) if !u.is_empty() => Some(resolve_user_ids(u)?),
+        Some(u) if !u.is_empty() => Some(resolve_user_ids(u, chroot_root.as_deref())?),
         _ => None,
     };
 
@@ -1738,6 +2851,19 @@ pub(super) fn impl_spawn_exec(
                     if ew.as_raw_fd() > 2 {
                         libc::close(ew.as_raw_fd());
                     }
+                }
+            }
+
+            if let Some(ref root) = chroot_cstr {
+                if libc::chroot(root.as_ptr()) != 0 {
+                    let errno = (*__errno_location_compat()).to_le_bytes();
+                    libc::write(err_fd, errno.as_ptr().cast(), 4);
+                    libc::_exit(127);
+                }
+                if libc::chdir(c"/".as_ptr()) != 0 {
+                    let errno = (*__errno_location_compat()).to_le_bytes();
+                    libc::write(err_fd, errno.as_ptr().cast(), 4);
+                    libc::_exit(127);
                 }
             }
 
@@ -1906,8 +3032,46 @@ fn macos_fullfsync_mounts() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_checkpoint_nonroot_block_journals() {
+    // FIFREEZE = _IOWR('X', 119, int) = 0xC0045877
+    // FITHAW   = _IOWR('X', 120, int) = 0xC0045878
+    const FIFREEZE: libc::c_ulong = 0xC004_5877;
+    const FITHAW: libc::c_ulong = 0xC004_5878;
+
+    let Ok(text) = fs::read_to_string("/proc/mounts") else {
+        return;
+    };
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(dev) = parts.next() else { continue };
+        let Some(mp) = parts.next() else { continue };
+        let Some(fstype) = parts.next() else { continue };
+        let Some(opts) = parts.next() else { continue };
+        if mp == "/" || !dev.starts_with("/dev/") {
+            continue;
+        }
+        if !matches!(fstype, "ext4" | "ext3" | "xfs" | "btrfs" | "f2fs") {
+            continue;
+        }
+        if opts.split(',').any(|o| o == "ro") {
+            continue;
+        }
+        if let Ok(dir) = File::open(mp) {
+            let fd = dir.as_raw_fd();
+            if unsafe { libc::ioctl(fd, FIFREEZE as _, 0 as libc::c_int) } == 0 {
+                unsafe {
+                    let _ = libc::ioctl(fd, FITHAW as _, 0 as libc::c_int);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn impl_sync_fs() -> SyncFsResponse {
     unsafe { libc::sync() };
+    #[cfg(target_os = "linux")]
+    linux_checkpoint_nonroot_block_journals();
     #[cfg(target_os = "macos")]
     macos_fullfsync_mounts();
     SyncFsResponse {
@@ -2034,9 +3198,189 @@ pub(super) fn impl_maybe_poweroff(reboot: bool, _force: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+    use std::path::PathBuf;
+
     use super::{
-        is_macos_disk_slice_name, is_macos_whole_disk_name, parse_synthesized_apfs_volume,
+        format_binfmt_register_line, grow_gpt_or_mbr_partition_in_stream, ieee_crc32,
+        is_macos_disk_slice_name, is_macos_whole_disk_name, map_path_with_root,
+        parse_macos_root_apfs_disks, parse_synthesized_apfs_volume, split_linux_partition_device,
+        TIER2_CHROOT_DIR,
     };
+
+    #[test]
+    fn linux_partition_device_splitting() {
+        assert_eq!(split_linux_partition_device("/dev/vda"), None);
+        assert_eq!(split_linux_partition_device("/dev/nvme0n1"), None);
+        assert_eq!(
+            split_linux_partition_device("/dev/vda1"),
+            Some(("/dev/vda".to_string(), 1))
+        );
+        assert_eq!(
+            split_linux_partition_device("/dev/sda12"),
+            Some(("/dev/sda".to_string(), 12))
+        );
+        assert_eq!(
+            split_linux_partition_device("/dev/nvme0n1p3"),
+            Some(("/dev/nvme0n1".to_string(), 3))
+        );
+        assert_eq!(
+            split_linux_partition_device("/dev/mmcblk0p2"),
+            Some(("/dev/mmcblk0".to_string(), 2))
+        );
+    }
+
+    #[test]
+    fn pure_rust_gpt_tail_partition_grow_updates_headers_and_crc() {
+        let sector = 512usize;
+        let old_sectors = 2048u64;
+        let new_sectors = 8192u64;
+        let mut disk = vec![0u8; new_sectors as usize * sector];
+
+        // Protective MBR
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        disk[446 + 4] = 0xEE;
+        disk[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        disk[446 + 12..446 + 16].copy_from_slice(&((old_sectors - 1) as u32).to_le_bytes());
+
+        // Partition entries at LBA 2 (128 entries x 128 bytes = 32 sectors)
+        let entries_off = 2 * sector;
+        // Entry 0 (part 1): start 2048? Use start 64..=1000
+        let p0 = entries_off;
+        disk[p0..p0 + 16].copy_from_slice(&[0x0F; 16]);
+        disk[p0 + 32..p0 + 40].copy_from_slice(&64u64.to_le_bytes());
+        disk[p0 + 40..p0 + 48].copy_from_slice(&1000u64.to_le_bytes());
+
+        // Entry 1 (part 2, tail partition): start 1001..=2014
+        let p1 = entries_off + 128;
+        disk[p1..p1 + 16].copy_from_slice(&[0x20; 16]);
+        disk[p1 + 32..p1 + 40].copy_from_slice(&1001u64.to_le_bytes());
+        disk[p1 + 40..p1 + 48].copy_from_slice(&2014u64.to_le_bytes());
+
+        let entries_crc = ieee_crc32(&disk[entries_off..entries_off + 128 * 128]);
+
+        // Primary GPT header at LBA 1
+        let h = sector;
+        disk[h..h + 8].copy_from_slice(b"EFI PART");
+        disk[h + 12..h + 16].copy_from_slice(&92u32.to_le_bytes());
+        disk[h + 24..h + 32].copy_from_slice(&1u64.to_le_bytes());
+        disk[h + 32..h + 40].copy_from_slice(&(old_sectors - 1).to_le_bytes());
+        disk[h + 40..h + 48].copy_from_slice(&34u64.to_le_bytes());
+        disk[h + 48..h + 56].copy_from_slice(&(old_sectors - 34).to_le_bytes());
+        disk[h + 72..h + 80].copy_from_slice(&2u64.to_le_bytes());
+        disk[h + 80..h + 84].copy_from_slice(&128u32.to_le_bytes());
+        disk[h + 84..h + 88].copy_from_slice(&128u32.to_le_bytes());
+        disk[h + 88..h + 92].copy_from_slice(&entries_crc.to_le_bytes());
+        let hcrc = ieee_crc32(&disk[h..h + 92]);
+        disk[h + 16..h + 20].copy_from_slice(&hcrc.to_le_bytes());
+
+        let mut cur = Cursor::new(disk);
+        let grown = grow_gpt_or_mbr_partition_in_stream(
+            &mut cur,
+            new_sectors * sector as u64,
+            sector as u64,
+            2,
+        )
+        .unwrap()
+        .expect("partition 2 should grow");
+
+        let expected_last_usable = new_sectors - 1 - 32 - 1; // 8158
+        assert_eq!(grown.0, 1001 * 512);
+        assert_eq!(grown.1, (expected_last_usable - 1001 + 1) * 512);
+
+        let buf = cur.into_inner();
+        // Verify primary header updated
+        let alt_lba = u64::from_le_bytes(buf[h + 32..h + 40].try_into().unwrap());
+        let last_usable = u64::from_le_bytes(buf[h + 48..h + 56].try_into().unwrap());
+        assert_eq!(alt_lba, new_sectors - 1);
+        assert_eq!(last_usable, expected_last_usable);
+        let new_entries_crc = ieee_crc32(&buf[entries_off..entries_off + 128 * 128]);
+        assert_eq!(
+            u32::from_le_bytes(buf[h + 88..h + 92].try_into().unwrap()),
+            new_entries_crc
+        );
+        // Verify backup header written at last sector
+        let bh = (new_sectors as usize - 1) * sector;
+        assert_eq!(&buf[bh..bh + 8], b"EFI PART");
+        assert_eq!(
+            u64::from_le_bytes(buf[bh + 24..bh + 32].try_into().unwrap()),
+            new_sectors - 1
+        );
+        assert_eq!(
+            u64::from_le_bytes(buf[bh + 32..bh + 40].try_into().unwrap()),
+            1
+        );
+    }
+
+    #[test]
+    fn pure_rust_mbr_partition_grow_extends_to_disk_end() {
+        let sector = 512usize;
+        let new_sectors = 4096u64;
+        let mut disk = vec![0u8; new_sectors as usize * sector];
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        let off = 446;
+        disk[off + 4] = 0x83; // Linux
+        disk[off + 8..off + 12].copy_from_slice(&2048u32.to_le_bytes());
+        disk[off + 12..off + 16].copy_from_slice(&1024u32.to_le_bytes());
+
+        let mut cur = Cursor::new(disk);
+        let grown = grow_gpt_or_mbr_partition_in_stream(
+            &mut cur,
+            new_sectors * sector as u64,
+            sector as u64,
+            1,
+        )
+        .unwrap()
+        .expect("MBR partition 1 should grow");
+        assert_eq!(grown.0, 2048 * 512);
+        assert_eq!(grown.1, (new_sectors - 2048) * 512);
+    }
+
+    #[test]
+    fn macos_root_apfs_info_parsing() {
+        let info = "\
+   Device Identifier:         disk3s1s1
+   Device Node:               /dev/disk3s1s1
+   Whole:                     No
+   Part of Whole:             disk3
+   APFS Container:            disk3
+   APFS Physical Store:       disk0s2
+";
+        let (container, phys) = parse_macos_root_apfs_disks(info);
+        assert_eq!(container.as_deref(), Some("disk3"));
+        assert_eq!(phys.as_deref(), Some("disk0"));
+    }
+
+    #[test]
+    fn tier2_binfmt_and_chroot_path_mapping() {
+        let (name_arm, line_arm) =
+            format_binfmt_register_line("arm64", "/usr/bin/qemu-aarch64-static", "OCF").unwrap();
+        assert_eq!(name_arm, "oskit-aarch64");
+        assert!(line_arm.contains(r"\xb7\x00"));
+        assert!(line_arm.ends_with(":/usr/bin/qemu-aarch64-static:OCF"));
+
+        let (name_x64, line_x64) =
+            format_binfmt_register_line("amd64", "/mnt/rosetta/rosetta", "F").unwrap();
+        assert_eq!(name_x64, "oskit-x86_64");
+        assert!(line_x64.contains(r"\x3e\x00"));
+        assert!(line_x64.ends_with(":/mnt/rosetta/rosetta:F"));
+
+        assert_eq!(
+            map_path_with_root(None, "/etc/os-release"),
+            PathBuf::from("/etc/os-release")
+        );
+        assert_eq!(
+            map_path_with_root(Some(TIER2_CHROOT_DIR), "/etc/os-release"),
+            PathBuf::from("/mnt/tier2-root/etc/os-release")
+        );
+        // Prevent `..` traversal from escaping chroot root
+        assert_eq!(
+            map_path_with_root(Some(TIER2_CHROOT_DIR), "/../../etc/shadow"),
+            PathBuf::from("/mnt/tier2-root/etc/shadow")
+        );
+    }
 
     #[test]
     fn macos_disk_and_slice_name_classification() {

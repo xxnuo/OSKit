@@ -325,11 +325,17 @@ impl OciImageManifest {
             .collect()
     }
 
-    /// Computes total virtual disk size announced by chunk annotations, if any.
+    /// Computes total virtual disk size announced by the latest disk chunk or delta annotations, if any.
     pub fn disk_virtual_size(&self) -> Option<u64> {
         self.layers
             .iter()
-            .filter(|l| l.media_type == MEDIA_TYPE_VM_DISK_CHUNK)
+            .rev()
+            .filter(|l| {
+                matches!(
+                    l.media_type.as_str(),
+                    MEDIA_TYPE_VM_DISK_CHUNK | MEDIA_TYPE_VM_DISK_DELTA
+                )
+            })
             .find_map(|l| l.annotation_u64(ANN_DISK_VIRTUAL_SIZE))
     }
 }

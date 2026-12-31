@@ -607,6 +607,21 @@ impl QmpClient {
         Ok(())
     }
 
+    /// Triggers QEMU `block_resize` on `slot<N>` so `virtio-blk` pushes updated capacity config
+    /// and delivers a VirtIO config-change interrupt to the guest OS kernel.
+    pub async fn notify_slot_resize(&self, slot: usize, size_bytes: u64) -> Result<(), QmpError> {
+        let slot_node = slot_node_name(slot);
+        self.execute(
+            "block_resize",
+            Some(json!({
+                "node-name": slot_node,
+                "size": size_bytes,
+            })),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Reopens `slot<N>` back to its zero-overhead `slot<N>-null` node and optionally deletes
     /// the previously attached blockdev node.
     pub async fn detach_slot_to_null(

@@ -712,6 +712,20 @@ impl OskitClient {
         comment: Option<&str>,
         changes: Option<&[&str]>,
     ) -> Result<CommitResponse> {
+        self.commit_container_with_opts(container_id, repo, tag, comment, changes, false)
+            .await
+    }
+
+    /// `POST /commit` — commit a container/VM state into a new image with optional `--squash`.
+    pub async fn commit_container_with_opts(
+        &self,
+        container_id: &str,
+        repo: Option<&str>,
+        tag: Option<&str>,
+        comment: Option<&str>,
+        changes: Option<&[&str]>,
+        squash: bool,
+    ) -> Result<CommitResponse> {
         let mut params = vec![("container", container_id.to_string())];
         if let Some(r) = repo {
             params.push(("repo", r.to_string()));
@@ -721,6 +735,9 @@ impl OskitClient {
         }
         if let Some(c) = comment {
             params.push(("comment", c.to_string()));
+        }
+        if squash {
+            params.push(("squash", "1".to_string()));
         }
         if let Some(ch) = changes {
             for item in ch {
@@ -741,11 +758,37 @@ impl OskitClient {
         build_args: Option<&HashMap<String, String>>,
         no_cache: bool,
     ) -> Result<NdjsonStream<BuildProgress>> {
+        self.build_image_with_opts(
+            context_dir_or_tar,
+            dockerfile,
+            tag,
+            platform,
+            build_args,
+            no_cache,
+            false,
+        )
+        .await
+    }
+
+    /// `POST /build` — build an image with optional `--squash` flattening.
+    pub async fn build_image_with_opts(
+        &self,
+        context_dir_or_tar: impl Into<TarInput>,
+        dockerfile: Option<&str>,
+        tag: Option<&str>,
+        platform: Option<&str>,
+        build_args: Option<&HashMap<String, String>>,
+        no_cache: bool,
+        squash: bool,
+    ) -> Result<NdjsonStream<BuildProgress>> {
         let tar_bytes = match context_dir_or_tar.into() {
             TarInput::Bytes(b) => b,
             TarInput::Path(p) => pack_dir_contents(&p).await?,
         };
         let mut params = vec![("nocache", no_cache.to_string())];
+        if squash {
+            params.push(("squash", "1".to_string()));
+        }
         if let Some(df) = dockerfile {
             params.push(("dockerfile", df.to_string()));
         }
@@ -770,6 +813,33 @@ impl OskitClient {
             )
             .await?;
         Ok(NdjsonStream::new(resp.body))
+    }
+
+    /// `GET /images/get` — stream a Docker + OCI dual-compatible tar archive of one or more images (`docker save`).
+    pub async fn save_images_stream(&self, names: &[String]) -> Result<ByteStream> {
+        let params: Vec<(&str, String)> = names.iter().map(|n| ("names", n.clone())).collect();
+        let url = build_url(&self.vpath("/images/get"), &params);
+        let resp = self.send_expect_ok("GET", &url, &[], None).await?;
+        Ok(ByteStream::new(resp.body))
+    }
+
+    /// `POST /images/load` — stream a tar archive into `oskitd` (`docker load`) and return NDJSON progress.
+    pub async fn load_images_stream<R: AsyncRead + Unpin + Send>(
+        &self,
+        reader: R,
+        quiet: bool,
+    ) -> Result<NdjsonStream<ImageProgress>> {
+        let params = [("quiet", if quiet { "1" } else { "0" }.to_string())];
+        let url = build_url(&self.vpath("/images/load"), &params);
+        let resp = self
+            .transport
+            .request_stream("POST", &url, &[("Content-Type", "application/x-tar")], reader)
+            .await?;
+        if resp.is_success() {
+            Ok(NdjsonStream::new(resp.body))
+        } else {
+            Err(resp.into_api_error().await)
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -891,7 +961,20 @@ impl OskitClient {
 
     /// `POST /oskit/v1/snapshots/warmup` — pre-warm a `SharedRam` fast-boot snapshot.
     pub async fn warmup_snapshot(&self, req: &WarmupRequest) -> Result<WarmupResponse> {
-        self.post_json("/oskit/v1/snapshots/warmup", req).await
+        self.warmup_snapshot_with_tier(req, None).await
+    }
+
+    /// `POST /oskit/v1/snapshots/warmup` — pre-warm a snapshot with optional explicit `--tier`.
+    pub async fn warmup_snapshot_with_tier(
+        &self,
+        req: &WarmupRequest,
+        tier: Option<&str>,
+    ) -> Result<WarmupResponse> {
+        let url = match tier.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => build_url("/oskit/v1/snapshots/warmup", &[("tier", t.to_string())]),
+            None => "/oskit/v1/snapshots/warmup".to_string(),
+        };
+        self.post_json(&url, req).await
     }
 
     /// `GET /oskit/v1/snapshots` — list cached fast-boot snapshots.
@@ -945,12 +1028,75 @@ impl OskitClient {
         self.delete_json(&url).await
     }
 
+    /// `POST /oskit/v1/registry/mirrors` — register a pull mirror endpoint for an upstream registry.
+    pub async fn registry_mirror_add(&self, upstream: &str, mirror: &str) -> Result<RegistryConfig> {
+        let req = RegistryMirrorAddRequest {
+            upstream: upstream.to_string(),
+            mirror: mirror.to_string(),
+        };
+        self.post_json("/oskit/v1/registry/mirrors", &req).await
+    }
+
+    /// `DELETE /oskit/v1/registry/mirrors` — remove one mirror or all mirrors for an upstream registry.
+    pub async fn registry_mirror_remove(
+        &self,
+        upstream: &str,
+        mirror: Option<&str>,
+    ) -> Result<RegistryConfig> {
+        let mut params = vec![("upstream", upstream.to_string())];
+        if let Some(m) = mirror {
+            params.push(("mirror", m.to_string()));
+        }
+        let url = build_url("/oskit/v1/registry/mirrors", &params);
+        self.delete_json(&url).await
+    }
+
+    /// `POST /oskit/v1/images/manifest-create` — create or amend a locally staged manifest list.
+    pub async fn manifest_create(
+        &self,
+        req: &ManifestCreateRequest,
+    ) -> Result<ManifestCreateResponse> {
+        self.post_json("/oskit/v1/images/manifest-create", req).await
+    }
+
+    /// `GET /oskit/v1/images/manifest-inspect` — inspect a local staged manifest list or remote OCI Image Index.
+    pub async fn manifest_inspect(
+        &self,
+        reference: &str,
+        insecure: bool,
+        remote: bool,
+    ) -> Result<Value> {
+        let mut params = vec![("ref", reference.to_string())];
+        if insecure {
+            params.push(("insecure", "1".to_string()));
+        }
+        if remote {
+            params.push(("remote", "1".to_string()));
+        }
+        let url = build_url("/oskit/v1/images/manifest-inspect", &params);
+        self.get_json(&url).await
+    }
+
     /// `POST /oskit/v1/images/manifest-push` — push a multi-arch OCI Image Index combining local member images.
     pub async fn push_multiarch_manifest(
         &self,
         req: &ManifestPushRequest,
     ) -> Result<ManifestPushResponse> {
-        self.post_json("/oskit/v1/images/manifest-push", req).await
+        self.push_multiarch_manifest_with_opts(req, false).await
+    }
+
+    /// `POST /oskit/v1/images/manifest-push` — push a staged or ad-hoc multi-arch OCI Image Index.
+    pub async fn push_multiarch_manifest_with_opts(
+        &self,
+        req: &ManifestPushRequest,
+        purge: bool,
+    ) -> Result<ManifestPushResponse> {
+        let url = if purge {
+            build_url("/oskit/v1/images/manifest-push", &[("purge", "1".to_string())])
+        } else {
+            "/oskit/v1/images/manifest-push".to_string()
+        };
+        self.post_json(&url, req).await
     }
 
     /// `GET /oskit/v1/containers/{id}/vnc` — query the active VNC endpoint for a running VM.

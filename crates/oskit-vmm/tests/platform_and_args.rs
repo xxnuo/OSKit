@@ -9,11 +9,12 @@ use oskit_store::{
 };
 use oskit_vmm::{
     AccelBackend, AccelPlan, AgentSerialEndpoint, AgentTransportKind, Arch, BootConfig,
-    ColdDiskBus, DEFAULT_MTTCG_TB_SIZE_MIB, GuestPlatform, HYPERV_ENLIGHTENMENTS, HostPlatform,
-    IncomingSource, MACOS_AMD64_CPU_FEATURES, MTTCG_AMD64_CPU_MODEL, MTTCG_ARM64_CPU_MODEL,
-    MacosArm64Policy, MemoryBackendMode, NicModel, PREATTACHED_SLOT_COUNT, PlatformError,
-    QemuBinarySource, QemuCommandBuilder, QemuRuntimePaths, QmpEndpoint, SerialConsole,
-    StorageLayout, VncConfig, decode_applesmc_osk,
+    ColdDiskBus, DEFAULT_MTTCG_TB_SIZE_MIB, ExecutionTier, GuestPlatform, HYPERV_ENLIGHTENMENTS,
+    HostPlatform, IncomingSource, MACOS_AMD64_CPU_FEATURES, MTTCG_AMD64_CPU_MODEL,
+    MTTCG_ARM64_CPU_MODEL, MacosArm64Policy, MemoryBackendMode,
+    NicModel, PREATTACHED_SLOT_COUNT, PlatformError, QemuBinarySource, QemuCommandBuilder,
+    QemuRuntimePaths, QmpEndpoint, SerialConsole, StorageLayout, TierPolicy, VncConfig,
+    decode_applesmc_osk,
 };
 
 fn test_tmp_dir(name: &str) -> PathBuf {
@@ -803,4 +804,127 @@ fn universal_vmapple_and_three_tier_dispatch_across_all_six_hosts() {
     assert_ne!(rs_key.fingerprint(), tcg_key.fingerprint());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn three_tier_policy_resolution_supports_tier1_tier2_tier3_and_auto() {
+    assert_eq!("auto".parse::<TierPolicy>().unwrap(), TierPolicy::Auto);
+    assert_eq!("1".parse::<TierPolicy>().unwrap(), TierPolicy::Tier1);
+    assert_eq!("tier2".parse::<TierPolicy>().unwrap(), TierPolicy::Tier2);
+    assert_eq!("3".parse::<TierPolicy>().unwrap(), TierPolicy::Tier3);
+    assert!("invalid".parse::<TierPolicy>().is_err());
+
+    // Cross-arch Linux under Auto (without requires_full_kernel) routes to Tier 2 micro-VM!
+    for (host, guest, expected_microvm_guest, expected_accel) in [
+        (
+            HostPlatform::LinuxAmd64,
+            GuestPlatform::LinuxArm64,
+            GuestPlatform::LinuxAmd64,
+            AccelBackend::Kvm,
+        ),
+        (
+            HostPlatform::LinuxArm64,
+            GuestPlatform::LinuxAmd64,
+            GuestPlatform::LinuxArm64,
+            AccelBackend::Kvm,
+        ),
+        (
+            HostPlatform::DarwinArm64,
+            GuestPlatform::LinuxAmd64,
+            GuestPlatform::LinuxArm64,
+            AccelBackend::Hvf,
+        ),
+        (
+            HostPlatform::WindowsAmd64,
+            GuestPlatform::LinuxArm64,
+            GuestPlatform::LinuxAmd64,
+            AccelBackend::Whpx { migration_on: true },
+        ),
+    ] {
+        let auto_t2 = AccelPlan::resolve_with_tier(
+            host,
+            guest,
+            MacosArm64Policy::UniversalVmapple,
+            TierPolicy::Auto,
+            false,
+        )
+        .unwrap();
+        assert_eq!(auto_t2.requested_guest, guest);
+        assert_eq!(auto_t2.effective_guest, expected_microvm_guest);
+        assert_eq!(auto_t2.backend, expected_accel);
+        assert_eq!(
+            auto_t2.execution_tier(),
+            ExecutionTier::Tier2UserspaceMicroVm
+        );
+
+        let explicit_t2 = AccelPlan::resolve_with_tier(
+            host,
+            guest,
+            MacosArm64Policy::UniversalVmapple,
+            TierPolicy::Tier2,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_t2.execution_tier(),
+            ExecutionTier::Tier2UserspaceMicroVm
+        );
+
+        // When `requires_full_kernel = true`, Auto falls back to Tier 3 full-system!
+        let auto_k = AccelPlan::resolve_with_tier(
+            host,
+            guest,
+            MacosArm64Policy::UniversalVmapple,
+            TierPolicy::Auto,
+            true,
+        )
+        .unwrap();
+        assert_eq!(auto_k.effective_guest, guest);
+        assert_eq!(auto_k.execution_tier(), ExecutionTier::Tier3FullSystem);
+
+        // Explicit `--tier 3` routes to Tier 3 full-system!
+        let explicit_t3 = AccelPlan::resolve_with_tier(
+            host,
+            guest,
+            MacosArm64Policy::UniversalVmapple,
+            TierPolicy::Tier3,
+            false,
+        )
+        .unwrap();
+        assert_eq!(explicit_t3.effective_guest, guest);
+        assert_eq!(explicit_t3.execution_tier(), ExecutionTier::Tier3FullSystem);
+
+        // Explicit `--tier 1` on cross-arch must fail clearly.
+        assert!(
+            AccelPlan::resolve_with_tier(
+                host,
+                guest,
+                MacosArm64Policy::UniversalVmapple,
+                TierPolicy::Tier1,
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    // Non-Linux guests reject explicit `--tier 2` and use Tier 3 under Auto when cross-arch.
+    assert!(
+        AccelPlan::resolve_with_tier(
+            HostPlatform::LinuxAmd64,
+            GuestPlatform::WindowsArm64,
+            MacosArm64Policy::UniversalVmapple,
+            TierPolicy::Tier2,
+            false,
+        )
+        .is_err()
+    );
+    let win_cross = AccelPlan::resolve_with_tier(
+        HostPlatform::LinuxAmd64,
+        GuestPlatform::WindowsArm64,
+        MacosArm64Policy::UniversalVmapple,
+        TierPolicy::Auto,
+        false,
+    )
+    .unwrap();
+    assert_eq!(win_cross.execution_tier(), ExecutionTier::Tier3FullSystem);
 }

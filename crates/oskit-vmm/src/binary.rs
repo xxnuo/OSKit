@@ -175,6 +175,63 @@ impl QemuRuntimePaths {
             searched: self.searched_firmware.clone(),
         })
     }
+
+    /// Resolves the host `share/tier2` directory and static userspace translator filename
+    /// (e.g. `oskit-user-aarch64` or `oskit-user-x86_64`) for `guest_arch`.
+    pub fn tier2_translator_for(&self, guest_arch: Arch) -> Option<(PathBuf, String)> {
+        let candidates: &[&str] = match guest_arch {
+            Arch::Arm64 => &["oskit-user-aarch64", "qemu-aarch64-static"],
+            Arch::Amd64 => &["oskit-user-x86_64", "qemu-x86_64-static"],
+        };
+
+        let mut tier2_dirs = Vec::new();
+        if let Some(ref sd) = self.share_dir {
+            tier2_dirs.push(sd.join("tier2"));
+            if let Some(parent) = sd.parent() {
+                tier2_dirs.push(parent.join("tier2"));
+                tier2_dirs.push(parent.join("share").join("tier2"));
+            }
+        }
+        if let Some(rt) = env::var_os("OSKIT_RUNTIME_DIR") {
+            let rt_dir = PathBuf::from(rt);
+            tier2_dirs.push(rt_dir.join("share").join("tier2"));
+            tier2_dirs.push(rt_dir.join("tier2"));
+        }
+        for bin in [&self.qemu_x86_64, &self.qemu_aarch64].into_iter().flatten() {
+            if let Some(bin_dir) = bin.path.parent()
+                && let Some(prefix) = bin_dir.parent()
+            {
+                tier2_dirs.push(prefix.join("share").join("tier2"));
+                tier2_dirs.push(prefix.join("tier2"));
+            }
+        }
+        if let Some(home) = home_dir() {
+            tier2_dirs.push(
+                home.join(".oskit")
+                    .join("runtime")
+                    .join("share")
+                    .join("tier2"),
+            );
+        }
+        if let Ok(cwd) = env::current_dir() {
+            for anc in cwd.ancestors().take(4) {
+                tier2_dirs.push(anc.join(".tmp/runtime/share/tier2"));
+            }
+        }
+
+        for dir in tier2_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            for &name in candidates {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some((dir, name.to_string()));
+                }
+            }
+        }
+        None
+    }
 }
 
 fn exe_name(base: &str) -> String {

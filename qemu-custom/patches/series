@@ -3,5 +3,5 @@ windows/0002-io-channel-file-enable-binary-file-migration-channels-on-windows.pa
 windows/0003-whpx-arm64-support-opt-in-paused-snapshot-migration-with-vgicv3.patch
 windows/0004-mem-win32-support-cow-file-backed-ram-mapping-for-memory-backend.patch
 common/0005-util-thread-pool-prewarm-aio-workers-and-set-macos-p-core-qos.patch
-common/0006-vmapple-rootstock-port-headless-vmapple-Rootstock-ac.patch
-common/0007-virtio-rootstock-whpx-add-oskit-vsock-pci-SharedRam-.patch
+common/0006-vmapple-rootstock-port-headless-vmapple-rootstock-accel-ascendin.patch
+common/0007-virtio-rootstock-whpx-add-oskit-vsock-pci-sharedram-multi-restor.patch

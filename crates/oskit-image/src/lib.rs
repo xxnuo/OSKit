@@ -1,5 +1,6 @@
 //! OSKit OCI chunked VM image distribution, local `images.db` store, and `OSKitfile` builder.
 
+pub mod archive;
 pub mod bootstrap;
 pub mod chunker;
 pub mod error;
@@ -7,10 +8,14 @@ pub mod fat_seed;
 pub mod imagedb;
 pub mod macrecovery;
 pub mod oskitfile;
+pub mod qcow2_delta;
 pub mod reference;
 pub mod registry;
 pub mod spec;
 
+pub use archive::{
+    ArchiveExportReport, ArchiveImportReport, export_image_tar, import_image_tar,
+};
 pub use bootstrap::{
     DEFAULT_LINUX_DISTRO_DISK_BYTES, DEFAULT_MACOS_DISK_BYTES, DEFAULT_VIRTIO_WIN_ISO_URL,
     DEFAULT_WINDOWS_ADMIN_PASSWORD, DEFAULT_WINDOWS_DISK_BYTES, LinuxBootstrapMode,
@@ -22,10 +27,12 @@ pub use bootstrap::{
     prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
 };
 pub use chunker::{
-    DEFAULT_CHUNK_SIZE, DEFAULT_PULL_CONCURRENCY, LocalChunkSource, PackOptions, PackedBootLayer,
-    PackedChunk, PackedDisk, SparseWriteStats, SparseWriter, StreamChunkWriter,
-    apply_qcow2_delta_to_raw, copy_sparse_raw, decompress_zstd_chunk_to_sparse, is_all_zero,
-    pack_boot_dir_to_tar_zstd, pack_sparse_raw_to_chunks, seal_file_readonly, sha256_file,
+    DEFAULT_CHUNK_SIZE, DEFAULT_PULL_CONCURRENCY, DELTA_QCOW2_CLUSTER_BITS,
+    DELTA_QCOW2_CLUSTER_SIZE, LocalChunkSource, PackOptions, PackedBootLayer, PackedChunk,
+    PackedDeltaLayer, PackedDisk, SparseWriteStats, SparseWriter, StreamChunkWriter,
+    apply_delta_qcow2_zstd, apply_qcow2_delta_to_raw, clone_raw_cow_or_sparse, copy_sparse_raw,
+    decompress_zstd_chunk_to_sparse, is_all_zero, pack_boot_dir_to_tar_zstd,
+    pack_delta_qcow2_zstd, pack_sparse_raw_to_chunks, seal_file_readonly, sha256_file,
     sparse_allocated_bytes, unpack_boot_tar_zstd, unpack_chunks_to_sparse_raw,
 };
 pub use error::{ImageError, Result};
@@ -39,7 +46,8 @@ pub use fat_seed::{
     read_fat32_file, read_gpt_header,
 };
 pub use imagedb::{
-    ImageDb, ImageRecord, LocalImportRequest, PruneReport, RegistryConfig, RemoveReport,
+    DeltaImportRequest, ImageDb, ImageRecord, LocalImportRequest, ManifestListMember, PruneReport,
+    RegistryConfig, RemoveReport, StagedManifestList,
 };
 pub use macrecovery::{
     CHUNKLIST_ENTRY_SIZE, CHUNKLIST_FILE_VER_V1, CHUNKLIST_HEADER_SIZE, CHUNKLIST_MAGIC,

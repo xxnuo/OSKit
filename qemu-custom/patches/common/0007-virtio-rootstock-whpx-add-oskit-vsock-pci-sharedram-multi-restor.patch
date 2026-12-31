@@ -1,20 +1,12 @@
-From 39da8691aa5db7597baa6966e02effd9a1f38ecf Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: xxnuo <alexcheery5@gmail.com>
 Date: Wed, 30 Dec 2026 12:18:15 +0800
-Subject: [PATCH 7/7] virtio,rootstock,whpx: add oskit-vsock-pci, SharedRam
+Subject: [PATCH] virtio,rootstock,whpx: add oskit-vsock-pci, SharedRam
  multi-restore, and vring used_idx zero-init
 
----
- accel/rootstock/rootstock-all.c |  68 +---
- hw/virtio/meson.build           |   1 +
- hw/virtio/oskit-vsock-pci.c     | 673 ++++++++++++++++++++++++++++++++
- hw/virtio/virtio.c              |  13 +
- target/arm/whpx/whpx-all.c      |   1 -
- 5 files changed, 704 insertions(+), 52 deletions(-)
- create mode 100644 hw/virtio/oskit-vsock-pci.c
 
 diff --git a/accel/rootstock/rootstock-all.c b/accel/rootstock/rootstock-all.c
-index afef91d..0997b7e 100644
+index afef91d9462cd7b6ab6087686afc486301c1a739..0997b7e481673d7b14b5475c7c3632af332ed252 100644
 --- a/accel/rootstock/rootstock-all.c
 +++ b/accel/rootstock/rootstock-all.c
 @@ -3466,41 +3466,14 @@ static bool look_at_file(const char *name, SavedFile *file)
@@ -109,7 +101,7 @@ index afef91d..0997b7e 100644
          }
      }
 diff --git a/hw/virtio/meson.build b/hw/virtio/meson.build
-index b59f455..ffd7df5 100644
+index b59f455a51149cb5581511ee4e8ad77f13e47234..ffd7df50aa219098445942a309c5295fa40c07ce 100644
 --- a/hw/virtio/meson.build
 +++ b/hw/virtio/meson.build
 @@ -66,6 +66,7 @@ system_virtio_ss.add(when: 'CONFIG_VIRTIO_NSM', if_true: [files('cbor-helpers.c'
@@ -122,7 +114,7 @@ index b59f455..ffd7df5 100644
  virtio_pci_ss.add(when: 'CONFIG_VHOST_USER_BLK', if_true: files('vhost-user-blk-pci.c'))
 diff --git a/hw/virtio/oskit-vsock-pci.c b/hw/virtio/oskit-vsock-pci.c
 new file mode 100644
-index 0000000..5a7dbc1
+index 0000000000000000000000000000000000000000..5a7dbc159dd6542674799ecf2bcecbb41463adc2
 --- /dev/null
 +++ b/hw/virtio/oskit-vsock-pci.c
 @@ -0,0 +1,673 @@
@@ -800,7 +792,7 @@ index 0000000..5a7dbc1
 +
 +type_init(oskit_vsock_register_types)
 diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
-index 7445a11..27ca6f8 100644
+index 7445a1127a66e1111b45d7e58bfbf19db60c4359..27ca6f8f9781ff205d193bcd2f88127ff3885205 100644
 --- a/hw/virtio/virtio.c
 +++ b/hw/virtio/virtio.c
 @@ -328,6 +328,19 @@ void virtio_init_region_cache(VirtIODevice *vdev, int n)
@@ -824,7 +816,7 @@ index 7445a11..27ca6f8 100644
      if (old) {
          call_rcu(old, virtio_free_region_cache, rcu);
 diff --git a/target/arm/whpx/whpx-all.c b/target/arm/whpx/whpx-all.c
-index a98dea6..87bd111 100644
+index a98dea6f9328088d9a1e0202443287b03f81a312..87bd111e71012ca080258dbef13a9a8f5d8f123e 100644
 --- a/target/arm/whpx/whpx-all.c
 +++ b/target/arm/whpx/whpx-all.c
 @@ -1051,7 +1051,6 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
@@ -835,6 +827,3 @@ index a98dea6..87bd111 100644
  
      if (mc->get_vgic_bases) {
          if (!mc->get_vgic_bases(ms, &dist_base, &redist_base)) {
--- 
-2.98.0
-

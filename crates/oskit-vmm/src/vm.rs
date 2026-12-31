@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oskit_net::NetBackendAttachment;
-use oskit_proto::{GuestBindMountSpec, InitInstanceRequest, MountSpec, NetConfig};
+use oskit_proto::{GuestBindMountSpec, InitInstanceRequest, MountSpec, NetConfig, Tier2RootfsSpec};
 use oskit_store::{
     BindMountSpec, BindMountTransport, DiskAttachment, HostFsServer, OverlayStrategy,
     RootDiskManager, RootDiskPrepareOpts, VhostUserFsDaemon, VhostUserFsDescriptor,
@@ -23,7 +23,9 @@ use crate::args::{
 };
 use crate::binary::{HostCapabilitiesReport, QemuRuntimePaths, probe_host_capabilities};
 use crate::error::{VmmError, VmmResult};
-use crate::platform::{AccelPlan, GuestOs, GuestPlatform, HostPlatform, MacosArm64Policy};
+use crate::platform::{
+    AccelPlan, ExecutionTier, GuestOs, GuestPlatform, HostPlatform, MacosArm64Policy, TierPolicy,
+};
 use crate::qmp::QmpClient;
 use crate::snapshot::{
     AttachedVolumeSpec, RestoreSnapshotRequest, RestoreTimings, SnapshotKey, SnapshotManager,
@@ -37,6 +39,29 @@ use crate::vz_macos::{AppleVzConfig, AppleVzMacDriver, VmmBackendKind};
 
 const PERSISTED_STATE_FILENAME: &str = "vm.state.json";
 const PID_FILENAME: &str = "vm.pid";
+
+/// Fixed block device serial assigned to the cross-architecture target rootfs disk in Tier 2 cold boot.
+pub const TIER2_ROOT_SERIAL: &str = "oskit-tier2-root";
+/// Read-only L3 bind-mount path inside the Tier 2 micro-VM exposing static userspace translators.
+pub const TIER2_TRANSLATOR_GUEST_DIR: &str = "/run/oskit-tier2";
+
+/// Host-architecture Linux micro-VM configuration used when executing cross-architecture Linux
+/// guests under [`ExecutionTier::Tier2UserspaceMicroVm`].
+#[derive(Debug, Clone)]
+pub struct Tier2MicroVmConfig {
+    /// Host-architecture micro-VM image identifier (used in `+tier2` `SharedRam` `SnapshotKey`).
+    pub host_image_id: String,
+    /// Read-only `base.raw` disk of the host-architecture Linux micro-VM.
+    pub host_base_raw_disk: PathBuf,
+    /// Boot configuration (typically `BootConfig::DirectKernel`) for the host micro-VM.
+    pub host_boot: BootConfig,
+    /// Optional explicit host directory containing `oskit-user-{aarch64,x86_64}`.
+    pub translator_host_dir: Option<PathBuf>,
+    /// Optional filesystem hint for the cross-architecture rootfs disk.
+    pub guest_fs_type: Option<String>,
+    /// Mount the cross-architecture rootfs disk read-only.
+    pub read_only: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,11 +105,15 @@ pub struct VmSpec {
     pub image_id: String,
     pub guest: GuestPlatform,
     pub macos_arm64_policy: MacosArm64Policy,
+    pub tier_policy: TierPolicy,
+    pub requires_full_kernel: bool,
+    pub tier2_microvm: Option<Tier2MicroVmConfig>,
     pub cpus: u32,
     pub memory_mib: u64,
     pub ephemeral: bool,
     pub base_raw_disk: Option<PathBuf>,
     pub root_disk_size_bytes: Option<u64>,
+    pub root_disk_resize: bool,
     pub overlay_strategy: OverlayStrategy,
     pub cold_disk_bus: ColdDiskBus,
     pub boot: BootConfig,
@@ -125,11 +154,15 @@ impl VmSpec {
             image_id: image_id.into(),
             guest,
             macos_arm64_policy: MacosArm64Policy::Reject,
+            tier_policy: TierPolicy::Auto,
+            requires_full_kernel: false,
+            tier2_microvm: None,
             cpus: GuestPlatform::default_cpus(host_cpus),
             memory_mib: guest.default_memory_mib(),
             ephemeral: false,
             base_raw_disk: None,
             root_disk_size_bytes: None,
+            root_disk_resize: false,
             overlay_strategy: OverlayStrategy::Auto,
             cold_disk_bus: ColdDiskBus::VirtioBlk,
             boot: BootConfig::None,
@@ -272,8 +305,94 @@ impl VmManager {
         probe_host_capabilities()
     }
 
+    fn resolve_tier2_assets(
+        &self,
+        spec: &VmSpec,
+    ) -> Result<(Tier2MicroVmConfig, PathBuf, String), String> {
+        let Some(ref cfg) = spec.tier2_microvm else {
+            return Err(format!(
+                "Tier 2 execution for {} on host {} requires a local host-architecture Linux base image (`linux/{}`); import or pull a `linux/{}` base image first",
+                spec.guest,
+                self.host,
+                self.host.arch().oci_str(),
+                self.host.arch().oci_str(),
+            ));
+        };
+        if !cfg.host_base_raw_disk.is_file() {
+            return Err(format!(
+                "Tier 2 host micro-VM base disk does not exist: {}",
+                cfg.host_base_raw_disk.display()
+            ));
+        }
+
+        let target_arch = spec.guest.arch();
+        let candidates: &[&str] = match target_arch {
+            crate::platform::Arch::Arm64 => &["oskit-user-aarch64", "qemu-aarch64-static"],
+            crate::platform::Arch::Amd64 => &["oskit-user-x86_64", "qemu-x86_64-static"],
+        };
+
+        if let Some(ref explicit_dir) = cfg.translator_host_dir {
+            for &name in candidates {
+                if explicit_dir.join(name).is_file() {
+                    return Ok((cfg.clone(), explicit_dir.clone(), name.to_string()));
+                }
+            }
+            return Err(format!(
+                "Tier 2 userspace translator for '{}' not found in {}",
+                target_arch,
+                explicit_dir.display()
+            ));
+        }
+
+        if let Some((dir, fname)) = self.runtime.tier2_translator_for(target_arch) {
+            return Ok((cfg.clone(), dir, fname));
+        }
+
+        Err(format!(
+            "Tier 2 static userspace translator (`{}`) not found in runtime `share/tier2` directory",
+            candidates[0]
+        ))
+    }
+
+    /// Resolves the effective [`AccelPlan`] for `spec`, seamlessly falling back from `Tier 2` to
+    /// `Tier 3` under [`TierPolicy::Auto`] when host micro-VM base assets or static translators
+    /// are unavailable, or returning an actionable error when [`TierPolicy::Tier2`] was explicitly requested.
+    pub fn resolve_plan_for_spec(&self, spec: &VmSpec) -> VmmResult<AccelPlan> {
+        let plan = AccelPlan::resolve_with_tier(
+            self.host,
+            spec.guest,
+            spec.macos_arm64_policy,
+            spec.tier_policy,
+            spec.requires_full_kernel,
+        )?;
+        if plan.execution_tier() == ExecutionTier::Tier2UserspaceMicroVm
+            && let Err(reason) = self.resolve_tier2_assets(spec)
+        {
+            if spec.tier_policy == TierPolicy::Auto {
+                warn!(
+                    vm_id = %spec.vm_id,
+                    guest = %spec.guest,
+                    reason = %reason,
+                    "Tier 2 micro-VM prerequisites unavailable under Auto policy; falling back to Tier 3 full-system emulation"
+                );
+                let mut fb = AccelPlan::resolve_with_tier(
+                    self.host,
+                    spec.guest,
+                    spec.macos_arm64_policy,
+                    TierPolicy::Tier3,
+                    true,
+                )?;
+                fb.fallback_note = Some(reason);
+                return Ok(fb);
+            }
+            return Err(VmmError::InvalidConfig(reason));
+        }
+        Ok(plan)
+    }
+
     pub fn snapshot_key_for(&self, spec: &VmSpec) -> VmmResult<SnapshotKey> {
-        let plan = AccelPlan::resolve_with_policy(self.host, spec.guest, spec.macos_arm64_policy)?;
+        let plan = self.resolve_plan_for_spec(spec)?;
+        let is_tier2 = plan.execution_tier() == ExecutionTier::Tier2UserspaceMicroVm;
         let qemu_ver = if plan.uses_apple_vz() {
             "apple-vz".to_string()
         } else {
@@ -283,10 +402,22 @@ impl VmManager {
                 .version
                 .clone()
                 .unwrap_or_else(|| "unknown".to_string());
-            format!("{ver}+{}", plan.backend.label())
+            if is_tier2 {
+                format!("{ver}+{}+tier2", plan.backend.label())
+            } else {
+                format!("{ver}+{}", plan.backend.label())
+            }
+        };
+        let key_image_id = if is_tier2 {
+            spec.tier2_microvm
+                .as_ref()
+                .map(|c| c.host_image_id.as_str())
+                .unwrap_or(spec.image_id.as_str())
+        } else {
+            spec.image_id.as_str()
         };
         Ok(SnapshotKey::new(
-            &spec.image_id,
+            key_image_id,
             plan.effective_guest,
             spec.cpus,
             spec.memory_mib,
@@ -374,31 +505,34 @@ impl VmManager {
 
     /// Captures or refreshes a `SharedRam` CoW warmup snapshot (or native `AppleVz` state snapshot) for `spec`.
     pub async fn warmup(&self, spec: VmSpec) -> VmmResult<SnapshotMetadata> {
-        let plan = AccelPlan::resolve_with_policy(self.host, spec.guest, spec.macos_arm64_policy)?;
+        let plan = self.resolve_plan_for_spec(&spec)?;
         if plan.uses_apple_vz() {
             return self.warmup_apple_vz(spec, plan).await;
         }
+        let is_tier2 = plan.execution_tier() == ExecutionTier::Tier2UserspaceMicroVm;
         let qemu_bin = self.runtime.binary_for(plan.effective_guest.arch())?;
-        let ver = qemu_bin
-            .version
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string());
-        let key = SnapshotKey::new(
-            &spec.image_id,
-            plan.effective_guest,
-            spec.cpus,
-            spec.memory_mib,
-            format!("{ver}+{}", plan.backend.label()),
-        );
-        let boot = self.resolve_boot_config(&spec.boot, plan.effective_guest.arch(), &PathBuf::new())?;
+        let key = self.snapshot_key_for(&spec)?;
+        let (warmup_base_raw, warmup_disk_size, warmup_boot_src) = if is_tier2 {
+            let (cfg, _, _) = self
+                .resolve_tier2_assets(&spec)
+                .map_err(VmmError::InvalidConfig)?;
+            (Some(cfg.host_base_raw_disk), None, cfg.host_boot)
+        } else {
+            (spec.base_raw_disk, spec.root_disk_size_bytes, spec.boot)
+        };
+        let boot = self.resolve_boot_config(
+            &warmup_boot_src,
+            plan.effective_guest.arch(),
+            &PathBuf::new(),
+        )?;
         self.snapshots
             .create_warmup_snapshot(WarmupSnapshotRequest {
                 key,
                 plan,
                 qemu_bin: qemu_bin.path.clone(),
                 share_dir: self.runtime.share_dir.clone(),
-                base_raw_disk: spec.base_raw_disk,
-                root_disk_size_bytes: spec.root_disk_size_bytes,
+                base_raw_disk: warmup_base_raw,
+                root_disk_size_bytes: warmup_disk_size,
                 overlay_strategy: spec.overlay_strategy,
                 boot,
                 opencore_esp: spec.opencore_esp,
@@ -419,10 +553,11 @@ impl VmManager {
     /// falling back to `boot_cold` (or building a warmup snapshot first if `auto_warmup_on_miss`
     /// is enabled) when no matching snapshot exists.
     pub async fn boot_warm(&self, spec: VmSpec) -> VmmResult<RunningVm> {
-        let plan = AccelPlan::resolve_with_policy(self.host, spec.guest, spec.macos_arm64_policy)?;
+        let plan = self.resolve_plan_for_spec(&spec)?;
         if plan.uses_apple_vz() {
             return self.boot_warm_apple_vz(spec, plan).await;
         }
+        let is_tier2 = plan.execution_tier() == ExecutionTier::Tier2UserspaceMicroVm;
         // VNC, `vhost-user-fs`, or non-VirtIO driverless fallback buses modify PCI topology
         // relative to the SharedRam snapshot template and therefore run cold.
         let has_vhost_fs = spec
@@ -436,15 +571,16 @@ impl VmManager {
         // Windows do not resize live block devices on QMP `blockdev-reopen` (nor can XNU perform
         // a writable `IOMedia` re-probe on a read-only VirtIO disk), so route custom-sized or
         // macOS read-only L2 volumes through `Direct` cold boot.
-        let non_linux_vol_needs_cold =
-            !matches!(spec.guest, GuestPlatform::LinuxAmd64 | GuestPlatform::LinuxArm64)
-                && spec.volumes.iter().any(|v| {
-                    v.attachment.virtual_size_bytes != oskit_store::DEFAULT_VOLUME_SIZE_BYTES
-                        || (matches!(
-                            spec.guest,
-                            GuestPlatform::MacosAmd64 | GuestPlatform::MacosArm64
-                        ) && v.attachment.readonly)
-                });
+        let non_linux_vol_needs_cold = !matches!(
+            plan.effective_guest,
+            GuestPlatform::LinuxAmd64 | GuestPlatform::LinuxArm64
+        ) && spec.volumes.iter().any(|v| {
+            v.attachment.virtual_size_bytes != oskit_store::DEFAULT_VOLUME_SIZE_BYTES
+                || (matches!(
+                    plan.effective_guest,
+                    GuestPlatform::MacosAmd64 | GuestPlatform::MacosArm64
+                ) && v.attachment.readonly)
+        });
         if spec.vnc.is_some() || has_vhost_fs || non_virtio_override || non_linux_vol_needs_cold {
             info!(
                 vm_id = %spec.vm_id,
@@ -482,11 +618,71 @@ impl VmManager {
             .path
             .clone();
         let instance_dir = self.instances_dir.join(&spec.vm_id);
-        let (fs_servers, vhost_user_fs) = split_bind_mounts(&spec.bind_mounts);
-        let guest_binds = guest_bind_mounts(&spec.bind_mounts);
+        fs::create_dir_all(&instance_dir).map_err(|e| VmmError::io_path(&instance_dir, e))?;
+
+        let effective_root_resize = should_request_root_resize(&spec);
+        let mut restore_volumes = spec.volumes.clone();
+        let mut restore_binds = spec.bind_mounts.clone();
+        let mut tier2_cross_root: Option<DiskAttachment> = None;
+        let mut tier2_rootfs_spec: Option<Tier2RootfsSpec> = None;
+
+        let (restore_base_raw, restore_root_dir, restore_root_size) = if is_tier2 {
+            let (tier2_cfg, translator_dir, translator_filename) = self
+                .resolve_tier2_assets(&spec)
+                .map_err(VmmError::InvalidConfig)?;
+            let target_base = spec.base_raw_disk.as_ref().ok_or_else(|| {
+                VmmError::InvalidConfig(
+                    "Tier 2 execution requires a target cross-architecture base_raw_disk"
+                        .to_string(),
+                )
+            })?;
+            let mut cross_disk = self.root_disk_mgr.prepare_root_disk(&RootDiskPrepareOpts {
+                base_raw: target_base.clone(),
+                instance_dir: instance_dir.clone(),
+                target_size_bytes: spec.root_disk_size_bytes,
+                vcpus: spec.cpus,
+                ephemeral: spec.ephemeral,
+                strategy: spec.overlay_strategy,
+            })?;
+            cross_disk.serial = TIER2_ROOT_SERIAL.to_string();
+            cross_disk.iothread_id = oskit_store::VOLUME_IOTHREAD_ID.to_string();
+            cross_disk.readonly = tier2_cfg.read_only;
+            cross_disk.write_cache = !tier2_cfg.read_only;
+
+            restore_volumes.insert(
+                0,
+                AttachedVolumeSpec {
+                    attachment: cross_disk.clone(),
+                    mount: None,
+                },
+            );
+            append_tier2_translator_bind(&mut restore_binds, &translator_dir)?;
+
+            tier2_rootfs_spec = Some(Tier2RootfsSpec {
+                guest_arch: spec.guest.arch().qemu_suffix().to_string(),
+                disk_serial: crate::args::slot_serial(1),
+                translator_bin: Some(format!(
+                    "{TIER2_TRANSLATOR_GUEST_DIR}/{translator_filename}"
+                )),
+                fs_type: tier2_cfg.guest_fs_type,
+                read_only: tier2_cfg.read_only,
+            });
+            tier2_cross_root = Some(cross_disk);
+
+            (
+                Some(tier2_cfg.host_base_raw_disk),
+                Some(instance_dir.join("microvm")),
+                None,
+            )
+        } else {
+            (spec.base_raw_disk.clone(), None, spec.root_disk_size_bytes)
+        };
+
+        let (fs_servers, vhost_user_fs) = split_bind_mounts(&restore_binds);
+        let guest_binds = guest_bind_mounts(&restore_binds);
 
         let t0 = Instant::now();
-        let bundle = self
+        let bundle = match self
             .snapshots
             .restore_from_snapshot(RestoreSnapshotRequest {
                 vm_id: spec.vm_id.clone(),
@@ -495,11 +691,14 @@ impl VmManager {
                 qemu_bin,
                 share_dir: self.runtime.share_dir.clone(),
                 instance_dir: instance_dir.clone(),
-                ephemeral: spec.ephemeral,
-                base_raw_disk: spec.base_raw_disk.clone(),
-                root_disk_size_bytes: spec.root_disk_size_bytes,
+                ephemeral: spec.ephemeral || is_tier2,
+                base_raw_disk: restore_base_raw,
+                root_disk_instance_dir: restore_root_dir,
+                root_disk_size_bytes: restore_root_size,
+                root_disk_resize: effective_root_resize,
+                tier2_rootfs: tier2_rootfs_spec,
                 overlay_strategy: spec.overlay_strategy,
-                volumes: spec.volumes.clone(),
+                volumes: restore_volumes,
                 bind_mounts: guest_binds,
                 fs_servers,
                 vhost_user_fs,
@@ -514,8 +713,20 @@ impl VmManager {
                 agent_timeout: spec.agent_timeout,
                 qmp_timeout: spec.qmp_timeout,
             })
-            .await?;
+            .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                if let Some(ref cross) = tier2_cross_root
+                    && spec.ephemeral
+                {
+                    let _ = RootDiskManager::cleanup_instance_disk(cross);
+                }
+                return Err(err);
+            }
+        };
 
+        let effective_root_disk = tier2_cross_root.or(bundle.root_disk);
         let boot_duration_ms = t0.elapsed().as_millis() as u64;
         if let Some(pid) = bundle.child.id() {
             write_persisted_state(
@@ -523,7 +734,7 @@ impl VmManager {
                 &spec.vm_id,
                 pid,
                 spec.ephemeral,
-                bundle.root_disk.as_ref().map(|d| d.path.clone()),
+                effective_root_disk.as_ref().map(|d| d.path.clone()),
             )?;
         }
 
@@ -534,7 +745,7 @@ impl VmManager {
             memory_mib: spec.memory_mib,
             ephemeral: spec.ephemeral,
             instance_dir,
-            root_disk: bundle.root_disk,
+            root_disk: effective_root_disk,
             boot_kind: BootKind::WarmSnapshot,
             boot_duration_ms,
             restore_timings: Some(bundle.timings),
@@ -556,12 +767,14 @@ impl VmManager {
     }
 
     async fn boot_cold_with_kind(&self, spec: VmSpec, boot_kind: BootKind) -> VmmResult<RunningVm> {
-        let plan = AccelPlan::resolve_with_policy(self.host, spec.guest, spec.macos_arm64_policy)?;
+        let plan = self.resolve_plan_for_spec(&spec)?;
         if plan.uses_apple_vz() {
             return self.boot_apple_vz(spec, plan, boot_kind).await;
         }
 
         let t0 = Instant::now();
+        let is_tier2 = plan.execution_tier() == ExecutionTier::Tier2UserspaceMicroVm;
+        let effective_root_resize = should_request_root_resize(&spec);
         let qemu_bin = self
             .runtime
             .binary_for(plan.effective_guest.arch())?
@@ -570,21 +783,90 @@ impl VmManager {
         let instance_dir = self.instances_dir.join(&spec.vm_id);
         fs::create_dir_all(&instance_dir).map_err(|e| VmmError::io_path(&instance_dir, e))?;
 
-        let root_disk = if let Some(ref base_raw) = spec.base_raw_disk {
-            Some(self.root_disk_mgr.prepare_root_disk(&RootDiskPrepareOpts {
-                base_raw: base_raw.clone(),
+        let mut effective_bind_mounts = spec.bind_mounts.clone();
+        let mut tier2_rootfs_spec: Option<Tier2RootfsSpec> = None;
+
+        let (qemu_boot_root, tracked_root_disk, boot_src, mut direct_vols) = if is_tier2 {
+            let (tier2_cfg, translator_dir, translator_filename) = self
+                .resolve_tier2_assets(&spec)
+                .map_err(VmmError::InvalidConfig)?;
+            let target_base = spec.base_raw_disk.as_ref().ok_or_else(|| {
+                VmmError::InvalidConfig(
+                    "Tier 2 execution requires a target cross-architecture base_raw_disk"
+                        .to_string(),
+                )
+            })?;
+            let mut cross_disk = self.root_disk_mgr.prepare_root_disk(&RootDiskPrepareOpts {
+                base_raw: target_base.clone(),
                 instance_dir: instance_dir.clone(),
                 target_size_bytes: spec.root_disk_size_bytes,
                 vcpus: spec.cpus,
                 ephemeral: spec.ephemeral,
                 strategy: spec.overlay_strategy,
-            })?)
+            })?;
+            cross_disk.serial = TIER2_ROOT_SERIAL.to_string();
+            cross_disk.iothread_id = oskit_store::VOLUME_IOTHREAD_ID.to_string();
+            cross_disk.readonly = tier2_cfg.read_only;
+            cross_disk.write_cache = !tier2_cfg.read_only;
+
+            let microvm_dir = instance_dir.join("microvm");
+            let microvm_root = match self.root_disk_mgr.prepare_root_disk(&RootDiskPrepareOpts {
+                base_raw: tier2_cfg.host_base_raw_disk,
+                instance_dir: microvm_dir,
+                target_size_bytes: None,
+                vcpus: spec.cpus,
+                ephemeral: true,
+                strategy: spec.overlay_strategy,
+            }) {
+                Ok(d) => d,
+                Err(e) => {
+                    cleanup_instance_files(&instance_dir, spec.ephemeral, Some(&cross_disk));
+                    return Err(VmmError::Store(e));
+                }
+            };
+
+            if let Err(e) = append_tier2_translator_bind(&mut effective_bind_mounts, &translator_dir)
+            {
+                cleanup_instance_files(&instance_dir, spec.ephemeral, Some(&cross_disk));
+                return Err(e);
+            }
+
+            tier2_rootfs_spec = Some(Tier2RootfsSpec {
+                guest_arch: spec.guest.arch().qemu_suffix().to_string(),
+                disk_serial: TIER2_ROOT_SERIAL.to_string(),
+                translator_bin: Some(format!(
+                    "{TIER2_TRANSLATOR_GUEST_DIR}/{translator_filename}"
+                )),
+                fs_type: tier2_cfg.guest_fs_type,
+                read_only: tier2_cfg.read_only,
+            });
+
+            let mut vols = Vec::with_capacity(1 + spec.volumes.len());
+            vols.push(cross_disk.clone());
+            vols.extend(spec.volumes.iter().map(|v| v.attachment.clone()));
+
+            (Some(microvm_root), Some(cross_disk), tier2_cfg.host_boot, vols)
         } else {
-            None
+            let root_disk = if let Some(ref base_raw) = spec.base_raw_disk {
+                Some(self.root_disk_mgr.prepare_root_disk(&RootDiskPrepareOpts {
+                    base_raw: base_raw.clone(),
+                    instance_dir: instance_dir.clone(),
+                    target_size_bytes: spec.root_disk_size_bytes,
+                    vcpus: spec.cpus,
+                    ephemeral: spec.ephemeral,
+                    strategy: spec.overlay_strategy,
+                })?)
+            } else {
+                None
+            };
+            let vols: Vec<DiskAttachment> =
+                spec.volumes.iter().map(|v| v.attachment.clone()).collect();
+            (root_disk.clone(), root_disk, spec.boot.clone(), vols)
         };
+        let root_disk = tracked_root_disk;
 
         let boot =
-            self.resolve_boot_config(&spec.boot, plan.effective_guest.arch(), &instance_dir)?;
+            self.resolve_boot_config(&boot_src, plan.effective_guest.arch(), &instance_dir)?;
         let qmp_ep = allocate_qmp_endpoint(&instance_dir)?;
         let agent_ep = allocate_agent_serial_endpoint(&instance_dir)?;
         let (effective_vsock_cid, effective_agent_transport) =
@@ -592,7 +874,7 @@ impl VmManager {
         let serial_log = instance_dir.join("serial.log");
         let stderr_log = instance_dir.join("stderr.log");
         let (fs_servers, vhost_specs, vhost_guest_mounts) =
-            prepare_cold_bind_mounts(&spec.bind_mounts, &instance_dir, &self.instances_dir)?;
+            prepare_cold_bind_mounts(&effective_bind_mounts, &instance_dir, &self.instances_dir)?;
 
         let vhost_user_fs: Vec<VhostUserFsDescriptor> =
             vhost_specs.iter().map(|(desc, _)| desc.clone()).collect();
@@ -629,8 +911,7 @@ impl VmManager {
             None
         };
 
-        let direct_vols: Vec<DiskAttachment> =
-            spec.volumes.iter().map(|v| v.attachment.clone()).collect();
+        let _ = &mut direct_vols;
 
         let resolved_vnc = match spec.vnc {
             Some(ref v) => {
@@ -655,7 +936,7 @@ impl VmManager {
         let args = match QemuCommandBuilder::new(plan.clone(), spec.cpus, spec.memory_mib)
             .memory_mode(MemoryBackendMode::ColdRam)
             .storage(StorageLayout::Direct {
-                root: root_disk.clone(),
+                root: qemu_boot_root,
                 volumes: direct_vols,
             })
             .cold_disk_bus(spec.cold_disk_bus)
@@ -754,11 +1035,22 @@ impl VmManager {
                     hostname: spec.hostname.clone().or_else(|| Some(spec.vm_id.clone())),
                     network: spec.guest_net_config.clone(),
                     mounts,
-                    bind_mounts: guest_bind_mounts(&spec.bind_mounts),
+                    bind_mounts: guest_bind_mounts(&effective_bind_mounts),
                     env: spec.env.clone(),
                     unix_time_ns: Some(now_unix_nanos()),
+                    root_disk_resize: effective_root_resize,
+                    tier2_rootfs: tier2_rootfs_spec.clone(),
                 };
-                let _ = client.init_instance(&init_req).await?;
+                let init_resp = client.init_instance(&init_req).await?;
+                if !init_resp.warnings.is_empty() {
+                    warn!(vm_id = %spec.vm_id, warnings = ?init_resp.warnings, "OP_INIT_INSTANCE warnings");
+                }
+                if tier2_rootfs_spec.is_some() && !init_resp.tier2_ready {
+                    return Err(VmmError::Backend(format!(
+                        "Tier 2 rootfs setup failed inside micro-VM: {:?}",
+                        init_resp.warnings
+                    )));
+                }
                 Some(client)
             } else {
                 None
@@ -1145,6 +1437,8 @@ impl VmManager {
             bind_mounts: guest_bind_mounts(&spec.bind_mounts),
             env: spec.env.clone(),
             unix_time_ns: Some(now_unix_nanos()),
+            root_disk_resize: should_request_root_resize(spec),
+            tier2_rootfs: None,
         };
         let _ = client.init_instance(&init_req).await?;
         Ok(client)
@@ -1822,6 +2116,48 @@ fn write_persisted_state(
     Ok(())
 }
 
+fn should_request_root_resize(spec: &VmSpec) -> bool {
+    if spec.root_disk_resize {
+        return true;
+    }
+    let Some(target) = spec.root_disk_size_bytes else {
+        return false;
+    };
+    let Some(ref base_raw) = spec.base_raw_disk else {
+        return false;
+    };
+    fs::metadata(base_raw)
+        .map(|m| m.len() > 0 && target > m.len())
+        .unwrap_or(false)
+}
+
+fn append_tier2_translator_bind(
+    mounts: &mut Vec<HostBindMountAttachment>,
+    translator_dir: &Path,
+) -> VmmResult<()> {
+    let next_vol_id = mounts
+        .iter()
+        .map(|m| m.vol_id)
+        .max()
+        .map_or(0, |max_id| max_id.saturating_add(1));
+    let server = Arc::new(HostFsServer::new(translator_dir, true).map_err(VmmError::Store)?);
+    let mut spec = BindMountSpec::new(
+        translator_dir.to_path_buf(),
+        TIER2_TRANSLATOR_GUEST_DIR.to_string(),
+        true,
+        true,
+    );
+    spec.transport = BindMountTransport::OskitFs;
+    mounts.push(HostBindMountAttachment {
+        vol_id: next_vol_id,
+        spec,
+        server,
+        vhost_socket: None,
+        dax_window_bytes: 0,
+    });
+    Ok(())
+}
+
 fn cleanup_instance_files(
     instance_dir: &Path,
     ephemeral: bool,
@@ -1834,6 +2170,10 @@ fn cleanup_instance_files(
         }
         unseal_and_remove_dir(instance_dir);
     } else {
+        let microvm_dir = instance_dir.join("microvm");
+        if microvm_dir.exists() {
+            unseal_and_remove_dir(&microvm_dir);
+        }
         for name in [
             "qmp.sock",
             "agent.sock",

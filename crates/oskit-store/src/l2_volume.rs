@@ -38,6 +38,19 @@ pub enum VolumeMountMode {
     ExclusiveRw,
     ReadOnly,
     SharedCow,
+    SharedCowTransient,
+}
+
+impl VolumeMountMode {
+    /// Returns `true` for CoW overlay modes (`SharedCow` and `SharedCowTransient`).
+    pub fn is_cow(self) -> bool {
+        matches!(self, Self::SharedCow | Self::SharedCowTransient)
+    }
+
+    /// Returns `true` when the CoW session may be promoted to a new baseline generation (`:cow`).
+    pub fn allows_promotion(self) -> bool {
+        matches!(self, Self::SharedCow)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -121,6 +134,7 @@ pub struct VolumeCowSession {
     pub volume_name: String,
     pub vm_id: String,
     pub session_id: String,
+    pub mode: VolumeMountMode,
     pub base_generation: u64,
     pub base_path: PathBuf,
     pub overlay_path: PathBuf,
@@ -157,13 +171,21 @@ impl VolumeLease {
         self.cow_session.as_ref()
     }
 
-    /// Detach the underlying `VolumeCowSession` so it can be passed to `VolumeManager::commit_cow_session`.
-    pub fn into_cow_session(mut self) -> Option<VolumeCowSession> {
+    /// Detach `(mode, session)` from this lease, setting `keep_overlay_on_drop = true`
+    /// and releasing lock handles so the caller can invoke `commit_cow_session` or
+    /// `discard_cow_session` after the VM process exits.
+    pub fn take_cow_session(&mut self) -> Option<(VolumeMountMode, VolumeCowSession)> {
         let mut session = self.cow_session.take()?;
         session.keep_overlay_on_drop = true;
+        let mode = self.mode;
         self.release_inner();
-        Some(session)
+        Some((mode, session))
     }
+
+    /// Detach the underlying `VolumeCowSession` so it can be passed to `VolumeManager::commit_cow_session`.
+    pub fn into_cow_session(mut self) -> Option<VolumeCowSession> {
+        self.take_cow_session().map(|(_, session)| session)
+     }
 
     /// Explicitly release this mount lease (locks and any un-detached transient CoW overlay).
     pub fn release(mut self) {
@@ -192,7 +214,7 @@ impl VolumeLease {
                     VolumeMountMode::ReadOnly => {
                         state.readonly_count = state.readonly_count.saturating_sub(1);
                     }
-                    VolumeMountMode::SharedCow => {}
+                    VolumeMountMode::SharedCow | VolumeMountMode::SharedCowTransient => {}
                 }
             }
         }
@@ -216,10 +238,111 @@ impl VolumeManager {
     pub fn new(volumes_dir: impl Into<PathBuf>) -> StoreResult<Self> {
         let dir = volumes_dir.into();
         fs::create_dir_all(&dir).map_err(|e| StoreError::io_path(&dir, e))?;
-        Ok(Self {
+        let mgr = Self {
             volumes_dir: dir,
             registry: Arc::new(Mutex::new(LockRegistry::default())),
-        })
+        };
+        if let Err(err) = mgr.cleanup_orphan_overlays() {
+            tracing::warn!("failed cleaning orphan volume CoW overlays during startup: {err}");
+        }
+        Ok(mgr)
+    }
+
+    /// Scans all volume `cow/` directories and removes unpromoted orphan overlay files left behind
+    /// by a crashed daemon whenever the volume has no active lock (`OsFileLock::try_lock_exclusive`).
+    pub fn cleanup_orphan_overlays(&self) -> StoreResult<usize> {
+        if !self.volumes_dir.exists() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        for entry in
+            fs::read_dir(&self.volumes_dir).map_err(|e| StoreError::io_path(&self.volumes_dir, e))?
+        {
+            let entry = entry.map_err(|e| StoreError::io_path(&self.volumes_dir, e))?;
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let vol_dir = entry.path();
+            if !vol_dir.join("meta.json").is_file() {
+                continue;
+            }
+            let vol_name = entry.file_name().to_string_lossy().into_owned();
+            {
+                let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(state) = reg.volumes.get(&vol_name)
+                    && (state.exclusive_owner.is_some()
+                        || state.readonly_count > 0
+                        || state.cow_sessions > 0)
+                {
+                    continue;
+                }
+            }
+
+            let cow_dir = vol_dir.join("cow");
+            let gen_dir = vol_dir.join("generations");
+            let has_cow_entries = cow_dir
+                .is_dir()
+                .then(|| fs::read_dir(&cow_dir).ok())
+                .flatten()
+                .is_some_and(|mut rd| rd.next().is_some());
+            let has_gen_tmp = gen_dir
+                .is_dir()
+                .then(|| fs::read_dir(&gen_dir).ok())
+                .flatten()
+                .is_some_and(|rd| {
+                    rd.flatten().any(|e| {
+                        let n = e.file_name();
+                        let s = n.to_string_lossy();
+                        s.starts_with(".gen-") && s.ends_with(".tmp")
+                    })
+                });
+
+            if !has_cow_entries && !has_gen_tmp {
+                continue;
+            }
+
+            let lock_path = vol_dir.join(".volume.lock");
+            let Ok(_lock) = OsFileLock::try_lock_exclusive(&lock_path) else {
+                continue;
+            };
+
+            if cow_dir.is_dir()
+                && let Ok(rd) = fs::read_dir(&cow_dir)
+            {
+                for item in rd.flatten() {
+                    let p = item.path();
+                    if p.is_dir() {
+                        if fs::remove_dir_all(&p).is_ok() {
+                            removed += 1;
+                        }
+                    } else {
+                        let _ = unseal_writable(&p);
+                        if fs::remove_file(&p).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+
+            if gen_dir.is_dir()
+                && let Ok(rd) = fs::read_dir(&gen_dir)
+            {
+                for item in rd.flatten() {
+                    let fname = item.file_name();
+                    let s = fname.to_string_lossy();
+                    if s.starts_with(".gen-") && s.ends_with(".tmp") {
+                        let p = item.path();
+                        let _ = unseal_writable(&p);
+                        if fs::remove_file(&p).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+
+            let _ = gc_old_generations(&vol_dir, &[]);
+        }
+        Ok(removed)
     }
 
     pub fn volumes_dir(&self) -> &Path {
@@ -469,7 +592,7 @@ impl VolumeManager {
                     released: false,
                 })
             }
-            VolumeMountMode::SharedCow => {
+            VolumeMountMode::SharedCow | VolumeMountMode::SharedCowTransient => {
                 // Hold shared OS lock briefly while cloning the frozen baseline.
                 let _snap_guard = OsFileLock::try_lock_shared(&lock_path).map_err(|e| {
                     StoreError::VolumeConflict {
@@ -554,6 +677,7 @@ impl VolumeManager {
                     volume_name: name.to_string(),
                     vm_id: vm_id.to_string(),
                     session_id,
+                    mode,
                     base_generation,
                     base_path: backing_path.unwrap_or(base_path),
                     overlay_path,
@@ -577,10 +701,24 @@ impl VolumeManager {
         }
     }
 
-    /// Atomically promote a finished `SharedCow` session into the next immutable baseline generation.
-    /// Fails with `StoreError::VolumeConflict` if another writer advanced the generation meanwhile.
-    pub fn commit_cow_session(&self, mut session: VolumeCowSession) -> StoreResult<VolumeMetadata> {
-        validate_volume_name(&session.volume_name)?;
+    /// Attempts to promote a finished `SharedCow` session into the next immutable baseline
+    /// generation. On conflict or validation error, returns `(err, session)` so the caller
+    /// may explicitly invoke [`VolumeManager::discard_cow_session`].
+    pub fn try_commit_cow_session(
+        &self,
+        mut session: VolumeCowSession,
+    ) -> Result<VolumeMetadata, (StoreError, VolumeCowSession)> {
+        if let Err(e) = validate_volume_name(&session.volume_name) {
+            return Err((e, session));
+        }
+        if !session.mode.allows_promotion() {
+            let err = StoreError::VolumeConflict {
+                name: session.volume_name.clone(),
+                reason: "transient SharedCowTransient (:cow-ro) session cannot be promoted"
+                    .to_string(),
+            };
+            return Err((err, session));
+        }
         let vol_dir = self.volume_dir(&session.volume_name);
         let lock_path = vol_dir.join(".volume.lock");
 
@@ -588,68 +726,87 @@ impl VolumeManager {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = reg.volumes.get(&session.volume_name) {
                 if let Some(owner) = &state.exclusive_owner {
-                    return Err(StoreError::VolumeConflict {
+                    let err = StoreError::VolumeConflict {
                         name: session.volume_name.clone(),
                         reason: format!("exclusive writer {owner} is active"),
-                    });
+                    };
+                    return Err((err, session));
                 }
                 if state.readonly_count > 0 {
-                    return Err(StoreError::VolumeConflict {
+                    let err = StoreError::VolumeConflict {
                         name: session.volume_name.clone(),
                         reason: "read-only mounts are active".to_string(),
-                    });
+                    };
+                    return Err((err, session));
                 }
             }
         }
 
-        let _lock = OsFileLock::try_lock_exclusive(&lock_path).map_err(|e| {
-            StoreError::VolumeConflict {
-                name: session.volume_name.clone(),
-                reason: format!("failed to acquire lock for CoW commit: {e}"),
+        let _lock = match OsFileLock::try_lock_exclusive(&lock_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                let err = StoreError::VolumeConflict {
+                    name: session.volume_name.clone(),
+                    reason: format!("failed to acquire lock for CoW commit: {e}"),
+                };
+                return Err((err, session));
             }
-        })?;
+        };
 
-        let mut meta = read_metadata(&vol_dir, &session.volume_name)?;
+        let mut meta = match read_metadata(&vol_dir, &session.volume_name) {
+            Ok(m) => m,
+            Err(e) => return Err((e, session)),
+        };
         if meta.generation != session.base_generation {
-            return Err(StoreError::VolumeConflict {
+            let err = StoreError::VolumeConflict {
                 name: session.volume_name.clone(),
                 reason: format!(
                     "stale generation: session based on gen {}, current is gen {}",
                     session.base_generation, meta.generation
                 ),
-            });
+            };
+            return Err((err, session));
         }
 
         let new_gen = meta.generation + 1;
         let gen_dir = vol_dir.join("generations");
-        fs::create_dir_all(&gen_dir).map_err(|e| StoreError::io_path(&gen_dir, e))?;
+        if let Err(e) = fs::create_dir_all(&gen_dir).map_err(|e| StoreError::io_path(&gen_dir, e)) {
+            return Err((e, session));
+        }
         let new_rel = format!("generations/gen-{new_gen}.raw");
         let new_abs = vol_dir.join(&new_rel);
 
         match session.format {
             DiskFormat::Raw => {
-                fs::rename(&session.overlay_path, &new_abs)
-                    .map_err(|e| StoreError::io_path(&new_abs, e))?;
+                if let Err(e) =
+                    fs::rename(&session.overlay_path, &new_abs).map_err(|e| StoreError::io_path(&new_abs, e))
+                {
+                    return Err((e, session));
+                }
             }
             DiskFormat::Qcow2 => {
                 let tmp_raw = gen_dir.join(format!(".gen-{new_gen}.tmp"));
                 if let Err(e) = convert_qcow2_to_raw(&session.overlay_path, &tmp_raw) {
                     let _ = fs::remove_file(&tmp_raw);
-                    return Err(e);
+                    return Err((e, session));
                 }
                 if let Err(e) = fs::rename(&tmp_raw, &new_abs) {
                     let _ = fs::remove_file(&tmp_raw);
-                    return Err(StoreError::io_path(&new_abs, e));
+                    return Err((StoreError::io_path(&new_abs, e), session));
                 }
                 let _ = fs::remove_file(&session.overlay_path);
             }
         }
 
-        seal_readonly_base(&new_abs)?;
+        if let Err(e) = seal_readonly_base(&new_abs) {
+            return Err((e, session));
+        }
         meta.generation = new_gen;
         meta.baseline_file = new_rel;
         meta.updated_at_unix = now_unix_secs();
-        write_metadata(&vol_dir, &meta)?;
+        if let Err(e) = write_metadata(&vol_dir, &meta) {
+            return Err((e, session));
+        }
 
         // Session overlay has been promoted; prevent Drop from deleting it.
         session.keep_overlay_on_drop = true;
@@ -666,6 +823,19 @@ impl VolumeManager {
         let _ = gc_old_generations(&vol_dir, &active_gens);
 
         Ok(meta)
+    }
+
+    /// Atomically promote a finished `SharedCow` session into the next immutable baseline generation.
+    /// Fails with `StoreError::VolumeConflict` if another writer advanced the generation meanwhile,
+    /// automatically discarding the unpromoted transient overlay so zero orphan files remain.
+    pub fn commit_cow_session(&self, session: VolumeCowSession) -> StoreResult<VolumeMetadata> {
+        match self.try_commit_cow_session(session) {
+            Ok(meta) => Ok(meta),
+            Err((err, session)) => {
+                let _ = self.discard_cow_session(session);
+                Err(err)
+            }
+        }
     }
 
     pub fn discard_cow_session(&self, mut session: VolumeCowSession) -> StoreResult<()> {

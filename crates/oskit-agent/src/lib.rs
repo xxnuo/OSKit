@@ -1,3 +1,4 @@
+pub mod batch_release;
 #[cfg(target_os = "linux")]
 pub mod fuse_linux;
 #[cfg(unix)]

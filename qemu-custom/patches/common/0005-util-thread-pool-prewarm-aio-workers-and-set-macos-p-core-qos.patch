@@ -4,13 +4,9 @@ Date: Mon, 28 Dec 2026 22:03:39 +0800
 Subject: [PATCH] util/thread-pool: prewarm AIO workers and set macOS P-Core
  QoS
 
----
- util/qemu-thread-posix.c | 10 ++++++++++
- util/thread-pool.c       | 33 ++++++++++++++++++++++++++++++++-
- 2 files changed, 42 insertions(+), 1 deletion(-)
 
 diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
-index 089606c..9c76d85 100644
+index 089606c93fb8a0ce7b86b8a18b7ba66668c09b39..9c76d853990b8aa56557f3a9e3143403760d3d66 100644
 --- a/util/qemu-thread-posix.c
 +++ b/util/qemu-thread-posix.c
 @@ -21,6 +21,9 @@
@@ -38,7 +34,7 @@ index 089606c..9c76d85 100644
      QEMU_TSAN_ANNOTATE_THREAD_NAME(qemu_thread_args->name);
      g_free(qemu_thread_args->name);
 diff --git a/util/thread-pool.c b/util/thread-pool.c
-index 4e75191..5a8aa77 100644
+index 4e75191c983e080a3df7f757c084f6d3edc7cd9f..5a8aa776ef2511c9a11479ea9d1a9ec59f50ca65 100644
 --- a/util/thread-pool.c
 +++ b/util/thread-pool.c
 @@ -292,12 +292,43 @@ int coroutine_fn thread_pool_submit_co(ThreadPoolFunc *func, void *arg)

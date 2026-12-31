@@ -35,7 +35,7 @@ pub use platform::{
     AccelBackend, AccelPlan, Arch, DEFAULT_MTTCG_TB_SIZE_MIB, ExecutionTier, GuestOs,
     GuestPlatform, HYPERV_ENLIGHTENMENTS, HostOs, HostPlatform, MACOS_AMD64_CPU_FEATURES,
     MAX_MTTCG_VCPUS, MTTCG_AMD64_CPU_MODEL, MTTCG_ARM64_CPU_MODEL, MTTCG_MACOS_ARM64_CPU_MODEL,
-    MacosArm64Policy, PlatformError, clamp_tcg_vcpus, format_macos_smp_arg,
+    MacosArm64Policy, PlatformError, TierPolicy, clamp_tcg_vcpus, format_macos_smp_arg,
 };
 pub use qmp::{QmpClient, QmpError, QmpEvent, QmpStatus, QmpVersion};
 pub use snapshot::{
@@ -48,8 +48,8 @@ pub use snapshot::{
 };
 pub use vm::{
     BootKind, HostBindMountAttachment, PersistedVmRecord, RunningVm, StaleCleanupReport,
-    VmManager, VmManagerConfig, VmMetrics, VmSpec, VmState, is_vm_process_alive,
-    read_process_start_token,
+    TIER2_ROOT_SERIAL, TIER2_TRANSLATOR_GUEST_DIR, Tier2MicroVmConfig, VmManager,
+    VmManagerConfig, VmMetrics, VmSpec, VmState, is_vm_process_alive, read_process_start_token,
 };
 #[cfg(unix)]
 pub use vz_macos::spawn_dgram_to_stream_l2_bridge;

@@ -1,0 +1,44 @@
+# Production Self-Hosted GitHub Actions Runner Image Recipe for OSKit (Windows)
+# Builds on an OSKit Windows base image (windows/amd64 or windows/arm64) with persistent
+# L1 C:\cache NTFS CoW toolchain volume, L2 cache preload hooks, and SharedRam warm snapshot.
+
+ARG BASE_IMAGE=oskit/windows-base:ltsc2025
+ARG RUNNER_VERSION=2.323.0
+ARG RUNNER_ARCH=x64
+ARG RUNNER_SHA256=
+ARG RUNNER_ALLOW_UNVERIFIED=0
+
+FROM ${BASE_IMAGE}
+
+RESOURCES cpus=4 memory=8G disk=64G
+
+LABEL org.opencontainers.image.title="OSKit GitHub Actions Runner (Windows)" \
+      org.opencontainers.image.description="Ephemeral self-hosted Windows GitHub Actions runner tuned for OSKit L1/L2 caching and SharedRam CoW warm snapshot restore" \
+      io.oskit.template="runner/github-runner-windows" \
+      io.oskit.runner.version="${RUNNER_VERSION}" \
+      io.oskit.runner.arch="${RUNNER_ARCH}"
+
+COPY bootstrap-actions-runner-windows.ps1 C:/oskit-runner/bootstrap-actions-runner-windows.ps1
+
+RUN powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\oskit-runner\bootstrap-actions-runner-windows.ps1 -Version "${RUNNER_VERSION}" -Arch "${RUNNER_ARCH}" -Sha256 "${RUNNER_SHA256}" -AllowUnverified "${RUNNER_ALLOW_UNVERIFIED}" -InstallDir "C:\actions-runner" -CacheDir "C:\cache" -WorkDir "C:\workspace" && del /f /q C:\oskit-runner\bootstrap-actions-runner-windows.ps1
+
+ENV RUNNER_INSTALL_DIR='C:\actions-runner' \
+    RUNNER_CACHE_DIR='C:\cache' \
+    RUNNER_TOOL_CACHE='C:\cache\toolcache' \
+    CARGO_HOME='C:\cache\cargo' \
+    RUSTUP_HOME='C:\cache\rustup' \
+    GRADLE_USER_HOME='C:\cache\gradle' \
+    GOMODCACHE='C:\cache\gomod' \
+    GOCACHE='C:\cache\gocache' \
+    PNPM_HOME='C:\cache\pnpm' \
+    NPM_CONFIG_CACHE='C:\cache\npm' \
+    SCCACHE_DIR='C:\cache\sccache' \
+    UV_CACHE_DIR='C:\cache\uv' \
+    HOMEBREW_CACHE='C:\cache\homebrew' \
+    ACTIONS_RUNNER_HOOK_JOB_STARTED='C:\oskit-runner\job-started-hook.cmd'
+
+WORKDIR C:\workspace
+VOLUME ["C:\\cache", "C:\\workspace"]
+ENTRYPOINT ["C:\\actions-runner\\oskit-runner-entrypoint.cmd"]
+
+WARMUP SNAPSHOT

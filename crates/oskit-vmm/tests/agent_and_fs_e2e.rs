@@ -104,6 +104,7 @@ async fn real_oskit_agent_e2e_hello_init_concurrent_exec_credit_window_and_archi
             bind_mounts: Vec::new(),
             env: vec![("OSKIT_GLOBAL_TAG".to_string(), "warm-instance-007".to_string())],
             unix_time_ns: None,
+            ..Default::default()
         })
         .await
         .expect("OP_INIT_INSTANCE");

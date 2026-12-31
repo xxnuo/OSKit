@@ -278,6 +278,7 @@ pub fn spawn_dgram_to_stream_l2_bridge(
 // ============================================================================
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(unused_unsafe)]
 mod imp {
     use std::fs::OpenOptions;
     use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
@@ -289,7 +290,19 @@ mod imp {
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::{AllocAnyThread, msg_send};
     use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
-    use objc2_virtualization::*;
+    use objc2_virtualization::{
+        VZBootLoader, VZDiskImageStorageDeviceAttachment, VZEntropyDeviceConfiguration,
+        VZFileHandleNetworkDeviceAttachment, VZFileHandleSerialPortAttachment,
+        VZGenericPlatformConfiguration, VZLinuxBootLoader, VZMACAddress,
+        VZMemoryBalloonDeviceConfiguration, VZNATNetworkDeviceAttachment,
+        VZNetworkDeviceConfiguration, VZPlatformConfiguration, VZSerialPortConfiguration,
+        VZSocketDeviceConfiguration, VZStorageDeviceConfiguration,
+        VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
+        VZVirtioEntropyDeviceConfiguration, VZVirtioNetworkDeviceConfiguration,
+        VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
+        VZVirtioTraditionalMemoryBalloonDeviceConfiguration, VZVirtualMachine,
+        VZVirtualMachineConfiguration, VZVirtualMachineState,
+    };
     use oskit_net::format_mac;
     use oskit_store::create_sparse_raw;
     use tokio::net::UnixStream;

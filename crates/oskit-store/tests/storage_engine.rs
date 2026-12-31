@@ -560,3 +560,165 @@ fn host_fs_sandbox_escape_and_microbatch_roundtrip() {
     assert!(matches!(ro.mkdir("nope", 0o755), Err(StoreError::ReadOnly)));
     assert!(ro.statfs().unwrap().bsize > 0);
 }
+
+#[test]
+fn volume_cow_take_session_conflict_discard_transient_and_orphan_cleanup() {
+    let dir = test_root("l2-cow-lifecycle");
+    let _guard = CleanupDir(dir.clone());
+    let volumes_root = dir.join("volumes");
+    let vols = VolumeManager::new(&volumes_root).expect("create VolumeManager");
+
+    vols.create_volume(
+        "rk-toolchain",
+        VolumeCreateOpts {
+            size_bytes: Some(8 * 1024 * 1024),
+            fs_type: VolumeFsType::Raw,
+            driver_opts: BTreeMap::new(),
+            labels: BTreeMap::new(),
+        },
+    )
+    .expect("create rk-toolchain volume");
+
+    let cow_dir = volumes_root.join("rk-toolchain/cow");
+
+    // 1. Concurrent SharedCow promotion + VolumeConflict + discard_cow_session zero residue.
+    let mut lease_a = vols
+        .acquire_mount("rk-toolchain", "job-a", VolumeMountMode::SharedCow)
+        .unwrap();
+    let mut lease_b = vols
+        .acquire_mount("rk-toolchain", "job-b", VolumeMountMode::SharedCow)
+        .unwrap();
+    let mut lease_c = vols
+        .acquire_mount("rk-toolchain", "job-c", VolumeMountMode::SharedCow)
+        .unwrap();
+
+    // Write distinct markers into each session overlay.
+    for (path, byte) in [
+        (&lease_a.attachment.path, 0xA1u8),
+        (&lease_b.attachment.path, 0xB2u8),
+        (&lease_c.attachment.path, 0xC3u8),
+    ] {
+        let mut f = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        f.seek(SeekFrom::Start(4096)).unwrap();
+        f.write_all(&[byte; 4096]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let (mode_a, sess_a) = lease_a.take_cow_session().expect("take session a");
+    assert_eq!(mode_a, VolumeMountMode::SharedCow);
+    assert!(mode_a.is_cow() && mode_a.allows_promotion());
+    assert!(lease_a.take_cow_session().is_none(), "second take must be None");
+    // Overlay stays alive on disk after `take_cow_session` even if `lease_a` is dropped.
+    let overlay_a = sess_a.overlay_path.clone();
+    drop(lease_a);
+    assert!(overlay_a.exists(), "overlay_a must survive lease drop");
+
+    let (mode_b, sess_b) = lease_b.take_cow_session().expect("take session b");
+    assert_eq!(mode_b, VolumeMountMode::SharedCow);
+    let overlay_b = sess_b.overlay_path.clone();
+    drop(lease_b);
+
+    let (_, sess_c) = lease_c.take_cow_session().expect("take session c");
+    let overlay_c = sess_c.overlay_path.clone();
+    drop(lease_c);
+
+    // Promote session A -> generation 1.
+    let meta1 = vols.commit_cow_session(sess_a).expect("promote session a");
+    assert_eq!(meta1.generation, 1);
+    assert!(!overlay_a.exists(), "promoted overlay_a moved out of cow/");
+
+    // Session B fails via try_commit_cow_session with VolumeConflict -> explicit discard_cow_session leaves 0 residue.
+    let (conflict_err, sess_b_back) = vols
+        .try_commit_cow_session(sess_b)
+        .expect_err("stale session b must fail with VolumeConflict");
+    assert!(matches!(conflict_err, StoreError::VolumeConflict { .. }));
+    vols.discard_cow_session(sess_b_back)
+        .expect("discard stale session b");
+    assert!(!overlay_b.exists(), "discarded overlay_b must be deleted");
+
+    // Session C fails via commit_cow_session with VolumeConflict -> auto-discarded with 0 residue.
+    assert!(matches!(
+        vols.commit_cow_session(sess_c),
+        Err(StoreError::VolumeConflict { .. })
+    ));
+    assert!(!overlay_c.exists(), "auto-discarded overlay_c must be deleted");
+    assert_eq!(
+        fs::read_dir(&cow_dir).unwrap().count(),
+        0,
+        "cow/ directory must have zero residual files after conflict handling"
+    );
+    assert_eq!(vols.inspect_volume("rk-toolchain").unwrap().active_cow_sessions, 0);
+
+    // 2. SharedCowTransient (:cow-ro): writable at runtime, always discarded on exit, baseline untouched.
+    let mut lease_ro_cow = vols
+        .acquire_mount("rk-toolchain", "job-transient", VolumeMountMode::SharedCowTransient)
+        .unwrap();
+    assert!(!lease_ro_cow.attachment.readonly, ":cow-ro overlay must be writable at runtime");
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lease_ro_cow.attachment.path)
+            .unwrap();
+        let mut inherited = [0u8; 4096];
+        f.seek(SeekFrom::Start(4096)).unwrap();
+        f.read_exact(&mut inherited).unwrap();
+        assert_eq!(inherited, [0xA1u8; 4096], "transient CoW sees promoted gen 1");
+        f.seek(SeekFrom::Start(4096)).unwrap();
+        f.write_all(&[0xEEu8; 4096]).unwrap();
+        f.sync_all().unwrap();
+    }
+    let (t_mode, t_sess) = lease_ro_cow.take_cow_session().unwrap();
+    assert_eq!(t_mode, VolumeMountMode::SharedCowTransient);
+    assert!(t_mode.is_cow() && !t_mode.allows_promotion());
+    let t_overlay = t_sess.overlay_path.clone();
+    // Even if accidentally passed to commit_cow_session, SharedCowTransient is rejected and cleaned up!
+    assert!(matches!(
+        vols.commit_cow_session(t_sess),
+        Err(StoreError::VolumeConflict { .. })
+    ));
+    assert!(!t_overlay.exists());
+    assert_eq!(vols.inspect_volume("rk-toolchain").unwrap().metadata.generation, 1);
+
+    // Verify baseline still holds 0xA1, not 0xEE.
+    let verify_ro = vols
+        .acquire_mount("rk-toolchain", "verify-ro", VolumeMountMode::ReadOnly)
+        .unwrap();
+    let mut check_buf = [0u8; 4096];
+    let mut vf = fs::File::open(&verify_ro.attachment.path).unwrap();
+    vf.seek(SeekFrom::Start(4096)).unwrap();
+    vf.read_exact(&mut check_buf).unwrap();
+    assert_eq!(check_buf, [0xA1u8; 4096]);
+    verify_ro.release();
+
+    // 3. Crash orphan cleanup in VolumeManager::new:
+    // Simulate a crashed daemon that left behind orphan `.raw` / `.qcow2` files in `cow/`
+    // and an incomplete `.gen-2.tmp` in `generations/`.
+    let orphan_raw = cow_dir.join("crashed-vm-deadbeef.raw");
+    let orphan_qcow2 = cow_dir.join("crashed-vm-feedface.qcow2");
+    let orphan_gen_tmp = volumes_root.join("rk-toolchain/generations/.gen-2.tmp");
+    fs::write(&orphan_raw, vec![0x77u8; 4096]).unwrap();
+    seal_readonly_base(&orphan_raw).unwrap();
+    fs::write(&orphan_qcow2, vec![0x88u8; 4096]).unwrap();
+    fs::write(&orphan_gen_tmp, vec![0x99u8; 4096]).unwrap();
+
+    // While an active ReadOnly lock is held on the volume, startup scan must NOT touch locked volume.
+    let active_ro = vols
+        .acquire_mount("rk-toolchain", "active-holder", VolumeMountMode::ReadOnly)
+        .unwrap();
+    let _vols_while_locked = VolumeManager::new(&volumes_root).unwrap();
+    assert!(orphan_raw.exists(), "locked volume must not have cow/ touched");
+    active_ro.release();
+    drop(vols);
+
+    // Once unlocked (simulating daemon restart after crash), VolumeManager::new cleans all orphans!
+    let vols_restarted = VolumeManager::new(&volumes_root).expect("restart VolumeManager");
+    assert!(!orphan_raw.exists(), "orphan raw overlay must be cleaned on startup");
+    assert!(!orphan_qcow2.exists(), "orphan qcow2 overlay must be cleaned on startup");
+    assert!(!orphan_gen_tmp.exists(), "orphan .gen-2.tmp must be cleaned on startup");
+    assert_eq!(fs::read_dir(&cow_dir).unwrap().count(), 0);
+    assert_eq!(
+        vols_restarted.inspect_volume("rk-toolchain").unwrap().metadata.generation,
+        1
+    );
+}

@@ -4,17 +4,9 @@ Date: Mon, 28 Dec 2026 22:03:29 +0800
 Subject: [PATCH] mem/win32: support CoW file-backed RAM mapping for
  memory-backend-file
 
----
- backends/hostmem-file.c   |   2 +-
- include/qemu/mmap-alloc.h |   4 ++
- include/system/memory.h   |   2 +-
- system/memory.c           |   2 +-
- system/physmem.c          |  24 +++++---
- util/oslib-win32.c        | 126 ++++++++++++++++++++++++++++++++++++++
- 6 files changed, 148 insertions(+), 12 deletions(-)
 
 diff --git a/backends/hostmem-file.c b/backends/hostmem-file.c
-index 6ad9cad..a3b0081 100644
+index 6ad9cad0320d6e2ed7805a05fa8b09eb005a1fa3..a3b00815e8bc4a2bcd009be2553ff3884b9d9f41 100644
 --- a/backends/hostmem-file.c
 +++ b/backends/hostmem-file.c
 @@ -39,7 +39,7 @@ struct HostMemoryBackendFile {
@@ -27,7 +19,7 @@ index 6ad9cad..a3b0081 100644
                 object_get_typename(OBJECT(backend)));
      return false;
 diff --git a/include/qemu/mmap-alloc.h b/include/qemu/mmap-alloc.h
-index 8344daa..c8261a7 100644
+index 8344daaa03f2d48819fdd3d6f1fef862b8eacd3a..c8261a72ec288ae915fb8242e0518b7a1ef1b677 100644
 --- a/include/qemu/mmap-alloc.h
 +++ b/include/qemu/mmap-alloc.h
 @@ -1,6 +1,10 @@
@@ -42,7 +34,7 @@ index 8344daa..c8261a7 100644
      QEMU_FS_TYPE_UNKNOWN = 0,
      QEMU_FS_TYPE_TMPFS,
 diff --git a/include/system/memory.h b/include/system/memory.h
-index 027ca81..c140d5d 100644
+index 027ca81bd2e1f4282f09b825b19e410a220abda4..c140d5d7092284baa27b96c4ba42c6f2c7115287 100644
 --- a/include/system/memory.h
 +++ b/include/system/memory.h
 @@ -1166,7 +1166,7 @@ bool memory_region_init_resizeable_ram(MemoryRegion *mr,
@@ -55,7 +47,7 @@ index 027ca81..c140d5d 100644
  /**
   * memory_region_init_ram_from_file:  Initialize RAM memory region with a
 diff --git a/system/memory.c b/system/memory.c
-index 56c5dd6..1f1fb30 100644
+index 56c5dd6c8abdbebc1617315235c7fcf079a7715f..1f1fb30a05f8039dca0e0c4f7d3509912d4f21a2 100644
 --- a/system/memory.c
 +++ b/system/memory.c
 @@ -1562,7 +1562,7 @@ bool memory_region_init_resizeable_ram(MemoryRegion *mr,
@@ -68,7 +60,7 @@ index 56c5dd6..1f1fb30 100644
                                        const char *name, uint64_t size,
                                        uint64_t align, uint32_t ram_flags,
 diff --git a/system/physmem.c b/system/physmem.c
-index a7300bb..d1b0134 100644
+index a7300bb9d970bf13056cef969828b38e722097a3..d1b013429c197cd4be7316ceae04993edaaeea83 100644
 --- a/system/physmem.c
 +++ b/system/physmem.c
 @@ -80,9 +80,7 @@
@@ -151,7 +143,7 @@ index a7300bb..d1b0134 100644
          qemu_ram_munmap(block->fd, block->host, block->max_length);
          close(block->fd);
 diff --git a/util/oslib-win32.c b/util/oslib-win32.c
-index 5f3e8f4..f92dfd6 100644
+index 5f3e8f4d9801a6002d865ac9de20e5e582effd4d..f92dfd6d6e84176fbf316fa2ecfefb075231fe55 100644
 --- a/util/oslib-win32.c
 +++ b/util/oslib-win32.c
 @@ -34,6 +34,7 @@

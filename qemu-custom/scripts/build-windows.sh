@@ -5,10 +5,13 @@
 #   - oskit-qemu-aarch64.exe
 #
 # Modes:
-#   --mingw          Cross-compile directly using host MinGW64 toolchain & sysroot
-#   --docker         Cross-compile inside Fedora MinGW64 container into .tmp/runtime-windows
+#   --mingw          Cross-compile directly using host MinGW toolchain & sysroot
+#   --docker         Cross-compile inside container into .tmp/runtime-windows[-arm64]
 #   --syntax-check   Validate all OSKit Win32 & WHPX (x86_64 + arm64) C patches using
 #                    local x86_64-w64-mingw32-gcc and clang --target=aarch64-w64-mingw32
+#
+# Options:
+#   --arch <arch>    Target Windows architecture: x86_64 (default) or aarch64
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,9 +28,14 @@ export TMP="$TMPDIR"
 source "$CUSTOM_DIR/VERSION"
 
 MODE="auto"
-CROSS_PREFIX="${CROSS_PREFIX:-x86_64-w64-mingw32-}"
-BUILD_DIR="${BUILD_DIR:-$OSKIT_ROOT/.tmp/qemu-build/windows}"
-OUT_DIR="${OUT_DIR:-$OSKIT_ROOT/.tmp/runtime-windows}"
+ARCH="${ARCH:-x86_64}"
+CROSS_PREFIX_SET=0
+BUILD_DIR_SET=0
+OUT_DIR_SET=0
+SYSROOT_DIR="${SYSROOT_DIR:-}"
+CROSS_PREFIX="${CROSS_PREFIX:-}"
+BUILD_DIR="${BUILD_DIR:-}"
+OUT_DIR="${OUT_DIR:-}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 
 while [[ $# -gt 0 ]]; do
@@ -44,16 +52,31 @@ while [[ $# -gt 0 ]]; do
             MODE="syntax-check"
             shift
             ;;
+        --arch)
+            ARCH="$2"
+            shift 2
+            ;;
+        --arch=*)
+            ARCH="${1#*=}"
+            shift
+            ;;
         --cross-prefix=*)
             CROSS_PREFIX="${1#*=}"
+            CROSS_PREFIX_SET=1
+            shift
+            ;;
+        --sysroot-dir=*)
+            SYSROOT_DIR="${1#*=}"
             shift
             ;;
         --build-dir=*)
             BUILD_DIR="${1#*=}"
+            BUILD_DIR_SET=1
             shift
             ;;
         --out-dir=*)
             OUT_DIR="${1#*=}"
+            OUT_DIR_SET=1
             shift
             ;;
         *)
@@ -62,6 +85,47 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "$ARCH" in
+    x86_64|amd64|x64)
+        ARCH="x86_64"
+        ;;
+    aarch64|arm64)
+        ARCH="aarch64"
+        ;;
+    *)
+        echo "[build-windows] Unsupported --arch: $ARCH (expected x86_64 or aarch64)" >&2
+        exit 1
+        ;;
+esac
+
+if [[ "$CROSS_PREFIX_SET" -eq 0 && -z "$CROSS_PREFIX" ]]; then
+    if [[ "$ARCH" == "aarch64" ]]; then
+        CROSS_PREFIX="aarch64-w64-mingw32-"
+    else
+        CROSS_PREFIX="x86_64-w64-mingw32-"
+    fi
+fi
+
+if [[ "$BUILD_DIR_SET" -eq 0 && -z "$BUILD_DIR" ]]; then
+    if [[ "$ARCH" == "aarch64" ]]; then
+        BUILD_DIR="$OSKIT_ROOT/.tmp/qemu-build/windows-arm64"
+    else
+        BUILD_DIR="$OSKIT_ROOT/.tmp/qemu-build/windows"
+    fi
+fi
+
+if [[ "$OUT_DIR_SET" -eq 0 && -z "$OUT_DIR" ]]; then
+    if [[ "$ARCH" == "aarch64" ]]; then
+        OUT_DIR="$OSKIT_ROOT/.tmp/runtime-windows-arm64"
+    else
+        OUT_DIR="$OSKIT_ROOT/.tmp/runtime-windows"
+    fi
+fi
+
+if [[ -z "$SYSROOT_DIR" && "$ARCH" == "aarch64" ]]; then
+    SYSROOT_DIR="$OSKIT_ROOT/.tmp/qemu-build/clangarm64-sysroot"
+fi
 
 mkdir -p "$TMPDIR" "$BUILD_DIR" "$OUT_DIR/bin" "$OUT_DIR/share"
 
@@ -104,6 +168,23 @@ collect_firmware() {
     fi
 }
 
+collect_runtime_assets() {
+    local out_dir="$1"
+    collect_firmware "$out_dir/share"
+    local base_runtime="$OSKIT_ROOT/.tmp/runtime"
+    if [[ -f "$base_runtime/share/ambrosia.bin" ]]; then
+        cp "$base_runtime/share/ambrosia.bin" "$out_dir/share/ambrosia.bin"
+    fi
+    if [[ -d "$base_runtime/share/tier2" ]]; then
+        rm -rf "$out_dir/share/tier2"
+        cp -r "$base_runtime/share/tier2" "$out_dir/share/tier2"
+    fi
+    if [[ -d "$base_runtime/agents" ]]; then
+        rm -rf "$out_dir/agents"
+        cp -r "$base_runtime/agents" "$out_dir/agents"
+    fi
+}
+
 run_mingw_build() {
     local x86_mak="$QEMU_SRC/configs/devices/x86_64-softmmu/oskit.mak"
     local arm_mak="$QEMU_SRC/configs/devices/aarch64-softmmu/oskit.mak"
@@ -118,6 +199,13 @@ run_mingw_build() {
     local arch_cflags="-O3 -march=x86-64-v2 -fdata-sections"
     if [[ "$CROSS_PREFIX" == aarch64-* ]]; then
         arch_cflags="-O3 -mcpu=generic+crypto+lse -ffunction-sections -fdata-sections"
+    fi
+    local extra_ldflags="-Wl,--gc-sections"
+    if [[ -n "$SYSROOT_DIR" && -d "$SYSROOT_DIR/include" ]]; then
+        arch_cflags="$arch_cflags -I$SYSROOT_DIR/include"
+    fi
+    if [[ -n "$SYSROOT_DIR" && -d "$SYSROOT_DIR/lib" ]]; then
+        extra_ldflags="$extra_ldflags -L$SYSROOT_DIR/lib"
     fi
 
     local extra_opts=()
@@ -136,7 +224,7 @@ run_mingw_build() {
         --with-devices-aarch64=oskit \
         --audio-drv-list= \
         --extra-cflags="$arch_cflags" \
-        --extra-ldflags="-Wl,--gc-sections" \
+        --extra-ldflags="$extra_ldflags" \
         "${extra_opts[@]}" \
         --enable-whpx \
         --enable-fdt \
@@ -195,14 +283,23 @@ run_mingw_build() {
         "$OUT_DIR/bin/oskit-qemu-x86_64.exe" \
         "$OUT_DIR/bin/oskit-qemu-aarch64.exe"
 
-    # Collect required MinGW runtime DLLs if sysroot exists
-    local sysroot_bin="/usr/${CROSS_PREFIX%-}""/sys-root/mingw/bin"
-    if [[ -d "$sysroot_bin" ]]; then
+    # Collect required MinGW runtime DLLs from sysroot and toolchain bin dirs
+    local dll_search_dirs=()
+    if [[ -n "$SYSROOT_DIR" && -d "$SYSROOT_DIR/bin" ]]; then
+        dll_search_dirs+=("$SYSROOT_DIR/bin")
+    fi
+    if [[ -d "/opt/llvm-mingw/${CROSS_PREFIX%-}/bin" ]]; then
+        dll_search_dirs+=("/opt/llvm-mingw/${CROSS_PREFIX%-}/bin")
+    fi
+    if [[ -d "/usr/${CROSS_PREFIX%-}/sys-root/mingw/bin" ]]; then
+        dll_search_dirs+=("/usr/${CROSS_PREFIX%-}/sys-root/mingw/bin")
+    fi
+    if [[ "${#dll_search_dirs[@]}" -gt 0 ]]; then
         local py_cmd=(python3)
         if command -v uv >/dev/null 2>&1; then
             py_cmd=(uv run python)
         fi
-        "${py_cmd[@]}" - "$OUT_DIR/bin" "$sysroot_bin" "${CROSS_PREFIX}objdump" <<'PY'
+        "${py_cmd[@]}" - "$OUT_DIR/bin" "${CROSS_PREFIX}objdump" "${dll_search_dirs[@]}" <<'PY'
 import re
 import shutil
 import subprocess
@@ -210,10 +307,17 @@ import sys
 from pathlib import Path
 
 out_bin = Path(sys.argv[1])
-sysroot = Path(sys.argv[2])
-objdump = sys.argv[3]
+objdump = sys.argv[2]
+search_dirs = [Path(p) for p in sys.argv[3:]]
 
-sysroot_dlls = {p.name.lower(): p for p in sysroot.iterdir() if p.is_file() and p.suffix.lower() == ".dll"}
+sysroot_dlls = {}
+for d in search_dirs:
+    if not d.is_dir():
+        continue
+    for p in d.iterdir():
+        if p.is_file() and p.suffix.lower() == ".dll":
+            sysroot_dlls.setdefault(p.name.lower(), p)
+
 queue = list(out_bin.glob("*.exe"))
 seen = set()
 collected = []
@@ -235,7 +339,7 @@ print(f"[build-windows] Collected {len(collected)} MinGW runtime DLL(s): {', '.j
 PY
     fi
 
-    collect_firmware "$OUT_DIR/share"
+    collect_runtime_assets "$OUT_DIR"
 }
 
 run_syntax_check() {
@@ -411,39 +515,194 @@ if [[ "$MODE" == "mingw" ]]; then
     echo "[build-windows] MinGW64 build complete:"
     ls -lh "$OUT_DIR/bin" "$OUT_DIR/share"
 elif [[ "$MODE" == "docker" ]]; then
-    echo "[build-windows] Cross-compiling Windows WHPX binaries via Fedora MinGW64 container..."
     HOST_UID="$(id -u)"
     HOST_GID="$(id -g)"
-    docker run --rm \
-        -v "$OSKIT_ROOT:/workspace" \
-        -e "OSKIT_TMPDIR=/workspace/.tmp/tmp" \
-        -e "JOBS=$JOBS" \
-        -e "LIBSLIRP_VERSION=$LIBSLIRP_VERSION" \
-        registry.fedoraproject.org/fedora:43 \
-        bash -euxc '
-            trap "chown -R '"$HOST_UID:$HOST_GID"' /workspace/.tmp/qemu-build/windows /workspace/.tmp/runtime-windows /workspace/.tmp/tmp 2>/dev/null || true" EXIT
-            export TMPDIR=/workspace/.tmp/tmp
-            mkdir -p "$TMPDIR"
-            dnf install -y \
-                bash bison bzip2 ca-certificates curl diffutils findutils flex \
-                gcc git make meson ninja-build patch python3 python3-packaging \
-                python3-setuptools sed tar xz zstd \
-                mingw64-binutils mingw64-bzip2 mingw64-gcc mingw64-gettext \
-                mingw64-glib2 mingw64-libfdt mingw64-libfdt-static \
-                mingw64-pixman mingw64-pkg-config mingw64-zlib mingw64-zstd \
-                mingw64-headers mingw64-crt
-            if ! x86_64-w64-mingw32-pkg-config --exists libfdt; then
-                FDT_BUILD=/workspace/.tmp/qemu-build/mingw-fdt
-                rm -rf "$FDT_BUILD" && mkdir -p "$FDT_BUILD"
-                DTC_REV=b6910bec11614980a21e46fbccc35934b671bd81
-                curl -fsSL --retry 3 "https://gitlab.com/qemu-project/dtc/-/archive/${DTC_REV}/dtc-${DTC_REV}.tar.gz" -o "$FDT_BUILD/dtc.tar.gz"
-                tar -xf "$FDT_BUILD/dtc.tar.gz" -C "$FDT_BUILD" --strip-components=1
-                for c in "$FDT_BUILD"/libfdt/*.c; do
-                    x86_64-w64-mingw32-gcc -O3 -I"$FDT_BUILD/libfdt" -c "$c" -o "$FDT_BUILD/$(basename "$c" .c).o"
-                done
-                x86_64-w64-mingw32-ar rcs /usr/x86_64-w64-mingw32/sys-root/mingw/lib/libfdt.a "$FDT_BUILD"/*.o
-                cp "$FDT_BUILD"/libfdt/*.h /usr/x86_64-w64-mingw32/sys-root/mingw/include/
-                cat > /usr/x86_64-w64-mingw32/sys-root/mingw/lib/pkgconfig/libfdt.pc <<EOF
+    if [[ "$ARCH" == "aarch64" ]]; then
+        echo "[build-windows] Cross-compiling Windows ARM64 WHPX binaries via mstorsjo/llvm-mingw:latest container..."
+        docker run --rm \
+            -v "$OSKIT_ROOT:/workspace" \
+            -e "OSKIT_TMPDIR=/workspace/.tmp/tmp" \
+            -e "JOBS=$JOBS" \
+            -e "DEBIAN_FRONTEND=noninteractive" \
+            mstorsjo/llvm-mingw:latest \
+            bash -euxc '
+                SYSROOT=/workspace/.tmp/qemu-build/clangarm64-sysroot
+                BUILD=/workspace/.tmp/qemu-build/windows-arm64
+                OUT=/workspace/.tmp/runtime-windows-arm64
+                trap "chown -R '"$HOST_UID:$HOST_GID"' /workspace/.tmp/qemu-build/clangarm64-sysroot /workspace/.tmp/qemu-build/windows-arm64 /workspace/.tmp/qemu-build/mingw-fdt-arm64 /workspace/.tmp/runtime-windows-arm64 /workspace/.tmp/tmp 2>/dev/null || true" EXIT
+                export TMPDIR=/workspace/.tmp/tmp
+                mkdir -p "$TMPDIR" "$SYSROOT" "$BUILD" "$OUT/bin" "$OUT/share"
+
+                apt-get update -qq
+                apt-get install -y -qq --no-install-recommends \
+                    meson zstd flex bison python3-packaging python3-setuptools python3-venv
+
+                if [[ ! -f "$SYSROOT/.sysroot-ready-v1" ]]; then
+                    MSYS_URL="https://repo.msys2.org/mingw/clangarm64"
+                    DB_ZST="$TMPDIR/clangarm64.db"
+                    DB_TAR="$TMPDIR/clangarm64.tar"
+                    curl -fsSL --retry 3 "$MSYS_URL/clangarm64.db" -o "$DB_ZST"
+                    zstd -dc "$DB_ZST" > "$DB_TAR"
+
+                    python3 - "$DB_TAR" "$MSYS_URL" "$SYSROOT" "$TMPDIR" <<'"'"'PY'"'"'
+import os
+import subprocess
+import sys
+import tarfile
+import urllib.request
+from pathlib import Path
+
+db_tar = Path(sys.argv[1])
+base_url = sys.argv[2]
+sysroot = Path(sys.argv[3])
+tmpdir = Path(sys.argv[4])
+
+wanted = [
+    "mingw-w64-clang-aarch64-glib2",
+    "mingw-w64-clang-aarch64-pixman",
+    "mingw-w64-clang-aarch64-zlib",
+    "mingw-w64-clang-aarch64-zstd",
+    "mingw-w64-clang-aarch64-bzip2",
+    "mingw-w64-clang-aarch64-gettext-runtime",
+    "mingw-w64-clang-aarch64-libiconv",
+    "mingw-w64-clang-aarch64-pcre2",
+    "mingw-w64-clang-aarch64-libffi",
+    "mingw-w64-clang-aarch64-libslirp",
+]
+
+pkg_files = {}
+with tarfile.open(db_tar, "r:") as tf:
+    for m in tf.getmembers():
+        if not m.name.endswith("/desc"):
+            continue
+        txt = tf.extractfile(m).read().decode("utf-8", errors="replace")
+        name = filename = None
+        sec = None
+        for line in txt.splitlines():
+            if line.startswith("%") and line.endswith("%"):
+                sec = line
+                continue
+            if not line:
+                sec = None
+                continue
+            if sec == "%NAME%":
+                name = line
+            elif sec == "%FILENAME%":
+                filename = line
+        if name in wanted and filename:
+            pkg_files[name] = filename
+
+missing = [p for p in wanted if p not in pkg_files]
+if missing:
+    raise SystemExit(f"[build-windows] Missing MSYS2 clangarm64 packages: {missing}")
+
+dl_dir = tmpdir / "msys2-clangarm64-pkgs"
+dl_dir.mkdir(parents=True, exist_ok=True)
+for pkg in wanted:
+    fname = pkg_files[pkg]
+    dest = dl_dir / fname
+    if not dest.is_file():
+        url = f"{base_url}/{fname}"
+        print(f"[build-windows] Downloading {url}...", flush=True)
+        subprocess.check_call(["curl", "-fsSL", "--retry", "3", url, "-o", str(dest)])
+    print(f"[build-windows] Extracting {fname}...", flush=True)
+    subprocess.check_call([
+        "tar", "--use-compress-program=zstd", "-xf", str(dest),
+        "-C", str(sysroot), "--strip-components=1", "clangarm64"
+    ])
+
+pc_dir = sysroot / "lib" / "pkgconfig"
+if pc_dir.is_dir():
+    for pc in pc_dir.glob("*.pc"):
+        txt = pc.read_text(encoding="utf-8", errors="replace")
+        txt = txt.replace("prefix=/clangarm64", f"prefix={sysroot}")
+        txt = txt.replace("prefix=/mingw64", f"prefix={sysroot}")
+        txt = txt.replace("-I/clangarm64/", f"-I{sysroot}/")
+        txt = txt.replace("-L/clangarm64/", f"-L{sysroot}/")
+        pc.write_text(txt, encoding="utf-8")
+PY
+                    touch "$SYSROOT/.sysroot-ready-v1"
+                fi
+
+                if [[ ! -f "$SYSROOT/lib/libfdt.a" || ! -f "$SYSROOT/lib/pkgconfig/libfdt.pc" ]]; then
+                    FDT_BUILD=/workspace/.tmp/qemu-build/mingw-fdt-arm64
+                    rm -rf "$FDT_BUILD" && mkdir -p "$FDT_BUILD"
+                    if [[ -d /workspace/.tmp/qemu-build/mingw-fdt/libfdt ]]; then
+                        cp -r /workspace/.tmp/qemu-build/mingw-fdt/libfdt "$FDT_BUILD/libfdt"
+                    else
+                        DTC_REV=b6910bec11614980a21e46fbccc35934b671bd81
+                        curl -fsSL --retry 3 "https://gitlab.com/qemu-project/dtc/-/archive/${DTC_REV}/dtc-${DTC_REV}.tar.gz" -o "$FDT_BUILD/dtc.tar.gz"
+                        tar -xf "$FDT_BUILD/dtc.tar.gz" -C "$FDT_BUILD" --strip-components=1
+                    fi
+                    for c in "$FDT_BUILD"/libfdt/*.c; do
+                        aarch64-w64-mingw32-clang -O3 -I"$FDT_BUILD/libfdt" -c "$c" -o "$FDT_BUILD/$(basename "$c" .c).o"
+                    done
+                    aarch64-w64-mingw32-ar rcs "$SYSROOT/lib/libfdt.a" "$FDT_BUILD"/*.o
+                    cp "$FDT_BUILD"/libfdt/*.h "$SYSROOT/include/"
+                    mkdir -p "$SYSROOT/lib/pkgconfig"
+                    cat > "$SYSROOT/lib/pkgconfig/libfdt.pc" <<EOF
+prefix=$SYSROOT
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: libfdt
+Description: Flat Device Tree manipulation
+Version: 1.7.0
+Libs: -L\${libdir} -lfdt
+Cflags: -I\${includedir}
+EOF
+                fi
+
+                cat > /usr/local/bin/aarch64-w64-mingw32-pkg-config <<EOF
+#!/usr/bin/env bash
+export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig:$SYSROOT/share/pkgconfig"
+unset PKG_CONFIG_PATH
+exec pkg-config "\$@"
+EOF
+                chmod +x /usr/local/bin/aarch64-w64-mingw32-pkg-config
+
+                bash /workspace/qemu-custom/scripts/build-windows.sh --mingw \
+                    --arch=aarch64 \
+                    --sysroot-dir="$SYSROOT" \
+                    --build-dir="$BUILD" \
+                    --out-dir="$OUT"
+                chown -R '"$HOST_UID:$HOST_GID"' "$SYSROOT" "$BUILD" "$OUT" /workspace/.tmp/tmp
+            '
+        collect_runtime_assets "$OUT_DIR"
+        echo "[build-windows] Docker llvm-mingw ARM64 build complete:"
+        ls -lh "$OUT_DIR/bin" "$OUT_DIR/share"
+    else
+        echo "[build-windows] Cross-compiling Windows WHPX binaries via Fedora MinGW64 container..."
+        docker run --rm \
+            -v "$OSKIT_ROOT:/workspace" \
+            -e "OSKIT_TMPDIR=/workspace/.tmp/tmp" \
+            -e "JOBS=$JOBS" \
+            -e "LIBSLIRP_VERSION=$LIBSLIRP_VERSION" \
+            registry.fedoraproject.org/fedora:43 \
+            bash -euxc '
+                trap "chown -R '"$HOST_UID:$HOST_GID"' /workspace/.tmp/qemu-build/windows /workspace/.tmp/runtime-windows /workspace/.tmp/tmp 2>/dev/null || true" EXIT
+                export TMPDIR=/workspace/.tmp/tmp
+                mkdir -p "$TMPDIR"
+                dnf install -y \
+                    bash bison bzip2 ca-certificates curl diffutils findutils flex \
+                    gcc git make meson ninja-build patch python3 python3-packaging \
+                    python3-setuptools sed tar xz zstd \
+                    mingw64-binutils mingw64-bzip2 mingw64-gcc mingw64-gettext \
+                    mingw64-glib2 mingw64-libfdt mingw64-libfdt-static \
+                    mingw64-pixman mingw64-pkg-config mingw64-zlib mingw64-zstd \
+                    mingw64-headers mingw64-crt
+                if ! x86_64-w64-mingw32-pkg-config --exists libfdt; then
+                    FDT_BUILD=/workspace/.tmp/qemu-build/mingw-fdt
+                    rm -rf "$FDT_BUILD" && mkdir -p "$FDT_BUILD"
+                    DTC_REV=b6910bec11614980a21e46fbccc35934b671bd81
+                    curl -fsSL --retry 3 "https://gitlab.com/qemu-project/dtc/-/archive/${DTC_REV}/dtc-${DTC_REV}.tar.gz" -o "$FDT_BUILD/dtc.tar.gz"
+                    tar -xf "$FDT_BUILD/dtc.tar.gz" -C "$FDT_BUILD" --strip-components=1
+                    for c in "$FDT_BUILD"/libfdt/*.c; do
+                        x86_64-w64-mingw32-gcc -O3 -I"$FDT_BUILD/libfdt" -c "$c" -o "$FDT_BUILD/$(basename "$c" .c).o"
+                    done
+                    x86_64-w64-mingw32-ar rcs /usr/x86_64-w64-mingw32/sys-root/mingw/lib/libfdt.a "$FDT_BUILD"/*.o
+                    cp "$FDT_BUILD"/libfdt/*.h /usr/x86_64-w64-mingw32/sys-root/mingw/include/
+                    cat > /usr/x86_64-w64-mingw32/sys-root/mingw/lib/pkgconfig/libfdt.pc <<EOF
 prefix=/usr/x86_64-w64-mingw32/sys-root/mingw
 libdir=\${prefix}/lib
 includedir=\${prefix}/include
@@ -454,15 +713,16 @@ Version: 1.7.0
 Libs: -L\${libdir} -lfdt
 Cflags: -I\${includedir}
 EOF
-            fi
-            bash /workspace/qemu-custom/scripts/build-windows.sh --mingw \
-                --build-dir=/workspace/.tmp/qemu-build/windows \
-                --out-dir=/workspace/.tmp/runtime-windows
-            chown -R '"$HOST_UID:$HOST_GID"' /workspace/.tmp/qemu-build /workspace/.tmp/runtime-windows /workspace/.tmp/tmp
-        '
-    collect_firmware "$OUT_DIR/share"
-    echo "[build-windows] Docker MinGW64 build complete:"
-    ls -lh "$OUT_DIR/bin" "$OUT_DIR/share"
+                fi
+                bash /workspace/qemu-custom/scripts/build-windows.sh --mingw \
+                    --build-dir=/workspace/.tmp/qemu-build/windows \
+                    --out-dir=/workspace/.tmp/runtime-windows
+                chown -R '"$HOST_UID:$HOST_GID"' /workspace/.tmp/qemu-build /workspace/.tmp/runtime-windows /workspace/.tmp/tmp
+            '
+        collect_runtime_assets "$OUT_DIR"
+        echo "[build-windows] Docker MinGW64 build complete:"
+        ls -lh "$OUT_DIR/bin" "$OUT_DIR/share"
+    fi
 elif [[ "$MODE" == "syntax-check" ]]; then
     run_syntax_check
 fi

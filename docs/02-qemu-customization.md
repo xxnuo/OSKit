@@ -2,7 +2,7 @@
 
 ## 1. 源码目录、GitHub Fork 与 Git Submodule 跟踪策略
 
-按已确认决策，我们在 GitHub 下建立 **`https://github.com/xxnuo/QEMU.git` Fork**（基于上游 `v11.2.0` tag 拉出 `oskit-11.2` 定制开发分支），并将 `/home/xxnuo/projects/OSKit/QEMU` 作为 **Git Submodule** 挂载到主仓中进行源码跟踪与定制开发；同时在 `qemu-custom/` 中保留白名单 Kconfig、跨平台构建脚本与补丁导出工具（便于后续升级上游大版本时审阅 diff 与 rebase）：
+按已确认决策，我们在 GitHub 下建立 **`https://github.com/xxnuo/QEMU.git` Fork**（基于上游 `v11.2.0` tag 拉出 `oskit-11.2` 定制开发分支），并将 `QEMU/` 作为 **Git Submodule** 挂载到主仓中进行源码跟踪与定制开发；同时在 `qemu-custom/` 中保留白名单 Kconfig、跨平台构建脚本与补丁导出工具（便于后续升级上游大版本时审阅 diff 与 rebase）：
 
 ```text
 OSKit/
@@ -12,7 +12,7 @@ OSKit/
     ├── VERSION                    # 锁定上游基线版本、commit hash 与依赖库版本 (libslirp, liburing, zstd)
     ├── configs/
     │   ├── x86_64-oskit.mak       # x86_64-softmmu 最小白名单设备 Kconfig (仅 Q35)
-    │   └── aarch64-oskit.mak      # aarch64-softmmu 最小白名单设备 Kconfig (仅 virt)
+    │   └── aarch64-oskit.mak      # aarch64-softmmu 最小白名单设备 Kconfig (仅 virt + 无头 vmapple)
     ├── patches/
     │   ├── common/                # 全平台通用性能与快启补丁 (AIO 线程池预热、QMP 快路径等)
     │   ├── linux/                 # Linux KVM / io_uring / vhost 优化补丁
@@ -66,13 +66,13 @@ OSKit **不做通用虚拟化**，拒绝一切历史包袱硬件。每个宿主�
 | **宿主目录与内存** | `CONFIG_VHOST_USER_FS` (POSIX), `CONFIG_VIRTIO_9P` (Linux), `CONFIG_VIRTIO_BALLOON`, `CONFIG_VIRTIO_RNG` | `VIRTIO_CRYPTO`, `VIRTIO_IOMMU`, `VIRTIO_SND`, `VIRTIO_MEM` | `VIRTIO_RNG` 加速客体熵池初始化；`BALLOON` 支持长驻实例动态回收空闲内存 |
 | **显示与最小 USB** | `CONFIG_RAMFB`, `CONFIG_USB_XHCI_PCI`, `CONFIG_USB_XHCI_NEC`, `CONFIG_USB_STORAGE_*`, `CONFIG_USB_HID` | `VGA_PCI`, `QXL`, `VIRTIO_VGA`, `VIRTIO_GPU`, `BOCHS_DISPLAY`, `ATI_VGA`, `USB_AUDIO`, `USB_SMARTCARD`, `USB_U2F` | `RAMFB` 仅数千行代码，满足 Windows UEFI GOP 帧缓冲硬性要求及构建镜像排障 |
 
-### 2.3 `aarch64-oskit.mak` 设备白名单（仅保留 ARM `virt`）
+### 2.3 `aarch64-oskit.mak` 设备白名单（仅保留 ARM `virt` 与跨平台无头 `vmapple`）
 
 上游 `aarch64-softmmu/default.mak` 默认会 `include ../arm-softmmu/default.mak` 拉入超过 60 款嵌入式 32/64 位开发板。OSKit 直接基于 `minimal.mak` 构建：
 
-- **唯一保留机器**：`CONFIG_ARM_VIRT=y`（`darwin-arm64` 编译时额外保留 `CONFIG_VMAPPLE=n` 源码备查，实际 `macos/arm64` 走 `AppleVzMacDriver`）。
+- **保留机器**：`CONFIG_ARM_VIRT=y`（Linux/Windows ARM64 客体主力机型）与 `CONFIG_VMAPPLE=y`（跨平台无头 `vmapple` 机型，搭配 `Ambrosia` / `Rootstock` / `HVF` / `KVM` / `MTTCG` 在全部 6 个宿主机平台支持无头运行 `macos/arm64`；`darwin-arm64` 宿主机同时保留原生 `AppleVzMacDriver` 作为可选引擎）。
 - **中断与固件**：`CONFIG_ARM_GIC=y`、`CONFIG_ARM_GICV3=y`、`CONFIG_ARM_GIC_KVM=y`（Linux）、`CONFIG_PCI_EXPRESS_GENERIC_BRIDGE=y`、`CONFIG_PL011=y`（串口）、`CONFIG_PL031=y`（RTC）、`CONFIG_GPIO_PL061=y`（ACPI 电源键优雅关机）。
-- **PCIe 设备集合**：与 `x86_64-oskit.mak` 完全对齐（`VIRTIO_PCI`、`VIRTIO_BLK`、`NVME_PCI`、`VIRTIO_NET`、`VIRTIO_SERIAL`、`VHOST_VSOCK`、`VHOST_USER_FS`、`VIRTIO_BALLOON`、`VIRTIO_RNG`、`RAMFB`、`USB_XHCI_NEC`）。
+- **PCIe 设备集合**：与 `x86_64-oskit.mak` 完全对齐（`VIRTIO_PCI`、`VIRTIO_BLK`、`NVME_PCI`、`VIRTIO_NET`、`E1000E_PCI_EXPRESS`、`VIRTIO_SERIAL`、`VHOST_VSOCK`、`VHOST_USER_FS`、`VIRTIO_BALLOON`、`VIRTIO_RNG`、`RAMFB`、`USB_XHCI_NEC`）。
 
 ---
 
@@ -106,17 +106,19 @@ OSKit **不做通用虚拟化**，拒绝一切历史包袱硬件。每个宿主�
 
 ## 4. `OSKit/QEMU` 核心定制补丁清单
 
-所有对 `OSKit/QEMU` 的修改聚焦于**启动延迟、存储并发与跨平台 CoW 快照**三大痛点，控制在最小、可维护、可验证的补丁集合内：
+所有对 `OSKit/QEMU` 的修改聚焦于**启动延迟、存储并发、跨平台 CoW 快照与无头跨架构 `vmapple`/`Rootstock` 运行时**，通过 `uv run python qemu-custom/scripts/sync-patches.py [--verify]` 与 `QEMU/` 子模块 (`v11.2.0..HEAD`) 保持 100% 确定性双向同步：
 
-1. **`0001-whpx-x86-allow-paused-snapshot-migration.patch`**（继承自 `anymacfs` 并实机闭环）：
+1. **`windows/0001-whpx-x86-allow-opt-in-paused-snapshot-migration-with-full-vcpu-a.patch`**（继承自 `anymacfs` 并实机闭环）：
    - 开放 `-accel whpx,migration=on`，解决暂停态脏页收敛、x2APIC LDR/DFR 恢复报错 `0xc0350005`、多核 AP `StartupSuspend` 唤醒、`WHvX64RegisterTscDeadline` 恢复、RFLAGS 算术标志位覆盖及 `XCR0/XSAVE` 提交顺序共 7 处上游缺陷。
-2. **`0002-io-win32-file-channel-migration-support.patch`**（继承自 `anymacfs`）：
+2. **`windows/0002-io-channel-file-enable-binary-file-migration-channels-on-windows.patch`**（继承自 `anymacfs`）：
    - 修复 Windows CRT `QIOChannelFile` 缺少 `O_BINARY` 损坏二进制 `vmstate.bin`、`set_blocking` 报错与 GLib 文件描述符轮询不支持问题。
-3. **`0003-whpx-arm64-paused-snapshot-migration.patch`**（OSKit 新增）：
+3. **`windows/0003-whpx-arm64-support-opt-in-paused-snapshot-migration-with-vgicv3.patch`**（OSKit 新增）：
    - 为 `target/arm/whpx/whpx-all.c` 补齐 `-accel whpx,migration=on` 暂停态全量系统寄存器与虚拟 GICv3/Arch Timer 状态导出与恢复，打通 Windows on ARM 宿主机的快照秒启。
-4. **`0004-mem-win32-cow-file-mapping.patch`**（OSKit 新增）：
+4. **`windows/0004-mem-win32-support-cow-file-backed-ram-mapping-for-memory-backend.patch`**（OSKit 新增）：
    - 在 Windows 平台下的 `memory-backend-file`（`util/mmap-alloc.c` / `system/physmem.c`）支持基于只读 `ram.bin` 的 `PAGE_WRITECOPY` + `FILE_MAP_COPY` 操作系统级写时复制映射，对齐 POSIX `mmap(MAP_PRIVATE)` 语义，使 Windows 宿主机热恢复彻底告别全量内存流式读取。
-5. **`0005-util-thread-pool-prewarm-and-macos-qos.patch`**（OSKit 新增）：
+5. **`common/0005-util-thread-pool-prewarm-aio-workers-and-set-macos-p-core-qos.patch`**（OSKit 新增）：
    - 提高 QEMU 块层异步 I/O 线程池默认常驻下限（`min_threads` 由 `0` 调为 `min(host_cpus, 8)`），消除冷启动首波高并发磁盘 I/O 时的逐线程 `pthread_create` 抖动；在 macOS 上为 vCPU 与 IOThread 注入 `pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0)`。
-6. **`0006-fast-startup-trim-unused-init.patch`**（OSKit 新增）：
-   - 裁剪无头模式下多余的模块扫描与 ROM 探测开销，确保 `oskit-qemu-*` 从 `execve` 到进入 `-incoming` 状态恢复的进程前奏时间稳定在 `< 15 ms`。
+6. **`common/0006-vmapple-rootstock-port-headless-vmapple-rootstock-accel-ascendin.patch`**（OSKit 新增）：
+   - 移植并适配跨平台无头 `vmapple` 机型（`CONFIG_VMAPPLE=y`，内置纯软件 AES 实现解除 macOS Security.framework 硬绑定，支持全部 6 宿主运行 `macos/arm64`）、新增 `linux-amd64` 异构 ARM64 硬件页表加速后端 `-accel rootstock`、修正 VirtIO PCI capability 升序排列以兼容 XNU `AppleVirtIO` 驱动。
+7. **`common/0007-virtio-rootstock-whpx-add-oskit-vsock-pci-sharedram-multi-restor.patch`**（OSKit 新增）：
+   - 新增免特权全平台 `oskit-vsock-pci` 虚拟设备（含 `25 ms -> 200 ms` 指数退避宿主机 Socket 重连）、完善 `SharedRam` 多轮热恢复状态一致性，并在 `virtio_init_region_cache()` 非迁移态显式对未初始化队列零初始化 `VRingUsed.idx`（根治 XNU `AppleVirtIO` 未初始化 `event_vq` 导致恢复断言崩溃）。

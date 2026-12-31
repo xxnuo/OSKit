@@ -184,6 +184,42 @@ fetch_upstream_sha256() {
     return 1
 }
 
+write_cache_hooks() {
+    install -d -m 0755 /opt/oskit-runner /tmp
+    cat > /opt/oskit-runner/cache-redirect.cjs <<'EOF'
+'use strict';
+try {
+  const u = process.env.RUNNERKIT_CACHE_URL;
+  if (u) {
+    const normalized = u.endsWith('/') ? u : u + '/';
+    process.env.ACTIONS_CACHE_URL = normalized;
+    process.env.ACTIONS_RESULTS_URL = normalized;
+    if (process.env.RUNNERKIT_CACHE_TOKEN) {
+      process.env.ACTIONS_RUNTIME_TOKEN = process.env.RUNNERKIT_CACHE_TOKEN;
+    }
+    if (process.env.ACTIONS_CACHE_SERVICE_V2 === undefined) {
+      process.env.ACTIONS_CACHE_SERVICE_V2 = 'True';
+    }
+  }
+} catch (_) {}
+EOF
+    chmod 0644 /opt/oskit-runner/cache-redirect.cjs
+    cp -f /opt/oskit-runner/cache-redirect.cjs /tmp/rk-cache-hook.cjs
+    chmod 0644 /tmp/rk-cache-hook.cjs
+
+    cat > /opt/oskit-runner/job-started-hook.sh <<'EOF'
+#!/usr/bin/env sh
+if [ -n "${RUNNERKIT_CACHE_URL:-}" ] && [ -n "${GITHUB_ENV:-}" ]; then
+  printf 'RUNNERKIT_CACHE_URL=%s\n' "$RUNNERKIT_CACHE_URL" >> "$GITHUB_ENV" 2>/dev/null || true
+fi
+exit 0
+EOF
+    chmod 0755 /opt/oskit-runner/job-started-hook.sh
+    cp -f /opt/oskit-runner/job-started-hook.sh /tmp/rk-job-started.sh
+    chmod 0755 /tmp/rk-job-started.sh
+    log "installed RunnerKit L2 cache preload & job hooks in /opt/oskit-runner"
+}
+
 write_entrypoint() {
     local entry_path="/usr/local/bin/oskit-runner-entrypoint"
     install -d -m 0755 /usr/local/bin
@@ -228,7 +264,25 @@ if [[ ! -x "\${RUNNER_INSTALL_DIR}/run.sh" ]]; then
     exit 1
 fi
 
-for sub in toolcache cargo rustup gradle gomod gocache pnpm npm sccache uv; do
+# Ensure RunnerKit L2 cache preload hook and job hook exist in /tmp (survives tmpfs remounts).
+if [[ ! -s /tmp/rk-cache-hook.cjs && -f /opt/oskit-runner/cache-redirect.cjs ]]; then
+    cp -f /opt/oskit-runner/cache-redirect.cjs /tmp/rk-cache-hook.cjs 2>/dev/null || true
+    chmod 0644 /tmp/rk-cache-hook.cjs 2>/dev/null || true
+fi
+if [[ ! -x /tmp/rk-job-started.sh && -f /opt/oskit-runner/job-started-hook.sh ]]; then
+    cp -f /opt/oskit-runner/job-started-hook.sh /tmp/rk-job-started.sh 2>/dev/null || true
+    chmod 0755 /tmp/rk-job-started.sh 2>/dev/null || true
+fi
+if [[ -n "\${RUNNERKIT_CACHE_URL:-}" ]]; then
+    HOOK_FILE="/tmp/rk-cache-hook.cjs"
+    [[ -s "\$HOOK_FILE" ]] || HOOK_FILE="/opt/oskit-runner/cache-redirect.cjs"
+    if [[ -s "\$HOOK_FILE" && "\${NODE_OPTIONS:-}" != *"\$HOOK_FILE"* ]]; then
+        export NODE_OPTIONS="\${NODE_OPTIONS:+\${NODE_OPTIONS} }--require \${HOOK_FILE}"
+    fi
+    export ACTIONS_RUNNER_HOOK_JOB_STARTED="\${ACTIONS_RUNNER_HOOK_JOB_STARTED:-/tmp/rk-job-started.sh}"
+fi
+
+for sub in toolcache cargo rustup gradle gomod gocache pnpm npm sccache uv homebrew; do
     mkdir -p "\${RUNNER_CACHE_DIR}/\${sub}" 2>/dev/null || true
 done
 
@@ -246,6 +300,12 @@ if ! id -u "\$RUNNER_USER" >/dev/null 2>&1; then
     echo "[oskit-runner-entrypoint] ERROR: runner user '\$RUNNER_USER' does not exist" >&2
     exit 1
 fi
+
+# Ensure top-level L1 cache directories on freshly attached volumes are writable by RUNNER_USER.
+chown "\${RUNNER_USER}:\${RUNNER_USER}" "\${RUNNER_CACHE_DIR}" 2>/dev/null || true
+for sub in toolcache cargo rustup gradle gomod gocache pnpm npm sccache uv homebrew; do
+    chown "\${RUNNER_USER}:\${RUNNER_USER}" "\${RUNNER_CACHE_DIR}/\${sub}" 2>/dev/null || true
+done
 
 # Pass JIT config via a short-lived 0600 file inside INSTALL_DIR (never /tmp)
 # so special characters are safe and environment resets in su/runuser cannot drop it.
@@ -291,7 +351,7 @@ fi
 ensure_runner_user
 
 install -d -m 0755 "$INSTALL_DIR" "$WORK_DIR"
-for sub in toolcache cargo rustup gradle gomod gocache pnpm npm sccache uv; do
+for sub in toolcache cargo rustup gradle gomod gocache pnpm npm sccache uv homebrew; do
     install -d -m 0755 "${CACHE_DIR}/${sub}" 2>/dev/null || true
 done
 
@@ -345,5 +405,6 @@ fi
 chown -R "${RUNNER_USER}:${RUNNER_USER}" "$INSTALL_DIR" "$WORK_DIR"
 chown -R "${RUNNER_USER}:${RUNNER_USER}" "$CACHE_DIR" 2>/dev/null || true
 
+write_cache_hooks
 write_entrypoint
 log "GitHub Actions runner v${RUNNER_VERSION} (${RUNNER_ARCH}) ready in ${INSTALL_DIR}"

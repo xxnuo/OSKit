@@ -1,0 +1,57 @@
+# Production Self-Hosted GitHub Actions Runner Image Recipe for OSKit (macOS)
+# Builds on an OSKit macOS base image (darwin/arm64 or darwin/amd64) with persistent
+# L1 /cache APFS CoW toolchain volume, L2 cache preload hooks, and SharedRam warm snapshot.
+
+ARG BASE_IMAGE=oskit/macos-base:15
+ARG RUNNER_VERSION=2.323.0
+ARG RUNNER_ARCH=arm64
+ARG RUNNER_SHA256=
+ARG RUNNER_ALLOW_UNVERIFIED=0
+
+FROM ${BASE_IMAGE}
+
+RESOURCES cpus=4 memory=8G disk=64G
+
+LABEL org.opencontainers.image.title="OSKit GitHub Actions Runner (macOS)" \
+      org.opencontainers.image.description="Ephemeral self-hosted macOS GitHub Actions runner tuned for OSKit L1/L2 caching and SharedRam CoW warm snapshot restore" \
+      io.oskit.template="runner/github-runner-macos" \
+      io.oskit.runner.version="${RUNNER_VERSION}" \
+      io.oskit.runner.arch="${RUNNER_ARCH}"
+
+COPY bootstrap-actions-runner-macos.sh /opt/oskit-runner/bootstrap-actions-runner-macos.sh
+
+RUN chmod 0755 /opt/oskit-runner/bootstrap-actions-runner-macos.sh && \
+    RUNNER_ALLOW_UNVERIFIED="${RUNNER_ALLOW_UNVERIFIED}" \
+    /opt/oskit-runner/bootstrap-actions-runner-macos.sh \
+        --version "${RUNNER_VERSION}" \
+        --arch "${RUNNER_ARCH}" \
+        ${RUNNER_SHA256:+--sha256 ${RUNNER_SHA256}} \
+        --install-dir /opt/actions-runner \
+        --user runner \
+        --cache-dir /cache \
+        --work-dir /workspace && \
+    rm -f /opt/oskit-runner/bootstrap-actions-runner-macos.sh
+
+ENV RUNNER_INSTALL_DIR=/opt/actions-runner \
+    RUNNER_USER=runner \
+    RUNNER_CACHE_DIR=/cache \
+    RUNNER_TOOL_CACHE=/cache/toolcache \
+    CARGO_HOME=/cache/cargo \
+    RUSTUP_HOME=/cache/rustup \
+    GRADLE_USER_HOME=/cache/gradle \
+    GOMODCACHE=/cache/gomod \
+    GOCACHE=/cache/gocache \
+    PNPM_HOME=/cache/pnpm \
+    NPM_CONFIG_CACHE=/cache/npm \
+    SCCACHE_DIR=/cache/sccache \
+    UV_CACHE_DIR=/cache/uv \
+    HOMEBREW_CACHE=/cache/homebrew \
+    HOMEBREW_NO_AUTO_UPDATE=1 \
+    ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/oskit-runner/job-started-hook.sh \
+    PATH=/cache/cargo/bin:/cache/pnpm:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/opt/actions-runner:/usr/bin:/bin:/usr/sbin:/sbin
+
+WORKDIR /workspace
+VOLUME ["/cache", "/workspace"]
+ENTRYPOINT ["/usr/local/bin/oskit-runner-entrypoint"]
+
+WARMUP SNAPSHOT

@@ -10,8 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use oskit_client::{
-    EventFilters, Ipam, IpamConfig, ManifestPushRequest, NetworkCreateRequest, Transport,
-    VolumeCreateRequest, WarmupRequest,
+    EventFilters, Ipam, IpamConfig, ManifestCreateRequest, ManifestPushRequest,
+    NetworkCreateRequest, Transport, VolumeCreateRequest, WarmupRequest,
 };
 use oskit_image::{
     ImageError, LinuxBootstrapMode, LinuxBootstrapOpts, MacRecoveryClient, MacosAmd64BootstrapOpts,
@@ -40,11 +40,13 @@ use crate::cli::autostart::{
     connect_or_autostart, query_engine_status, start_daemon_background, stop_daemon,
 };
 use crate::cli::handlers::{
-    cmd_images, format_human_bytes, is_json_format, parse_cli_filters, short_digest,
+    cmd_images, cmd_load, cmd_save, format_human_bytes, is_json_format, parse_cli_filters,
+    short_digest,
 };
 use crate::cli::{
     EngineCommand, ImageCommand, ManifestCommand, NetworkCommand, RegistryCommand,
-    RegistryInsecureCommand, SnapshotCommand, StorageCommand, SystemCommand, VolumeCommand,
+    RegistryInsecureCommand, RegistryMirrorCommand, SnapshotCommand, StorageCommand,
+    SystemCommand, VolumeCommand,
 };
 use crate::daemon::{DaemonConfig, RunningDaemon};
 use crate::dockerctx::setup_docker_context;
@@ -123,6 +125,20 @@ pub async fn cmd_volume(
                 "Total reclaimed space: {}",
                 format_human_bytes(rep.space_reclaimed.max(0) as u64)
             );
+        }
+        VolumeCommand::Reclaim { name, json } => {
+            let rep = client.storage_reclaim(Some(&name)).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                for line in &rep.details {
+                    println!("{line}");
+                }
+                println!(
+                    "Reclaimed physical space: {}",
+                    format_human_bytes(rep.reclaimed_bytes)
+                );
+            }
         }
     }
     Ok(0)
@@ -622,16 +638,20 @@ pub async fn cmd_warmup(
     image: &str,
     cpus: Option<u32>,
     memory_mib: Option<u64>,
+    tier: Option<&str>,
     force: bool,
 ) -> Result<i32> {
     let client = connect_or_autostart(paths, host_override).await?;
     let resp = client
-        .warmup_snapshot(&WarmupRequest {
-            image: image.to_string(),
-            cpus,
-            memory_mib,
-            force,
-        })
+        .warmup_snapshot_with_tier(
+            &WarmupRequest {
+                image: image.to_string(),
+                cpus,
+                memory_mib,
+                force,
+            },
+            tier,
+        )
         .await?;
     println!(
         "Snapshot: {} (image={}, cpus={}, memory={} MiB, size={}, reused={})",
@@ -1382,7 +1402,13 @@ pub async fn cmd_image(
             tag,
             images,
             no_push_members,
-        } => push_multiarch_impl(paths, host_override, tag, images, !no_push_members).await,
+        } => push_multiarch_impl(paths, host_override, tag, images, !no_push_members, false).await,
+        ImageCommand::Save { output, images } => {
+            cmd_save(paths, host_override, &images, output.as_deref()).await
+        }
+        ImageCommand::Load { input, quiet } => {
+            cmd_load(paths, host_override, input.as_deref(), quiet).await
+        }
     }
 }
 
@@ -1391,12 +1417,38 @@ pub async fn cmd_manifest(
     host_override: Option<&str>,
     sub: ManifestCommand,
 ) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
     match sub {
+        ManifestCommand::Create {
+            amend,
+            list_ref,
+            images,
+        } => {
+            let resp = client
+                .manifest_create(&ManifestCreateRequest {
+                    target: list_ref,
+                    sources: images,
+                    amend,
+                })
+                .await?;
+            println!("Created manifest list {}", resp.name);
+            Ok(0)
+        }
+        ManifestCommand::Inspect {
+            insecure,
+            remote,
+            reference,
+        } => {
+            let doc = client.manifest_inspect(&reference, insecure, remote).await?;
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+            Ok(0)
+        }
         ManifestCommand::Push {
             target,
             images,
             no_push_members,
-        } => push_multiarch_impl(paths, host_override, target, images, !no_push_members).await,
+            purge,
+        } => push_multiarch_impl(paths, host_override, target, images, !no_push_members, purge).await,
     }
 }
 
@@ -1406,14 +1458,18 @@ async fn push_multiarch_impl(
     target: String,
     sources: Vec<String>,
     push_members: bool,
+    purge: bool,
 ) -> Result<i32> {
     let client = connect_or_autostart(paths, host_override).await?;
     let resp = client
-        .push_multiarch_manifest(&ManifestPushRequest {
-            target,
-            sources,
-            push_members,
-        })
+        .push_multiarch_manifest_with_opts(
+            &ManifestPushRequest {
+                target,
+                sources,
+                push_members,
+            },
+            purge,
+        )
         .await?;
     println!("Pushed OCI Image Index: {}", resp.target);
     println!("Digest: {}", resp.digest);
@@ -2533,6 +2589,32 @@ pub async fn cmd_registry(
                 println!("{entry}");
             }
         }
+        RegistryCommand::Mirror(RegistryMirrorCommand::Add { upstream, mirror }) => {
+            let cfg = client.registry_mirror_add(&upstream, &mirror).await?;
+            println!("Configured registry mirrors: {}", cfg.mirrors.join(", "));
+        }
+        RegistryCommand::Mirror(RegistryMirrorCommand::Rm { upstream, mirror }) => {
+            let cfg = client
+                .registry_mirror_remove(&upstream, mirror.as_deref())
+                .await?;
+            println!("Configured registry mirrors: {}", cfg.mirrors.join(", "));
+        }
+        RegistryCommand::Mirror(RegistryMirrorCommand::Ls { json }) => {
+            let cfg = client.registry_config_get().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cfg.registry_mirrors)?);
+            } else if !cfg.registry_mirrors.is_empty() {
+                for (upstream, list) in &cfg.registry_mirrors {
+                    for m in list {
+                        println!("{upstream} -> {m}");
+                    }
+                }
+            } else {
+                for entry in cfg.mirrors {
+                    println!("{entry}");
+                }
+            }
+        }
     }
     Ok(0)
 }
@@ -2558,15 +2640,19 @@ pub async fn cmd_storage(
                 println!("Filesystem Free:   {}", format_human_bytes(st.free_bytes));
             }
         }
-        StorageCommand::Reclaim { volume } => {
+        StorageCommand::Reclaim { volume, json } => {
             let rep = client.storage_reclaim(volume.as_deref()).await?;
-            for line in &rep.details {
-                println!("{line}");
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                for line in &rep.details {
+                    println!("{line}");
+                }
+                println!(
+                    "Reclaimed physical space: {}",
+                    format_human_bytes(rep.reclaimed_bytes)
+                );
             }
-            println!(
-                "Reclaimed physical space: {}",
-                format_human_bytes(rep.reclaimed_bytes)
-            );
         }
     }
     Ok(0)

@@ -111,6 +111,13 @@ pub struct RegistryClient {
     push_chunk_size: Option<usize>,
 }
 
+#[derive(Debug, Clone)]
+struct PullEndpoint {
+    base_url: String,
+    auth_host: String,
+    is_mirror: bool,
+}
+
 impl RegistryClient {
     /// Creates a new client loading credentials from `~/.docker/config.json` when present.
     pub fn new(registry_config: RegistryConfig) -> Result<Self> {
@@ -130,6 +137,19 @@ impl RegistryClient {
     /// Creates a client using `db`'s persisted registry configuration.
     pub fn from_db(db: &ImageDb) -> Result<Self> {
         Self::new(db.registry_config()?)
+    }
+
+    /// Rebuilds the underlying HTTP client with custom connection and total request timeouts.
+    pub fn with_timeouts(
+        mut self,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self> {
+        self.http = Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .build()?;
+        Ok(self)
     }
 
     /// Configures chunked `PATCH` + `PUT` blob uploads instead of monolithic `PUT`.
@@ -159,17 +179,43 @@ impl RegistryClient {
         format!("{scheme}://{host}")
     }
 
-    fn candidate_refs(&self, image_ref: &ImageRef) -> Vec<ImageRef> {
-        let mut refs = Vec::new();
-        for mirror in self.registry_config.mirrors_for(&image_ref.registry) {
-            let trimmed = mirror
-                .trim_start_matches("http://")
-                .trim_start_matches("https://")
-                .trim_end_matches('/');
-            refs.push(image_ref.with_registry(trimmed));
+    /// Builds ordered pull endpoints (`[mirror_1, mirror_2, ..., upstream]`) for `image_ref`.
+    fn pull_endpoints(&self, image_ref: &ImageRef) -> Vec<PullEndpoint> {
+        let mut endpoints = Vec::new();
+        for raw_mirror in self.registry_config.mirrors_for(&image_ref.registry) {
+            let trimmed = raw_mirror.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (scheme, rest) = if let Some(after) = trimmed.strip_prefix("http://") {
+                ("http", after.trim_end_matches('/'))
+            } else if let Some(after) = trimmed.strip_prefix("https://") {
+                ("https", after.trim_end_matches('/'))
+            } else {
+                let host_only = trimmed.split('/').next().unwrap_or(trimmed);
+                let sc = if self.registry_config.is_insecure(host_only) {
+                    "http"
+                } else {
+                    "https"
+                };
+                (sc, trimmed)
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let auth_host = rest.split('/').next().unwrap_or(rest).to_string();
+            endpoints.push(PullEndpoint {
+                base_url: format!("{scheme}://{rest}"),
+                auth_host,
+                is_mirror: true,
+            });
         }
-        refs.push(image_ref.clone());
-        refs
+        endpoints.push(PullEndpoint {
+            base_url: self.base_url(&image_ref.registry),
+            auth_host: image_ref.registry.clone(),
+            is_mirror: false,
+        });
+        endpoints
     }
 
     fn lookup_basic_auth(&self, registry: &str) -> Option<String> {
@@ -345,19 +391,54 @@ impl RegistryClient {
         }
     }
 
-    /// Fetches a manifest or multi-arch image index from the registry.
+    /// Fetches a manifest or multi-arch image index from the registry, trying configured
+    /// mirrors in order and seamlessly falling back on connection failure, timeout, 404, or 5xx.
     pub async fn fetch_manifest(
         &self,
         image_ref: &ImageRef,
     ) -> Result<(ManifestDocument, String)> {
+        let (doc, digest, _) = self.fetch_manifest_from_idx(image_ref, 0).await?;
+        Ok((doc, digest))
+    }
+
+    async fn fetch_manifest_from_idx(
+        &self,
+        image_ref: &ImageRef,
+        start_idx: usize,
+    ) -> Result<(ManifestDocument, String, usize)> {
+        let endpoints = self.pull_endpoints(image_ref);
+        let mut last_err: Option<ImageError> = None;
+        for (idx, ep) in endpoints.iter().enumerate().skip(start_idx) {
+            match self.fetch_manifest_at_endpoint(ep, image_ref).await {
+                Ok((doc, digest)) => return Ok((doc, digest, idx)),
+                Err(err) => {
+                    if ep.is_mirror {
+                        tracing::warn!(
+                            "mirror {} failed fetching manifest for {}: {err}; falling back",
+                            ep.base_url,
+                            image_ref
+                        );
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ImageError::ImageNotFound(image_ref.canonical())))
+    }
+
+    async fn fetch_manifest_at_endpoint(
+        &self,
+        ep: &PullEndpoint,
+        image_ref: &ImageRef,
+    ) -> Result<(ManifestDocument, String)> {
         let url = format!(
             "{}/v2/{}/manifests/{}",
-            self.base_url(&image_ref.registry),
+            ep.base_url,
             image_ref.repository,
             image_ref.reference()
         );
         let resp = self
-            .send_authed(&image_ref.registry, &url, |c| {
+            .send_authed(&ep.auth_host, &url, |c| {
                 c.get(&url).header("Accept", ACCEPT_MANIFEST_HEADER)
             })
             .await?;
@@ -606,66 +687,103 @@ impl RegistryClient {
 
     /// Pulls an OSKit VM image (or compatible OCI/Docker container image) from the registry.
     ///
-    /// Disk chunks (`raw+zstd`) are streamed concurrently (up to `opts.concurrency`, default 8)
-    /// directly through `zstd` decompression into positional sparse writes on `base.raw`,
-    /// avoiding double disk usage.
+    /// Configured mirrors for the target registry host are tried first in priority order,
+    /// seamlessly falling back to subsequent mirrors and finally the upstream registry on
+    /// connection failures, timeouts, 404s, or 5xx responses for both Manifests and Blobs.
     pub async fn pull(
         &self,
         db: &ImageDb,
         image_ref: &ImageRef,
         opts: PullOptions,
     ) -> Result<ImageRecord> {
-        let mut last_err = None;
-        for candidate in self.candidate_refs(image_ref) {
-            match self.pull_from_single(db, &candidate, image_ref, &opts).await {
+        let endpoints = self.pull_endpoints(image_ref);
+        let mut start_idx = 0usize;
+        let mut last_err: Option<ImageError> = None;
+
+        while start_idx < endpoints.len() {
+            match self
+                .pull_with_endpoint_fallback(db, image_ref, &opts, start_idx)
+                .await
+            {
                 Ok(record) => return Ok(record),
-                Err(err) => {
-                    tracing::warn!("pull from {candidate} failed: {err}");
+                Err((failed_at, err)) => {
+                    tracing::warn!(
+                        "pull {} failed starting from endpoint #{failed_at}: {err}",
+                        image_ref
+                    );
                     last_err = Some(err);
+                    start_idx = failed_at + 1;
                 }
             }
         }
         Err(last_err.unwrap_or_else(|| ImageError::ImageNotFound(image_ref.canonical())))
     }
 
-    async fn pull_from_single(
+    async fn pull_with_endpoint_fallback(
         &self,
         db: &ImageDb,
-        source_ref: &ImageRef,
-        tag_ref: &ImageRef,
+        image_ref: &ImageRef,
         opts: &PullOptions,
-    ) -> Result<ImageRecord> {
-        let (doc, mut image_id) = self.fetch_manifest(source_ref).await?;
+        initial_idx: usize,
+    ) -> std::result::Result<ImageRecord, (usize, ImageError)> {
+        let (doc, mut image_id, matched_idx) = self
+            .fetch_manifest_from_idx(image_ref, initial_idx)
+            .await
+            .map_err(|e| (initial_idx, e))?;
         let target_platform = opts.platform.clone().unwrap_or_else(Platform::host);
 
-        let manifest = match doc {
-            ManifestDocument::Manifest(m) => m,
+        let (manifest, active_idx) = match doc {
+            ManifestDocument::Manifest(m) => (m, matched_idx),
             ManifestDocument::Index(idx) => {
                 let selected = idx.select_platform(&target_platform).ok_or_else(|| {
-                    ImageError::PlatformNotFound {
-                        platform: target_platform.to_string(),
-                        reference: source_ref.canonical(),
-                    }
+                    (
+                        matched_idx,
+                        ImageError::PlatformNotFound {
+                            platform: target_platform.to_string(),
+                            reference: image_ref.canonical(),
+                        },
+                    )
                 })?;
                 let by_digest = ImageRef {
-                    registry: source_ref.registry.clone(),
-                    repository: source_ref.repository.clone(),
+                    registry: image_ref.registry.clone(),
+                    repository: image_ref.repository.clone(),
                     tag: None,
                     digest: Some(selected.digest.clone()),
                 };
-                let (resolved_doc, resolved_digest) = self.fetch_manifest(&by_digest).await?;
+                let (resolved_doc, resolved_digest, next_idx) = self
+                    .fetch_manifest_from_idx(&by_digest, matched_idx)
+                    .await
+                    .map_err(|e| (matched_idx, e))?;
                 image_id = resolved_digest;
                 match resolved_doc {
-                    ManifestDocument::Manifest(m) => m,
+                    ManifestDocument::Manifest(m) => (m, next_idx),
                     ManifestDocument::Index(_) => {
-                        return Err(ImageError::InvalidManifest(
-                            "nested image index is not supported".to_string(),
+                        return Err((
+                            next_idx,
+                            ImageError::InvalidManifest(
+                                "nested image index is not supported".to_string(),
+                            ),
                         ));
                     }
                 }
             }
         };
 
+        self.materialize_pulled_manifest(db, image_ref, opts, active_idx, image_id, manifest)
+            .await
+            .map_err(|e| (active_idx, e))
+    }
+
+    async fn materialize_pulled_manifest(
+        &self,
+        db: &ImageDb,
+        tag_ref: &ImageRef,
+        opts: &PullOptions,
+        preferred_idx: usize,
+        mut image_id: String,
+        manifest: crate::spec::OciImageManifest,
+    ) -> Result<ImageRecord> {
+        let source_ref = tag_ref;
         let manifest_bytes = serde_json::to_vec(&manifest)?;
         let (stored_manifest_digest, _, _) = db.write_blob_bytes(&manifest_bytes)?;
         // Keep registry digest as image_id if valid sha256; otherwise use computed manifest digest.
@@ -673,7 +791,9 @@ impl RegistryClient {
             image_id = stored_manifest_digest.clone();
         }
 
-        let config_bytes = self.get_blob_bytes(source_ref, &manifest.config.digest).await?;
+        let config_bytes = self
+            .get_blob_bytes_from_idx(source_ref, &manifest.config.digest, preferred_idx)
+            .await?;
         let actual_cfg_digest = sha256_digest(&config_bytes);
         if actual_cfg_digest != manifest.config.digest {
             return Err(ImageError::DigestMismatch {
@@ -694,18 +814,22 @@ impl RegistryClient {
             let vm_config: VmImageConfig = serde_json::from_slice(&config_bytes)?;
             let chunks = manifest.disk_chunks()?;
             let deltas = manifest.delta_layers();
-            let disk_virtual_size = chunks
-                .first()
-                .map(|c| c.disk_virtual_size)
-                .or_else(|| manifest.disk_virtual_size())
+            let disk_virtual_size = manifest
+                .disk_virtual_size()
+                .or_else(|| chunks.first().map(|c| c.disk_virtual_size))
                 .unwrap_or_else(|| vm_config.defaults.disk_gb.saturating_mul(1024 * 1024 * 1024));
 
             let chunk_digests: Vec<String> = chunks.iter().map(|c| c.digest.clone()).collect();
 
             let boot_dir = if let Some(boot_layer) = manifest.boot_layer() {
                 let target_boot = img_dir.join("boot");
-                self.stream_boot_layer(source_ref, boot_layer.digest.as_str(), &target_boot)
-                    .await?;
+                self.stream_boot_layer(
+                    source_ref,
+                    boot_layer.digest.as_str(),
+                    &target_boot,
+                    preferred_idx,
+                )
+                .await?;
                 Some(target_boot)
             } else {
                 None
@@ -740,6 +864,7 @@ impl RegistryClient {
                                 &w,
                                 chunk.offset,
                                 chunk.raw_sha256.as_deref(),
+                                preferred_idx,
                             )
                             .await
                     });
@@ -769,8 +894,13 @@ impl RegistryClient {
                         std::process::id(),
                         uuid::Uuid::new_v4()
                     ));
-                    self.download_blob_to_file(source_ref, &delta.digest, &tmp_delta)
-                        .await?;
+                    self.download_blob_to_file(
+                        source_ref,
+                        &delta.digest,
+                        &tmp_delta,
+                        preferred_idx,
+                    )
+                    .await?;
                     let merged_tmp = img_dir.join(format!(
                         ".merged-{}-{}.raw.tmp",
                         std::process::id(),
@@ -833,8 +963,13 @@ impl RegistryClient {
                 for layer in manifest.container_layers() {
                     let layer_path = db.blob_path(&layer.digest)?;
                     if !layer_path.exists() {
-                        self.download_blob_to_file(source_ref, &layer.digest, &layer_path)
-                            .await?;
+                        self.download_blob_to_file(
+                            source_ref,
+                            &layer.digest,
+                            &layer_path,
+                            preferred_idx,
+                        )
+                        .await?;
                     }
                     blob_digests.push(layer.digest.clone());
                     let lp = layer_path.clone();
@@ -874,30 +1009,58 @@ impl RegistryClient {
         }
     }
 
-    async fn get_blob_response(&self, image_ref: &ImageRef, digest: &str) -> Result<Response> {
-        let url = format!(
-            "{}/v2/{}/blobs/{}",
-            self.base_url(&image_ref.registry),
-            image_ref.repository,
-            digest
-        );
-        let resp = self
-            .send_authed(&image_ref.registry, &url, |c| c.get(&url))
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ImageError::RegistryHttp {
-                status: status.as_u16(),
-                url,
-                body,
-            });
+    async fn get_blob_response_from_idx(
+        &self,
+        image_ref: &ImageRef,
+        digest: &str,
+        start_idx: usize,
+    ) -> Result<Response> {
+        let endpoints = self.pull_endpoints(image_ref);
+        let mut last_err: Option<ImageError> = None;
+        for ep in endpoints.iter().skip(start_idx) {
+            let url = format!("{}/v2/{}/blobs/{digest}", ep.base_url, image_ref.repository);
+            match self.send_authed(&ep.auth_host, &url, |c| c.get(&url)).await {
+                Ok(resp) if resp.status().is_success() => return Ok(resp),
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let err = ImageError::RegistryHttp {
+                        status: status.as_u16(),
+                        url,
+                        body,
+                    };
+                    if ep.is_mirror {
+                        tracing::warn!(
+                            "mirror {} returned {} for blob {digest}; falling back",
+                            ep.base_url,
+                            status
+                        );
+                    }
+                    last_err = Some(err);
+                }
+                Err(err) => {
+                    if ep.is_mirror {
+                        tracing::warn!(
+                            "mirror {} failed fetching blob {digest}: {err}; falling back",
+                            ep.base_url
+                        );
+                    }
+                    last_err = Some(err);
+                }
+            }
         }
-        Ok(resp)
+        Err(last_err.unwrap_or_else(|| ImageError::ImageNotFound(digest.to_string())))
     }
 
-    async fn get_blob_bytes(&self, image_ref: &ImageRef, digest: &str) -> Result<Vec<u8>> {
-        let resp = self.get_blob_response(image_ref, digest).await?;
+    async fn get_blob_bytes_from_idx(
+        &self,
+        image_ref: &ImageRef,
+        digest: &str,
+        start_idx: usize,
+    ) -> Result<Vec<u8>> {
+        let resp = self
+            .get_blob_response_from_idx(image_ref, digest, start_idx)
+            .await?;
         Ok(resp.bytes().await?.to_vec())
     }
 
@@ -906,11 +1069,14 @@ impl RegistryClient {
         image_ref: &ImageRef,
         digest: &str,
         dest: &Path,
+        start_idx: usize,
     ) -> Result<()> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let resp = self.get_blob_response(image_ref, digest).await?;
+        let resp = self
+            .get_blob_response_from_idx(image_ref, digest, start_idx)
+            .await?;
         let tmp = dest.with_extension("dl.tmp");
         let mut out = File::create(&tmp)?;
         let mut stream = resp.bytes_stream();
@@ -941,8 +1107,11 @@ impl RegistryClient {
         writer: &SparseWriter,
         offset: u64,
         raw_sha256: Option<&str>,
+        start_idx: usize,
     ) -> Result<()> {
-        let resp = self.get_blob_response(image_ref, digest).await?;
+        let resp = self
+            .get_blob_response_from_idx(image_ref, digest, start_idx)
+            .await?;
         let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, String>>(16);
         let mut stream = resp.bytes_stream();
 
@@ -988,8 +1157,11 @@ impl RegistryClient {
         image_ref: &ImageRef,
         digest: &str,
         dest_dir: &Path,
+        start_idx: usize,
     ) -> Result<()> {
-        let resp = self.get_blob_response(image_ref, digest).await?;
+        let resp = self
+            .get_blob_response_from_idx(image_ref, digest, start_idx)
+            .await?;
         let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, String>>(16);
         let mut stream = resp.bytes_stream();
         let producer = tokio::spawn(async move {

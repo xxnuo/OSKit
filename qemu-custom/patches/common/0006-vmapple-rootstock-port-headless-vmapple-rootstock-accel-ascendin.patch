@@ -1,116 +1,12 @@
-From 71a61dba9b6082fae988d3f5a53f7d1aac169575 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: xxnuo <alexcheery5@gmail.com>
 Date: Wed, 30 Dec 2026 09:37:02 +0800
-Subject: [PATCH 6/7] vmapple,rootstock: port headless vmapple, Rootstock
- accel, ascending VirtIO caps, and built-in AES
+Subject: [PATCH] vmapple,rootstock: port headless vmapple, Rootstock accel,
+ ascending VirtIO caps, and built-in AES
 
----
- accel/Kconfig                   |    3 +
- accel/meson.build               |    4 +-
- accel/rootstock/ahead-room.h    |   42 +
- accel/rootstock/lines.h         |   53 +
- accel/rootstock/log-later.c     |  151 ++
- accel/rootstock/log-later.h     |   20 +
- accel/rootstock/meson.build     |    5 +
- accel/rootstock/monitor_abi.h   |  202 ++
- accel/rootstock/next-block.h    |   47 +
- accel/rootstock/rootstock-all.c | 4461 +++++++++++++++++++++++++++++++
- accel/rootstock/whole.c         |  132 +
- accel/rootstock/whole.h         |   20 +
- accel/stubs/meson.build         |    1 +
- accel/stubs/rootstock-stub.c    |   61 +
- accel/vcpu-gate.c               |  431 +++
- hw/arm/virt.c                   |   14 +-
- hw/block/trace-events           |    2 +
- hw/block/virtio-blk.c           |  202 +-
- hw/intc/Kconfig                 |    2 +-
- hw/intc/arm_gicv2m.c            |   32 +
- hw/intc/arm_gicv3_common.c      |    3 +
- hw/intc/arm_gicv3_hvf.c         |   62 +-
- hw/intc/arm_gicv3_hvf_stub.c    |   11 +
- hw/intc/arm_gicv3_rootstock.c   |   78 +
- hw/intc/meson.build             |    1 +
- hw/pci/msix.c                   |   11 +
- hw/pci/pci.c                    |   26 +
- hw/virtio/virtio-pci.c          |   60 +
- hw/virtio/virtio.c              |   70 +-
- hw/vmapple/Kconfig              |   11 +-
- hw/vmapple/aes.c                |  226 +-
- hw/vmapple/cfg.c                |   14 +-
- hw/vmapple/meson.build          |    1 +
- hw/vmapple/rtc.c                |  229 ++
- hw/vmapple/trace-events         |    4 +
- hw/vmapple/virtio-blk.c         |   51 +-
- hw/vmapple/vmapple.c            |  282 +-
- include/hw/core/boards.h        |    8 +
- include/hw/intc/arm_gicv2m.h    |   18 +
- include/hw/pci/pci.h            |    1 +
- include/hw/virtio/virtio-blk.h  |   12 +
- include/hw/virtio/virtio-pci.h  |    2 +
- include/hw/virtio/virtio.h      |    7 +
- include/hw/vmapple/vmapple.h    |    5 +
- include/system/guest-clock.h    |   45 +
- include/system/host-wake.h      |   24 +
- include/system/hvf.h            |    3 +
- include/system/hvf_int.h        |    2 +
- include/system/rootstock.h      |  100 +
- include/system/vcpu-gate.h      |  153 ++
- meson.build                     |   11 +
- meson_options.txt               |    2 +
- qapi/accelerator.json           |    5 +-
- scripts/meson-buildoptions.sh   |    3 +
- system/guest-clock.c            |   59 +
- system/host-wake.c              |  170 ++
- system/meson.build              |    3 +
- system/trace-events             |    6 +
- target/arm/arm-powerctl.c       |   15 +
- target/arm/arm-qmp-cmds.c       |    2 +-
- target/arm/cpu-max.c            |   14 +-
- target/arm/cpu.c                |   42 +-
- target/arm/cpu.h                |   24 +-
- target/arm/cpu64.c              |    6 +
- target/arm/gtimer-count.h       |   83 +
- target/arm/helper.c             |   15 +-
- target/arm/hvf/hvf.c            |  227 +-
- target/arm/internals.h          |   21 +
- target/arm/isv0-mmio.c          |  288 ++
- target/arm/kvm-stub.c           |   10 +
- target/arm/kvm.c                |  202 +-
- target/arm/kvm_arm.h            |   26 +
- target/arm/machine.c            |   40 +
- target/arm/meson.build          |    1 +
- target/arm/tcg/hflags.c         |    8 +-
- target/arm/tcg/op_helper.c      |  107 +-
- target/arm/tcg/translate-a64.c  |    7 +-
- target/arm/tcg/translate.h      |    2 +
- target/arm/whpx/whpx-all.c      |   25 +-
- 79 files changed, 8606 insertions(+), 223 deletions(-)
- create mode 100644 accel/rootstock/ahead-room.h
- create mode 100644 accel/rootstock/lines.h
- create mode 100644 accel/rootstock/log-later.c
- create mode 100644 accel/rootstock/log-later.h
- create mode 100644 accel/rootstock/meson.build
- create mode 100644 accel/rootstock/monitor_abi.h
- create mode 100644 accel/rootstock/next-block.h
- create mode 100644 accel/rootstock/rootstock-all.c
- create mode 100644 accel/rootstock/whole.c
- create mode 100644 accel/rootstock/whole.h
- create mode 100644 accel/stubs/rootstock-stub.c
- create mode 100644 accel/vcpu-gate.c
- create mode 100644 hw/intc/arm_gicv3_rootstock.c
- create mode 100644 hw/vmapple/rtc.c
- create mode 100644 include/hw/intc/arm_gicv2m.h
- create mode 100644 include/system/guest-clock.h
- create mode 100644 include/system/host-wake.h
- create mode 100644 include/system/rootstock.h
- create mode 100644 include/system/vcpu-gate.h
- create mode 100644 system/guest-clock.c
- create mode 100644 system/host-wake.c
- create mode 100644 target/arm/gtimer-count.h
- create mode 100644 target/arm/isv0-mmio.c
 
 diff --git a/accel/Kconfig b/accel/Kconfig
-index 6d05287..bae5f99 100644
+index 6d052875ee2e0ca7486b7e2e458c044ab3bc7bf7..bae5f992edcb8909f63481f381869e5229b5383c 100644
 --- a/accel/Kconfig
 +++ b/accel/Kconfig
 @@ -19,6 +19,9 @@ config MSHV
@@ -124,7 +20,7 @@ index 6d05287..bae5f99 100644
      bool
      select FSDEV_9P if VIRTFS
 diff --git a/accel/meson.build b/accel/meson.build
-index 1b5b37e..fc11d3b 100644
+index 1b5b37e3097f97c1a94b8b71dd531ae1673aec77..fc11d3b2d7187e397b660c84a59942e77e4ddf4d 100644
 --- a/accel/meson.build
 +++ b/accel/meson.build
 @@ -1,5 +1,6 @@
@@ -145,7 +41,7 @@ index 1b5b37e..fc11d3b 100644
  # qtest
 diff --git a/accel/rootstock/ahead-room.h b/accel/rootstock/ahead-room.h
 new file mode 100644
-index 0000000..5f4be60
+index 0000000000000000000000000000000000000000..5f4be60f9e428c462380782664486cc56fc22860
 --- /dev/null
 +++ b/accel/rootstock/ahead-room.h
 @@ -0,0 +1,42 @@
@@ -193,7 +89,7 @@ index 0000000..5f4be60
 +#endif
 diff --git a/accel/rootstock/lines.h b/accel/rootstock/lines.h
 new file mode 100644
-index 0000000..e848525
+index 0000000000000000000000000000000000000000..e8485251db8e01ce01d0f40c0c481889577e5457
 --- /dev/null
 +++ b/accel/rootstock/lines.h
 @@ -0,0 +1,53 @@
@@ -252,7 +148,7 @@ index 0000000..e848525
 +#endif
 diff --git a/accel/rootstock/log-later.c b/accel/rootstock/log-later.c
 new file mode 100644
-index 0000000..9853a44
+index 0000000000000000000000000000000000000000..9853a4457ff50608a3be1eaec47f111bfbaa51ca
 --- /dev/null
 +++ b/accel/rootstock/log-later.c
 @@ -0,0 +1,151 @@
@@ -409,7 +305,7 @@ index 0000000..9853a44
 +}
 diff --git a/accel/rootstock/log-later.h b/accel/rootstock/log-later.h
 new file mode 100644
-index 0000000..7061653
+index 0000000000000000000000000000000000000000..7061653aef006bcd505079dd05705a0caf0cfe30
 --- /dev/null
 +++ b/accel/rootstock/log-later.h
 @@ -0,0 +1,20 @@
@@ -435,7 +331,7 @@ index 0000000..7061653
 +#endif
 diff --git a/accel/rootstock/meson.build b/accel/rootstock/meson.build
 new file mode 100644
-index 0000000..390ef3f
+index 0000000000000000000000000000000000000000..390ef3f6fb2f9e87effc0256ac61d04f5d7269d5
 --- /dev/null
 +++ b/accel/rootstock/meson.build
 @@ -0,0 +1,5 @@
@@ -446,7 +342,7 @@ index 0000000..390ef3f
 +))
 diff --git a/accel/rootstock/monitor_abi.h b/accel/rootstock/monitor_abi.h
 new file mode 100644
-index 0000000..2ee5591
+index 0000000000000000000000000000000000000000..2ee55916a9c39586149674ce140e5feddaf008b2
 --- /dev/null
 +++ b/accel/rootstock/monitor_abi.h
 @@ -0,0 +1,202 @@
@@ -654,7 +550,7 @@ index 0000000..2ee5591
 +#endif
 diff --git a/accel/rootstock/next-block.h b/accel/rootstock/next-block.h
 new file mode 100644
-index 0000000..4efacef
+index 0000000000000000000000000000000000000000..4efacefabeb04f2ce6b0592fe293f7a5f8d639be
 --- /dev/null
 +++ b/accel/rootstock/next-block.h
 @@ -0,0 +1,47 @@
@@ -707,7 +603,7 @@ index 0000000..4efacef
 +#endif
 diff --git a/accel/rootstock/rootstock-all.c b/accel/rootstock/rootstock-all.c
 new file mode 100644
-index 0000000..afef91d
+index 0000000000000000000000000000000000000000..afef91d9462cd7b6ab6087686afc486301c1a739
 --- /dev/null
 +++ b/accel/rootstock/rootstock-all.c
 @@ -0,0 +1,4461 @@
@@ -5174,7 +5070,7 @@ index 0000000..afef91d
 +DEFINE_TYPES(rootstock_types)
 diff --git a/accel/rootstock/whole.c b/accel/rootstock/whole.c
 new file mode 100644
-index 0000000..a58c831
+index 0000000000000000000000000000000000000000..a58c831e76ddd97767cd2a0b86b21af4fe3c167e
 --- /dev/null
 +++ b/accel/rootstock/whole.c
 @@ -0,0 +1,132 @@
@@ -5312,7 +5208,7 @@ index 0000000..a58c831
 +}
 diff --git a/accel/rootstock/whole.h b/accel/rootstock/whole.h
 new file mode 100644
-index 0000000..3b8e15a
+index 0000000000000000000000000000000000000000..3b8e15ab3111592e2ee7f4664a55dc91b6549fbe
 --- /dev/null
 +++ b/accel/rootstock/whole.h
 @@ -0,0 +1,20 @@
@@ -5337,7 +5233,7 @@ index 0000000..3b8e15a
 +
 +#endif
 diff --git a/accel/stubs/meson.build b/accel/stubs/meson.build
-index 7c6d7ad..43b6a3e 100644
+index 7c6d7ad943295e4b008a8daad529d2cf8c303742..43b6a3ef89d97c7ca4dc1ef2e2a37df209d1e902 100644
 --- a/accel/stubs/meson.build
 +++ b/accel/stubs/meson.build
 @@ -4,6 +4,7 @@ stub_ss.add(files(
@@ -5350,7 +5246,7 @@ index 7c6d7ad..43b6a3e 100644
  ))
 diff --git a/accel/stubs/rootstock-stub.c b/accel/stubs/rootstock-stub.c
 new file mode 100644
-index 0000000..31a5397
+index 0000000000000000000000000000000000000000..31a5397a06dd84a53c0014b781323c54a271d47f
 --- /dev/null
 +++ b/accel/stubs/rootstock-stub.c
 @@ -0,0 +1,61 @@
@@ -5417,7 +5313,7 @@ index 0000000..31a5397
 +}
 diff --git a/accel/vcpu-gate.c b/accel/vcpu-gate.c
 new file mode 100644
-index 0000000..8403bc2
+index 0000000000000000000000000000000000000000..8403bc2218e16126a5f02e34b0e0ac38bbaddd09
 --- /dev/null
 +++ b/accel/vcpu-gate.c
 @@ -0,0 +1,431 @@
@@ -5853,7 +5749,7 @@ index 0000000..8403bc2
 +    return ns;
 +}
 diff --git a/hw/arm/virt.c b/hw/arm/virt.c
-index 0b11f7e..6131b10 100644
+index 0b11f7e328cd43f2c561b4606a387de9c4ac16bc..6131b1069477987456815d31c46c00436e0a1921 100644
 --- a/hw/arm/virt.c
 +++ b/hw/arm/virt.c
 @@ -48,6 +48,7 @@
@@ -5913,7 +5809,7 @@ index 0b11f7e..6131b10 100644
          object_unref(cpuobj);
  
 diff --git a/hw/block/trace-events b/hw/block/trace-events
-index dbaa5ca..8b9e7ff 100644
+index dbaa5ca6cb20283dacaae4fbf6c867bd15c3c1c7..8b9e7ff3fd74fbdc6fa3d0870797f11116c9be78 100644
 --- a/hw/block/trace-events
 +++ b/hw/block/trace-events
 @@ -52,6 +52,8 @@ virtio_blk_zone_mgmt_complete(void *vdev, void *req, int ret) "vdev %p req %p re
@@ -5926,7 +5822,7 @@ index dbaa5ca..8b9e7ff 100644
  virtio_blk_handle_zone_report(void *vdev, void *req, int64_t sector, unsigned int nr_zones) "vdev %p req %p sector 0x%" PRIx64 " nr_zones %u"
  virtio_blk_handle_zone_mgmt(void *vdev, void *req, uint8_t op, int64_t sector, int64_t len) "vdev %p req %p op 0x%x sector 0x%" PRIx64 " len 0x%" PRIx64 ""
 diff --git a/hw/block/virtio-blk.c b/hw/block/virtio-blk.c
-index d9c3db3..66a0523 100644
+index d9c3db3e56f9ac2d1d23e69737c3ddd4fb4a7cf4..66a052367e817b4245b06c0f133e3d0ca9501f21 100644
 --- a/hw/block/virtio-blk.c
 +++ b/hw/block/virtio-blk.c
 @@ -62,6 +62,84 @@ static void virtio_blk_init_request(VirtIOBlock *s, VirtQueue *vq,
@@ -6277,7 +6173,7 @@ index d9c3db3..66a0523 100644
  
      for (i = 0; i < conf->num_queues; i++) {
 diff --git a/hw/intc/Kconfig b/hw/intc/Kconfig
-index 98dba7e..caac227 100644
+index 98dba7efb865264fd6590aa6e8939f3978101fe2..caac2277c83635d19660c4890108a490d584a93e 100644
 --- a/hw/intc/Kconfig
 +++ b/hw/intc/Kconfig
 @@ -32,7 +32,7 @@ config APIC
@@ -6290,7 +6186,7 @@ index 98dba7e..caac227 100644
      select MSI_NONBROKEN
  
 diff --git a/hw/intc/arm_gicv2m.c b/hw/intc/arm_gicv2m.c
-index b343e17..b097e38 100644
+index b343e17ca53405d65a6864ddaa5c653e06ff8fbe..b097e387850a0a977e441aed14aaf0dadac5b0ec 100644
 --- a/hw/intc/arm_gicv2m.c
 +++ b/hw/intc/arm_gicv2m.c
 @@ -29,9 +29,12 @@
@@ -6364,7 +6260,7 @@ index b343e17..b097e38 100644
  
  static void gicv2m_class_init(ObjectClass *klass, const void *data)
 diff --git a/hw/intc/arm_gicv3_common.c b/hw/intc/arm_gicv3_common.c
-index f7ba74e..f4497d6 100644
+index f7ba74e6d52ae2dd2e4ec6d0a760e859b96cdb3e..f4497d6582234454114f9058f0ba124dffe6bdba 100644
 --- a/hw/intc/arm_gicv3_common.c
 +++ b/hw/intc/arm_gicv3_common.c
 @@ -34,6 +34,7 @@
@@ -6385,7 +6281,7 @@ index f7ba74e..f4497d6 100644
          if (kvm_enabled()) {
              error_report("Userspace GICv3 is not supported with KVM");
 diff --git a/hw/intc/arm_gicv3_hvf.c b/hw/intc/arm_gicv3_hvf.c
-index ae88109..3fe2cf8 100644
+index ae881092eaacf932baa559fc30899616085dd886..3fe2cf807e740ab9dc7cac70f7321519843c7c80 100644
 --- a/hw/intc/arm_gicv3_hvf.c
 +++ b/hw/intc/arm_gicv3_hvf.c
 @@ -9,6 +9,7 @@
@@ -6523,7 +6419,7 @@ index ae88109..3fe2cf8 100644
  
  static void hvf_gicv3_icc_reset(CPUARMState *env, const ARMCPRegInfo *ri)
 diff --git a/hw/intc/arm_gicv3_hvf_stub.c b/hw/intc/arm_gicv3_hvf_stub.c
-index a587332..6b73b34 100644
+index a587332c7cf40b9831fa47f1ebbdf6590ddf6541..6b73b346c1fb9eb05dc277e1ff5c06d07591b269 100644
 --- a/hw/intc/arm_gicv3_hvf_stub.c
 +++ b/hw/intc/arm_gicv3_hvf_stub.c
 @@ -9,6 +9,7 @@
@@ -6550,7 +6446,7 @@ index a587332..6b73b34 100644
 +}
 diff --git a/hw/intc/arm_gicv3_rootstock.c b/hw/intc/arm_gicv3_rootstock.c
 new file mode 100644
-index 0000000..d0076a5
+index 0000000000000000000000000000000000000000..d0076a50ec8330d15d95d77b7cf0c4c32d614a9c
 --- /dev/null
 +++ b/hw/intc/arm_gicv3_rootstock.c
 @@ -0,0 +1,78 @@
@@ -6633,7 +6529,7 @@ index 0000000..d0076a5
 +
 +type_init(rootstock_gicv3_register_types)
 diff --git a/hw/intc/meson.build b/hw/intc/meson.build
-index 2ac5750..41b09a8 100644
+index 2ac575095f08935f1a8d2784efb964320d17a55e..41b09a812b81d924304866cb53a35850fbdd3c5b 100644
 --- a/hw/intc/meson.build
 +++ b/hw/intc/meson.build
 @@ -49,6 +49,7 @@ specific_ss.add(when: 'CONFIG_ARM_GIC_KVM', if_true: files('arm_gic_kvm.c'))
@@ -6645,7 +6541,7 @@ index 2ac5750..41b09a8 100644
  arm_common_ss.add(when: 'CONFIG_ARM_V7M', if_true: files('armv7m_nvic.c'))
  specific_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_irqmp.c'))
 diff --git a/hw/pci/msix.c b/hw/pci/msix.c
-index adf76b5..90a4a18 100644
+index adf76b5bccc749a3441a1838631b7fecd9bcb20d..90a4a185e9ac0cd9a903bae1b721cda8debdfc76 100644
 --- a/hw/pci/msix.c
 +++ b/hw/pci/msix.c
 @@ -20,6 +20,7 @@
@@ -6674,7 +6570,7 @@ index adf76b5..90a4a18 100644
  }
  
 diff --git a/hw/pci/pci.c b/hw/pci/pci.c
-index 5707259..1b4e3c9 100644
+index 57072590b11260eb3a407061375d4662a540da5b..1b4e3c917a1666172a1360e343098ce79072468a 100644
 --- a/hw/pci/pci.c
 +++ b/hw/pci/pci.c
 @@ -2752,6 +2752,32 @@ void pci_del_capability(PCIDevice *pdev, uint8_t cap_id, uint8_t size)
@@ -6711,7 +6607,7 @@ index 5707259..1b4e3c9 100644
  {
      return pci_find_capability_list(pdev, cap_id, NULL);
 diff --git a/hw/virtio/virtio-pci.c b/hw/virtio/virtio-pci.c
-index 9ff8b63..7e2a74e 100644
+index 9ff8b63d090eca451acb899d9beb7acfbfc5f026..7e2a74e3536e810da7d0f7fc97735c48d3226795 100644
 --- a/hw/virtio/virtio-pci.c
 +++ b/hw/virtio/virtio-pci.c
 @@ -35,7 +35,9 @@
@@ -6832,7 +6728,7 @@ index 9ff8b63..7e2a74e 100644
  
  static void virtio_pci_dc_realize(DeviceState *qdev, Error **errp)
 diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
-index c9f9e5b..7445a11 100644
+index c9f9e5b511684a9d52e3ffc50f6f4289dc6c6c6a..7445a1127a66e1111b45d7e58bfbf19db60c4359 100644
 --- a/hw/virtio/virtio.c
 +++ b/hw/virtio/virtio.c
 @@ -33,6 +33,7 @@
@@ -6962,7 +6858,7 @@ index c9f9e5b..7445a11 100644
  }
  
 diff --git a/hw/vmapple/Kconfig b/hw/vmapple/Kconfig
-index b8aa7d8..cb0698c 100644
+index b8aa7d8eb07366d5f2038647ae790c956308208c..cb0698c9219da49698abbe52438131dadf61c24b 100644
 --- a/hw/vmapple/Kconfig
 +++ b/hw/vmapple/Kconfig
 @@ -9,14 +9,16 @@ config VMAPPLE_BDIF
@@ -6997,7 +6893,7 @@ index b8aa7d8..cb0698c 100644
 +    select VMAPPLE_RTC
      select VMAPPLE_VIRTIO_BLK
 diff --git a/hw/vmapple/aes.c b/hw/vmapple/aes.c
-index 553e688..dd87e0f 100644
+index 553e688adbe7e2636b9514c27a2b180af5cc66e5..dd87e0f90dae5ae345fb07a7870af5cff955daf5 100644
 --- a/hw/vmapple/aes.c
 +++ b/hw/vmapple/aes.c
 @@ -18,10 +18,12 @@
@@ -7304,7 +7200,7 @@ index 553e688..dd87e0f 100644
  }
  
 diff --git a/hw/vmapple/cfg.c b/hw/vmapple/cfg.c
-index 2a3204f..50dbb41 100644
+index 2a3204f0ec2615097a4198e42cbe8d185f526e9e..50dbb4139988c9d7011b1d1c57e5df83da5fd54a 100644
 --- a/hw/vmapple/cfg.c
 +++ b/hw/vmapple/cfg.c
 @@ -46,13 +46,13 @@ typedef struct VMAppleCfg {
@@ -7329,7 +7225,7 @@ index 2a3204f..50dbb41 100644
  
  struct VMAppleCfgState {
 diff --git a/hw/vmapple/meson.build b/hw/vmapple/meson.build
-index 23bc4c9..878b4c1 100644
+index 23bc4c999e38a6927525257586a0161e7186398d..878b4c1d990732172d70a4d8ad9b5380a59156bc 100644
 --- a/hw/vmapple/meson.build
 +++ b/hw/vmapple/meson.build
 @@ -3,5 +3,6 @@
@@ -7341,7 +7237,7 @@ index 23bc4c9..878b4c1 100644
  specific_ss.add(when: 'CONFIG_VMAPPLE',     if_true: files('vmapple.c'))
 diff --git a/hw/vmapple/rtc.c b/hw/vmapple/rtc.c
 new file mode 100644
-index 0000000..77e30a9
+index 0000000000000000000000000000000000000000..77e30a901fe7223cc81dd56c7661bb89f62616b0
 --- /dev/null
 +++ b/hw/vmapple/rtc.c
 @@ -0,0 +1,229 @@
@@ -7575,7 +7471,7 @@ index 0000000..77e30a9
 +
 +type_init(vmapple_rtc_register_types)
 diff --git a/hw/vmapple/trace-events b/hw/vmapple/trace-events
-index 93380ed..a6361be 100644
+index 93380ede1451dcc269ed35a8b5f676954945915e..a6361be984152de32fd1ab4d9cdf3d849c161ba7 100644
 --- a/hw/vmapple/trace-events
 +++ b/hw/vmapple/trace-events
 @@ -19,3 +19,7 @@ aes_dump_data(const char *desc, const char *hex) "%s%s"
@@ -7587,7 +7483,7 @@ index 93380ed..a6361be 100644
 +vmapple_rtc_read(uint64_t offset, uint32_t size, uint64_t value) "offset=0x%"PRIx64" size=0x%x value=0x%"PRIx64
 +vmapple_rtc_write(uint64_t offset, uint32_t size, uint64_t value) "offset=0x%"PRIx64" size=0x%x value=0x%"PRIx64
 diff --git a/hw/vmapple/virtio-blk.c b/hw/vmapple/virtio-blk.c
-index 9de9aaa..877f9d1 100644
+index 9de9aaae0bfc743b25edb30e88f4ebe0c6fdbcfa..877f9d1e4d9852607834fe334ad1fe284c7789ee 100644
 --- a/hw/vmapple/virtio-blk.c
 +++ b/hw/vmapple/virtio-blk.c
 @@ -16,10 +16,10 @@
@@ -7702,7 +7598,7 @@ index 9de9aaa..877f9d1 100644
  
  static void vmapple_virtio_blk_pci_class_init(ObjectClass *klass,
 diff --git a/hw/vmapple/vmapple.c b/hw/vmapple/vmapple.c
-index 607181f..fccef9f 100644
+index 607181f5177b1c798a7504150ce29aa383b29993..fccef9f6c13611e640ff1543586fae4ddd2c92b8 100644
 --- a/hw/vmapple/vmapple.c
 +++ b/hw/vmapple/vmapple.c
 @@ -36,8 +36,10 @@
@@ -8178,7 +8074,7 @@ index 607181f..fccef9f 100644
  
  static const TypeInfo vmapple_machine_info = {
 diff --git a/include/hw/core/boards.h b/include/hw/core/boards.h
-index a45495d..1f62124 100644
+index a45495db81f13d7b7dc00de000508f045741a898..1f6212449de9806fc20b69a3a92762e7cd5b9be4 100644
 --- a/include/hw/core/boards.h
 +++ b/include/hw/core/boards.h
 @@ -281,6 +281,14 @@ struct MachineClass {
@@ -8198,7 +8094,7 @@ index a45495d..1f62124 100644
      int units_per_default_bus;
 diff --git a/include/hw/intc/arm_gicv2m.h b/include/hw/intc/arm_gicv2m.h
 new file mode 100644
-index 0000000..62e6a0d
+index 0000000000000000000000000000000000000000..62e6a0d83c9009da6639027750c5d7bec612af28
 --- /dev/null
 +++ b/include/hw/intc/arm_gicv2m.h
 @@ -0,0 +1,18 @@
@@ -8221,7 +8117,7 @@ index 0000000..62e6a0d
 +
 +#endif
 diff --git a/include/hw/pci/pci.h b/include/hw/pci/pci.h
-index 3593311..075f6ae 100644
+index 359331102fdef68094c970b1a3253f03f42b8ddd..075f6ae4c83100ece019ed4e150b171d0275af07 100644
 --- a/include/hw/pci/pci.h
 +++ b/include/hw/pci/pci.h
 @@ -264,6 +264,7 @@ int pci_add_capability(PCIDevice *pdev, uint8_t cap_id,
@@ -8233,7 +8129,7 @@ index 3593311..075f6ae 100644
  uint8_t pci_find_capability(PCIDevice *pci_dev, uint8_t cap_id);
  
 diff --git a/include/hw/virtio/virtio-blk.h b/include/hw/virtio/virtio-blk.h
-index 26e3535..cc9bf72 100644
+index 26e35351d7d8f4be60fed245b44f72f975608a74..cc9bf726f1e1e2bd7456e76c0c2a76f79b0c4cf0 100644
 --- a/include/hw/virtio/virtio-blk.h
 +++ b/include/hw/virtio/virtio-blk.h
 @@ -57,6 +57,14 @@ struct VirtIOBlock {
@@ -8269,7 +8165,7 @@ index 26e3535..cc9bf72 100644
  
  #endif
 diff --git a/include/hw/virtio/virtio-pci.h b/include/hw/virtio/virtio-pci.h
-index b2738ce..a249f91 100644
+index b2738ceafacca6aee4d50c59276b9fb4e02ed360..a249f9171d3475831f498005871274d4bc30280a 100644
 --- a/include/hw/virtio/virtio-pci.h
 +++ b/include/hw/virtio/virtio-pci.h
 @@ -146,6 +146,8 @@ struct VirtIOPCIProxy {
@@ -8282,7 +8178,7 @@ index b2738ce..a249f91 100644
  };
  
 diff --git a/include/hw/virtio/virtio.h b/include/hw/virtio/virtio.h
-index 27c5fe3..81df710 100644
+index 27c5fe3a6b48acf82d2c3b0e89a520df22af605a..81df71042d653d23b09fc3069b8e0c79cd33dda7 100644
 --- a/include/hw/virtio/virtio.h
 +++ b/include/hw/virtio/virtio.h
 @@ -60,6 +60,7 @@ size_t virtio_get_config_size(const VirtIOConfigSizeParams *params,
@@ -8314,7 +8210,7 @@ index 27c5fe3..81df710 100644
  int virtio_device_grab_ioeventfd(VirtIODevice *vdev);
  void virtio_device_release_ioeventfd(VirtIODevice *vdev);
 diff --git a/include/hw/vmapple/vmapple.h b/include/hw/vmapple/vmapple.h
-index 9c1ad1b..020abdb 100644
+index 9c1ad1bd8c3c042acbabbaba8691b21381166118..020abdba41d00e759297e017e2326a543437899a 100644
 --- a/include/hw/vmapple/vmapple.h
 +++ b/include/hw/vmapple/vmapple.h
 @@ -14,10 +14,15 @@
@@ -8335,7 +8231,7 @@ index 9c1ad1b..020abdb 100644
  #endif /* HW_VMAPPLE_VMAPPLE_H */
 diff --git a/include/system/guest-clock.h b/include/system/guest-clock.h
 new file mode 100644
-index 0000000..1c68e7e
+index 0000000000000000000000000000000000000000..1c68e7ee23c0262953ed89f58b99ad2c90b14882
 --- /dev/null
 +++ b/include/system/guest-clock.h
 @@ -0,0 +1,45 @@
@@ -8386,7 +8282,7 @@ index 0000000..1c68e7e
 +#endif
 diff --git a/include/system/host-wake.h b/include/system/host-wake.h
 new file mode 100644
-index 0000000..b8ae35b
+index 0000000000000000000000000000000000000000..b8ae35b569f0856d39ede5c6337edf3d2721bd94
 --- /dev/null
 +++ b/include/system/host-wake.h
 @@ -0,0 +1,24 @@
@@ -8415,7 +8311,7 @@ index 0000000..b8ae35b
 +
 +#endif
 diff --git a/include/system/hvf.h b/include/system/hvf.h
-index a961df8..ab36889 100644
+index a961df8b95a0d3958db3e4c57312b887ff9a5afc..ab36889fc7f764ad63b3bb5eaa6d6dab910d0959 100644
 --- a/include/system/hvf.h
 +++ b/include/system/hvf.h
 @@ -38,6 +38,9 @@ extern bool hvf_nested_virt;
@@ -8429,7 +8325,7 @@ index a961df8..ab36889 100644
  
  typedef struct HVFState HVFState;
 diff --git a/include/system/hvf_int.h b/include/system/hvf_int.h
-index 1b419b5..5faec61 100644
+index 1b419b5428a1e6fcb40df2bdbdaedd115121e690..5faec619ea5c19563dac53e530ea46bc73de2853 100644
 --- a/include/system/hvf_int.h
 +++ b/include/system/hvf_int.h
 @@ -16,6 +16,7 @@
@@ -8450,7 +8346,7 @@ index 1b419b5..5faec61 100644
  
 diff --git a/include/system/rootstock.h b/include/system/rootstock.h
 new file mode 100644
-index 0000000..2aa8101
+index 0000000000000000000000000000000000000000..2aa81018b01f5ecce3c29ea9c3dc955dbcfe361d
 --- /dev/null
 +++ b/include/system/rootstock.h
 @@ -0,0 +1,100 @@
@@ -8556,7 +8452,7 @@ index 0000000..2aa8101
 +#endif
 diff --git a/include/system/vcpu-gate.h b/include/system/vcpu-gate.h
 new file mode 100644
-index 0000000..f87ec46
+index 0000000000000000000000000000000000000000..f87ec4684d45cfbe9137b2cfcf34de989eb21710
 --- /dev/null
 +++ b/include/system/vcpu-gate.h
 @@ -0,0 +1,153 @@
@@ -8714,7 +8610,7 @@ index 0000000..f87ec46
 +
 +#endif /* SYSTEM_VCPU_GATE_H */
 diff --git a/meson.build b/meson.build
-index 35e10d8..7f880c2 100644
+index 35e10d8cf10ae3753268977b106a9c1bc4061d05..7f880c2ef5c1edd8e276257d9f4c447b9110b2af 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -319,6 +319,7 @@ elif cpu == 'x86_64'
@@ -8771,7 +8667,7 @@ index 35e10d8..7f880c2 100644
    summary_info += {'NVMM support':      config_all_accel.has_key('CONFIG_NVMM')}
    summary_info += {'MSHV support':      config_all_accel.has_key('CONFIG_MSHV')}
 diff --git a/meson_options.txt b/meson_options.txt
-index ada2334..a1eac6d 100644
+index ada233473eab6d40061572bf02dc5bcf67757f08..a1eac6d323bb2a948d63fd07204a23b7238c1590 100644
 --- a/meson_options.txt
 +++ b/meson_options.txt
 @@ -79,6 +79,8 @@ option('mshv', type: 'feature', value: 'auto',
@@ -8784,7 +8680,7 @@ index ada2334..a1eac6d 100644
         description: 'HVF acceleration support')
  option('nitro', type: 'feature', value: 'auto',
 diff --git a/qapi/accelerator.json b/qapi/accelerator.json
-index e422fc7..6d80918 100644
+index e422fc7ee64d96f18851494846863decfafdf239..6d8091809ccb7e019f436d31e4702453feaa7870 100644
 --- a/qapi/accelerator.json
 +++ b/qapi/accelerator.json
 @@ -72,6 +72,8 @@
@@ -8807,7 +8703,7 @@ index e422fc7..6d80918 100644
  ##
  # @AcceleratorInfo:
 diff --git a/scripts/meson-buildoptions.sh b/scripts/meson-buildoptions.sh
-index 0f8b56b..7c2d70b 100644
+index 0f8b56bd7f8c2b2219f2bb8e70554fdcb4de21f1..7c2d70b38cb3aca4011ee173561491bea18dd142 100644
 --- a/scripts/meson-buildoptions.sh
 +++ b/scripts/meson-buildoptions.sh
 @@ -185,6 +185,7 @@ meson_options_help() {
@@ -8829,7 +8725,7 @@ index 0f8b56b..7c2d70b 100644
      --disable-rust) printf "%s" -Drust=disabled ;;
 diff --git a/system/guest-clock.c b/system/guest-clock.c
 new file mode 100644
-index 0000000..73fe35d
+index 0000000000000000000000000000000000000000..73fe35d2fdf3d8d11dec98a5e4cec43ef491c16b
 --- /dev/null
 +++ b/system/guest-clock.c
 @@ -0,0 +1,59 @@
@@ -8894,7 +8790,7 @@ index 0000000..73fe35d
 +}
 diff --git a/system/host-wake.c b/system/host-wake.c
 new file mode 100644
-index 0000000..f9c344c
+index 0000000000000000000000000000000000000000..f9c344cd0feca08975593b1f2aba86d92cd8fe93
 --- /dev/null
 +++ b/system/host-wake.c
 @@ -0,0 +1,170 @@
@@ -9069,7 +8965,7 @@ index 0000000..f9c344c
 +    notifier_list_add(&host_wake_notifiers, notifier);
 +}
 diff --git a/system/meson.build b/system/meson.build
-index a6ba7a0..7d4ef35 100644
+index a6ba7a04f7d1758151758a844da1e60b2346d9d8..7d4ef35360a691722f05f4c524761d7d5bb04532 100644
 --- a/system/meson.build
 +++ b/system/meson.build
 @@ -12,6 +12,7 @@ system_ss.add(files(
@@ -9090,7 +8986,7 @@ index a6ba7a0..7d4ef35 100644
    system_ss.add(files(
      'dirtylimit-hmp-cmds.c',
 diff --git a/system/trace-events b/system/trace-events
-index 38ad0be..be42cb7 100644
+index 38ad0be8a9980ee816062354922506b3592402d8..be42cb76144634ee6a756bc6f247d737655c36e4 100644
 --- a/system/trace-events
 +++ b/system/trace-events
 @@ -57,5 +57,11 @@ dirtylimit_throttle_pct(int cpu_index, uint64_t pct, int64_t time_us) "CPU[%d] t
@@ -9106,7 +9002,7 @@ index 38ad0be..be42cb7 100644
  # ram-block-attributes.c
  ram_block_attributes_state_change(uint64_t offset, uint64_t size, const char *from, const char *to) "offset 0x%"PRIx64" size 0x%"PRIx64" from '%s' to '%s'"
 diff --git a/target/arm/arm-powerctl.c b/target/arm/arm-powerctl.c
-index ef14a1f..db03e39 100644
+index ef14a1f8a9464d419a5d94b191317a43a087127f..db03e39c3fb1a509bb693e864717051ff6b6f8fa 100644
 --- a/target/arm/arm-powerctl.c
 +++ b/target/arm/arm-powerctl.c
 @@ -15,6 +15,7 @@
@@ -9153,7 +9049,7 @@ index ef14a1f..db03e39 100644
                       RUN_ON_CPU_HOST_PTR(info));
  
 diff --git a/target/arm/arm-qmp-cmds.c b/target/arm/arm-qmp-cmds.c
-index 9d3a3d9..c40767b 100644
+index 9d3a3d9aa472efe0c7234bc2968165b0192cf24f..c40767b69b6020f5b221ff272f503c30b6397cb2 100644
 --- a/target/arm/arm-qmp-cmds.c
 +++ b/target/arm/arm-qmp-cmds.c
 @@ -76,7 +76,7 @@ static const char *cpu_model_advertised_features[] = {
@@ -9166,7 +9062,7 @@ index 9d3a3d9..c40767b 100644
  };
  
 diff --git a/target/arm/cpu-max.c b/target/arm/cpu-max.c
-index c47db52..48c8db4 100644
+index c47db5251d7726214aca62454fb89c371254abba..48c8db414c2417b229bd204a8b81ff5612c7a9c3 100644
 --- a/target/arm/cpu-max.c
 +++ b/target/arm/cpu-max.c
 @@ -10,6 +10,7 @@
@@ -9199,7 +9095,7 @@ index c47db52..48c8db4 100644
  
  static const ARMCPUInfo arm_max_cpu = {
 diff --git a/target/arm/cpu.c b/target/arm/cpu.c
-index dde03ff..b821453 100644
+index dde03ffdd6fd78f389a8ca99dca5fc0e27c8b045..b821453322de132cb84658bc3a6c5d304a2b36ab 100644
 --- a/target/arm/cpu.c
 +++ b/target/arm/cpu.c
 @@ -23,6 +23,7 @@
@@ -9289,7 +9185,7 @@ index dde03ff..b821453 100644
  
  static const gchar *arm_gdb_arch_name(CPUState *cs)
 diff --git a/target/arm/cpu.h b/target/arm/cpu.h
-index b2f393f..0475eeb 100644
+index b2f393f501846f94525e6d9af5fec8ca94292161..0475eeb64b999ee897082975e708b9c197d0c624 100644
 --- a/target/arm/cpu.h
 +++ b/target/arm/cpu.h
 @@ -32,6 +32,7 @@
@@ -9359,7 +9255,7 @@ index b2f393f..0475eeb 100644
  /*
   * Helpers for using the above. Note that only the A64 accessors use
 diff --git a/target/arm/cpu64.c b/target/arm/cpu64.c
-index 0e5956e..b795f40 100644
+index 0e5956e5fe6b509182c85c3231f579c6fe4f2840..b795f404ef28f2571839cb2ca0030e47ee468e10 100644
 --- a/target/arm/cpu64.c
 +++ b/target/arm/cpu64.c
 @@ -635,6 +635,9 @@ void aarch64_cpu_pauth_finalize(ARMCPU *cpu, Error **errp)
@@ -9391,7 +9287,7 @@ index 0e5956e..b795f40 100644
  
 diff --git a/target/arm/gtimer-count.h b/target/arm/gtimer-count.h
 new file mode 100644
-index 0000000..f32d947
+index 0000000000000000000000000000000000000000..f32d947a4ecf2768f315894c5484f2833f4025b6
 --- /dev/null
 +++ b/target/arm/gtimer-count.h
 @@ -0,0 +1,83 @@
@@ -9479,7 +9375,7 @@ index 0000000..f32d947
 +
 +#endif
 diff --git a/target/arm/helper.c b/target/arm/helper.c
-index f413b15..d9e24ba 100644
+index f413b15eb747199c94abf368230cf95c0e89221d..d9e24ba6e2c2f859a4c8e9bec62ebc7cd67adf90 100644
 --- a/target/arm/helper.c
 +++ b/target/arm/helper.c
 @@ -1520,7 +1520,12 @@ uint64_t gt_get_countervalue(CPUARMState *env)
@@ -9519,7 +9415,7 @@ index f413b15..d9e24ba 100644
  
  static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
 diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
-index 4334ff8..fcf73d3 100644
+index 4334ff866d418dd338052af9aac1384d124e9c92..fcf73d3e67289141ba0974bf909af0020eadb863 100644
 --- a/target/arm/hvf/hvf.c
 +++ b/target/arm/hvf/hvf.c
 @@ -16,6 +16,8 @@
@@ -9841,7 +9737,7 @@ index 4334ff8..fcf73d3 100644
      qemu_add_vm_change_state_handler(hvf_vm_state_change, &vtimer);
  
 diff --git a/target/arm/internals.h b/target/arm/internals.h
-index 033d6d6..3f8495d 100644
+index 033d6d66da3a16b0f3d057104b4d4b5b11d84a02..3f8495deeb2dc1f6d8c1450203fa11b680a36186 100644
 --- a/target/arm/internals.h
 +++ b/target/arm/internals.h
 @@ -2004,6 +2004,11 @@ int delete_gdbstub_hw_watchpoint(vaddr addr, vaddr len, GdbBreakpointType type);
@@ -9879,7 +9775,7 @@ index 033d6d6..3f8495d 100644
  #endif
 diff --git a/target/arm/isv0-mmio.c b/target/arm/isv0-mmio.c
 new file mode 100644
-index 0000000..54b60d4
+index 0000000000000000000000000000000000000000..54b60d497af1fb5170e490c2599866783c1c84f0
 --- /dev/null
 +++ b/target/arm/isv0-mmio.c
 @@ -0,0 +1,288 @@
@@ -10172,7 +10068,7 @@ index 0000000..54b60d4
 +    return false;
 +}
 diff --git a/target/arm/kvm-stub.c b/target/arm/kvm-stub.c
-index 88cbe8d..1f2cf70 100644
+index 88cbe8d85c410105ed063acc32bb66e920058930..1f2cf70c58cf78252eb780210b550c55c4995852 100644
 --- a/target/arm/kvm-stub.c
 +++ b/target/arm/kvm-stub.c
 @@ -75,6 +75,16 @@ void kvm_arm_pmu_init(ARMCPU *cpu)
@@ -10193,7 +10089,7 @@ index 88cbe8d..1f2cf70 100644
  {
      g_assert_not_reached();
 diff --git a/target/arm/kvm.c b/target/arm/kvm.c
-index df86ad3..4eb7611 100644
+index df86ad387c564219eb13a2f9ecfe40b1429b45b9..4eb7611fa88f7f214596a888b859d347b7ddd0c1 100644
 --- a/target/arm/kvm.c
 +++ b/target/arm/kvm.c
 @@ -23,10 +23,13 @@
@@ -10455,7 +10351,7 @@ index df86ad3..4eb7611 100644
          qemu_log_mask(LOG_UNIMP, "%s: un-handled exit reason %d\n",
                        __func__, run->exit_reason);
 diff --git a/target/arm/kvm_arm.h b/target/arm/kvm_arm.h
-index 9c7e7f6..9d48b75 100644
+index 9c7e7f654a0be7c4341c68ccd3e0d345d8edcf22..9d48b75171fd67e7a514e0bf2702e451ca087d4d 100644
 --- a/target/arm/kvm_arm.h
 +++ b/target/arm/kvm_arm.h
 @@ -226,6 +226,32 @@ void kvm_arm_pvtime_init(ARMCPU *cpu, uint64_t ipa);
@@ -10492,7 +10388,7 @@ index 9c7e7f6..9d48b75 100644
  
  void arm_cpu_kvm_set_irq(void *arm_cpu, int irq, int level);
 diff --git a/target/arm/machine.c b/target/arm/machine.c
-index 02a2b78..e9bd548 100644
+index 02a2b78506abcaa99d30d0f594f88438f7a8baab..e9bd54836a6edd3eae83873b018b60c7809becb0 100644
 --- a/target/arm/machine.c
 +++ b/target/arm/machine.c
 @@ -2,6 +2,7 @@
@@ -10575,7 +10471,7 @@ index 02a2b78..e9bd548 100644
      }
  };
 diff --git a/target/arm/meson.build b/target/arm/meson.build
-index 0369f96..faf0ec0 100644
+index 0369f96b4cc6b6d9b7368388df47feb6ca2122d5..faf0ec06ea370f96e1225a1f9a1912e570f4b4b9 100644
 --- a/target/arm/meson.build
 +++ b/target/arm/meson.build
 @@ -54,6 +54,7 @@ arm_common_system_ss.add(when: 'CONFIG_ARM_COMPATIBLE_SEMIHOSTING',
@@ -10587,7 +10483,7 @@ index 0369f96..faf0ec0 100644
    'cpregs-omap.c',
    'cpu-irq.c',
 diff --git a/target/arm/tcg/hflags.c b/target/arm/tcg/hflags.c
-index c0b47f4..d55dfdc 100644
+index c0b47f484e65fd1e79fbe9b5117f0184e914fa87..d55dfdc7ec59025cd2029444baa8cc1d618b4ab8 100644
 --- a/target/arm/tcg/hflags.c
 +++ b/target/arm/tcg/hflags.c
 @@ -488,9 +488,15 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
@@ -10608,7 +10504,7 @@ index c0b47f4..d55dfdc 100644
      }
  
 diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
-index c2fdad7..a268158 100644
+index c2fdad7411db83b16e4f835bfad2059889225b6c..a268158d0f7a0940f2719502b86acb310b12d5ee 100644
 --- a/target/arm/tcg/op_helper.c
 +++ b/target/arm/tcg/op_helper.c
 @@ -18,6 +18,8 @@
@@ -10790,7 +10686,7 @@ index c2fdad7..a268158 100644
      qatomic_set(&env->halt_reason, HALT_WFE);
      cs->exception_index = EXCP_HLT;
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
-index d2167d1..4993cf1 100644
+index d2167d1c2804d076a47596a703da941056438003..4993cf11d72a2c84ffd6dbd2f43ecd7c4de2c845 100644
 --- a/target/arm/tcg/translate-a64.c
 +++ b/target/arm/tcg/translate-a64.c
 @@ -2209,7 +2209,7 @@ static bool trans_WFET(DisasContext *s, arg_WFET *a)
@@ -10829,7 +10725,7 @@ index d2167d1..4993cf1 100644
      dc->btype = EX_TBFLAG_A64(tb_flags, BTYPE);
      dc->unpriv = EX_TBFLAG_A64(tb_flags, UNPRIV);
 diff --git a/target/arm/tcg/translate.h b/target/arm/tcg/translate.h
-index 57e45ea..77045f7 100644
+index 57e45ea872418947ae2e363a127adc32f5f5ba0d..77045f74cdf9a656b08fc62dff8d81c9626c5106 100644
 --- a/target/arm/tcg/translate.h
 +++ b/target/arm/tcg/translate.h
 @@ -141,6 +141,8 @@ typedef struct DisasContext {
@@ -10842,7 +10738,7 @@ index 57e45ea..77045f7 100644
      bool ata[2];
      /* True if v8.5-MTE tag checks affect the PE; index with is_unpriv.  */
 diff --git a/target/arm/whpx/whpx-all.c b/target/arm/whpx/whpx-all.c
-index c3732d8..a98dea6 100644
+index c3732d89e3a47c36c40435c4a6d4827d3045968e..a98dea6f9328088d9a1e0202443287b03f81a312 100644
 --- a/target/arm/whpx/whpx-all.c
 +++ b/target/arm/whpx/whpx-all.c
 @@ -1043,19 +1043,32 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
@@ -10884,6 +10780,3 @@ index c3732d8..a98dea6 100644
              .GicLpiIntIdBits = 0,
              .GicPpiPerformanceMonitorsInterrupt = VIRTUAL_PMU_IRQ,
              .GicPpiOverflowInterruptFromCntv = ARCH_TIMER_VIRT_IRQ
--- 
-2.98.0
-

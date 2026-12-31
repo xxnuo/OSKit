@@ -46,8 +46,9 @@ pub use switch::{
     VirtualNetwork, VmAttachment, VmEndpointConfig, DEFAULT_BRIDGE_NAME,
 };
 pub use tap::{
-    detect_tap_vhost, NetBackendAttachment, TapVhostAvailability, DEFAULT_QUEUE_SIZE,
-    DEFAULT_TAP_QUEUES,
+    DEFAULT_QUEUE_SIZE, DEFAULT_TAP_QUEUES, MAX_TAP_IFNAME_LEN, NetBackendAttachment, TapError,
+    TapVhostAvailability, TapVhostConfig, TapVhostHandle, build_tap_vhost_attachment,
+    detect_tap_vhost, ensure_tap_vhost_available, prepare_tap_vhost, validate_tap_ifname,
 };
 pub use wire::{
     bind_tcp_stream_listener, build_arp_reply, build_eth_ipv4, build_icmp_echo_reply,

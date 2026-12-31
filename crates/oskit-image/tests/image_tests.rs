@@ -1092,3 +1092,741 @@ async fn local_http_registry_bearer_auth_and_multiarch_index() {
     assert_eq!(pulled.id, imported.id);
     assert_files_equal_bytes(&raw, pulled.base_raw_path.as_ref().unwrap());
 }
+
+fn write_minimal_extl2_qcow2_overlay(
+    overlay_path: &Path,
+    virtual_size: u64,
+    cluster0_sub0_data: &[u8],
+    zero_sub1: bool,
+) {
+    let cluster_size: u64 = 256 * 1024;
+    let sub_size: usize = (cluster_size / 32) as usize;
+    assert_eq!(cluster0_sub0_data.len(), sub_size);
+
+    let l1_cluster = 1u64;
+    let reftable_cluster = 2u64;
+    let refblock_cluster = 3u64;
+    let l2_cluster = 4u64;
+    let data_cluster = 5u64;
+    let total_clusters = 6u64;
+
+    let mut hdr = vec![0u8; cluster_size as usize];
+    hdr[0..4].copy_from_slice(b"QFI\xfb");
+    hdr[4..8].copy_from_slice(&3u32.to_be_bytes());
+    hdr[20..24].copy_from_slice(&18u32.to_be_bytes()); // 256 KiB
+    hdr[24..32].copy_from_slice(&virtual_size.to_be_bytes());
+    hdr[36..40].copy_from_slice(&1u32.to_be_bytes()); // l1_size = 1
+    hdr[40..48].copy_from_slice(&(l1_cluster * cluster_size).to_be_bytes());
+    hdr[48..56].copy_from_slice(&(reftable_cluster * cluster_size).to_be_bytes());
+    hdr[56..60].copy_from_slice(&1u32.to_be_bytes());
+    hdr[72..80].copy_from_slice(&(1u64 << 4).to_be_bytes()); // QCOW2_INCOMPAT_EXTL2
+    hdr[96..100].copy_from_slice(&4u32.to_be_bytes()); // 16-bit refcounts
+    hdr[100..104].copy_from_slice(&104u32.to_be_bytes());
+
+    let mut f = File::create(overlay_path).unwrap();
+    f.set_len(total_clusters * cluster_size).unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    f.write_all(&hdr).unwrap();
+
+    // L1[0] -> l2_cluster
+    let l1_entry = (1u64 << 63) | (l2_cluster * cluster_size);
+    f.seek(SeekFrom::Start(l1_cluster * cluster_size)).unwrap();
+    f.write_all(&l1_entry.to_be_bytes()).unwrap();
+
+    // Refcount table & block
+    f.seek(SeekFrom::Start(reftable_cluster * cluster_size)).unwrap();
+    f.write_all(&(refblock_cluster * cluster_size).to_be_bytes()).unwrap();
+    f.seek(SeekFrom::Start(refblock_cluster * cluster_size)).unwrap();
+    for _ in 0..total_clusters {
+        f.write_all(&1u16.to_be_bytes()).unwrap();
+    }
+
+    // Extended L2[0]: subcluster 0 allocated, subcluster 1 optionally zeroed, subclusters 2..31 unallocated (inherit base.raw!)
+    let desc = (1u64 << 63) | (data_cluster * cluster_size);
+    let mut bitmap = 1u64 << 0;
+    if zero_sub1 {
+        bitmap |= 1u64 << (32 + 1);
+    }
+    f.seek(SeekFrom::Start(l2_cluster * cluster_size)).unwrap();
+    f.write_all(&desc.to_be_bytes()).unwrap();
+    f.write_all(&bitmap.to_be_bytes()).unwrap();
+
+    f.seek(SeekFrom::Start(data_cluster * cluster_size)).unwrap();
+    f.write_all(cluster0_sub0_data).unwrap();
+    f.sync_all().unwrap();
+}
+
+#[tokio::test]
+async fn pure_rust_delta_pack_merge_roundtrip_zero_change_and_registry_push_pull() {
+    use oskit_image::{
+        DELTA_QCOW2_CLUSTER_SIZE, DeltaImportRequest, MEDIA_TYPE_VM_DISK_DELTA,
+        apply_delta_qcow2_zstd, clone_raw_cow_or_sparse, pack_delta_qcow2_zstd, sha256_file,
+    };
+
+    let tmp = TestTempDir::new("pure-rust-delta-e2e");
+    let csz = DELTA_QCOW2_CLUSTER_SIZE; // 256 KiB
+    let base_size = 16 * csz; // 4 MiB
+    let grown_size = 20 * csz; // 5 MiB
+
+    let base_raw = tmp.path().join("base.raw");
+    {
+        let mut f = File::create(&base_raw).unwrap();
+        f.set_len(base_size).unwrap();
+        // Cluster 0: subcluster 0=0x11, subcluster 1=0x22, subcluster 2=0x33
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&vec![0x11u8; 8192]).unwrap();
+        f.write_all(&vec![0x22u8; 8192]).unwrap();
+        f.write_all(&vec![0x33u8; 8192]).unwrap();
+        // Cluster 3: non-zero data that will be wiped to all-zero in modified disk
+        write_pattern(&mut f, 3 * csz, csz as usize, 41);
+        // Cluster 10: non-zero data that will be modified
+        write_pattern(&mut f, 10 * csz, 64 * 1024, 73);
+        f.sync_all().unwrap();
+    }
+    oskit_image::seal_file_readonly(&base_raw).unwrap();
+
+    let opts = PackOptions {
+        chunk_size: 2 * 1024 * 1024,
+        zstd_level: 3,
+        threads: 4,
+        skip_zero_chunks: true,
+    };
+    let delta_out = tmp.path().join("deltas");
+
+    // 1. Zero-change boundary: identical raw clone must return Ok(None) with zero delta blobs emitted.
+    let identical_raw = tmp.path().join("identical.raw");
+    clone_raw_cow_or_sparse(&base_raw, &identical_raw).unwrap();
+    assert!(
+        pack_delta_qcow2_zstd(&base_raw, &identical_raw, &delta_out, 1, &opts)
+            .unwrap()
+            .is_none(),
+        "zero changed clusters must return Ok(None)"
+    );
+
+    // 2. Modified raw disk (keep cluster 0, zero out cluster 3, write cluster 7, update cluster 10, grow & write cluster 19).
+    let modified_raw = tmp.path().join("modified.raw");
+    clone_raw_cow_or_sparse(&base_raw, &modified_raw).unwrap();
+    {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&modified_raw)
+            .unwrap();
+        f.set_len(grown_size).unwrap();
+        // Wipe cluster 3 to zeros -> must emit OFLAG_ZERO in delta so base_raw data is cleared!
+        f.seek(SeekFrom::Start(3 * csz)).unwrap();
+        f.write_all(&vec![0u8; csz as usize]).unwrap();
+        // Write new data at cluster 7
+        write_pattern(&mut f, 7 * csz + 4096, 96 * 1024, 101);
+        // Update cluster 10
+        write_pattern(&mut f, 10 * csz + 8192, 32 * 1024, 155);
+        // Write tail cluster 19 in grown region
+        write_pattern(&mut f, 19 * csz, csz as usize, 211);
+        f.sync_all().unwrap();
+    }
+
+    let packed_delta = pack_delta_qcow2_zstd(&base_raw, &modified_raw, &delta_out, 1, &opts)
+        .unwrap()
+        .expect("expected packed delta layer");
+    assert_eq!(packed_delta.seq, 1);
+    assert_eq!(packed_delta.disk_virtual_size, grown_size);
+    assert_eq!(packed_delta.zeroed_clusters, 1);
+    assert_eq!(packed_delta.data_clusters, 3);
+    assert_eq!(packed_delta.changed_clusters, 4);
+    let desc = packed_delta.to_descriptor();
+    assert_eq!(desc.media_type, MEDIA_TYPE_VM_DISK_DELTA);
+    assert_eq!(desc.annotation("io.oskit.role"), Some("delta-layer"));
+    assert_eq!(desc.annotation("io.oskit.layer.seq"), Some("1"));
+
+    // Verify standalone qcow2 v3 header has zero backing_file path (no host absolute path leakage).
+    {
+        let zst_file = File::open(&packed_delta.blob_path).unwrap();
+        let mut dec = zstd::stream::read::Decoder::new(zst_file).unwrap();
+        let mut raw_qcow2 = Vec::new();
+        dec.read_to_end(&mut raw_qcow2).unwrap();
+        assert_eq!(&raw_qcow2[0..4], b"QFI\xfb");
+        assert_eq!(u32::from_be_bytes(raw_qcow2[4..8].try_into().unwrap()), 3);
+        assert_eq!(
+            u64::from_be_bytes(raw_qcow2[8..16].try_into().unwrap()),
+            0,
+            "standalone delta qcow2 must have backing_file_offset == 0"
+        );
+        assert_eq!(
+            u32::from_be_bytes(raw_qcow2[16..20].try_into().unwrap()),
+            0,
+            "standalone delta qcow2 must have backing_file_size == 0"
+        );
+
+        // Optional cross-check with `qemu-img check` if installed on the host.
+        if Command::new("qemu-img").arg("--version").output().is_ok() {
+            let check_file = tmp.path().join("standalone-check.qcow2");
+            fs::write(&check_file, &raw_qcow2).unwrap();
+            let check_out = Command::new("qemu-img")
+                .arg("check")
+                .arg(&check_file)
+                .output()
+                .unwrap();
+            assert!(
+                check_out.status.success(),
+                "qemu-img check failed: {}",
+                String::from_utf8_lossy(&check_out.stderr)
+            );
+        }
+    }
+
+    // Roundtrip merge in a fresh directory using pure-Rust `apply_delta_qcow2_zstd`: SHA-256 must match 100%!
+    let roundtrip_dir = tmp.path().join("roundtrip-raw");
+    fs::create_dir_all(&roundtrip_dir).unwrap();
+    let copied_base = roundtrip_dir.join("parent-base.raw");
+    oskit_image::copy_sparse_raw(&base_raw, &copied_base, true).unwrap();
+    let merged_raw = roundtrip_dir.join("merged.raw");
+    apply_delta_qcow2_zstd(&copied_base, &packed_delta.blob_path, &merged_raw, true).unwrap();
+
+    assert_files_equal_bytes(&modified_raw, &merged_raw);
+    assert_eq!(
+        sha256_file(&modified_raw).unwrap(),
+        sha256_file(&merged_raw).unwrap()
+    );
+
+    // 3. Input as `qcow2 v3` (`extended_l2=on`) overlay -> `pack_delta_qcow2_zstd` -> `apply_delta_qcow2_zstd` -> 100% SHA-256 match!
+    let extl2_overlay = tmp.path().join("instance.qcow2");
+    let sub0_new = vec![0xEEu8; 8192];
+    write_minimal_extl2_qcow2_overlay(&extl2_overlay, base_size, &sub0_new, true);
+
+    let expected_from_qcow2 = tmp.path().join("expected-from-qcow2.raw");
+    clone_raw_cow_or_sparse(&base_raw, &expected_from_qcow2).unwrap();
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&expected_from_qcow2)
+            .unwrap();
+        // subcluster 0 overwritten with 0xEE, subcluster 1 zeroed (wiping 0x22), subcluster 2 preserved (0x33)
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&sub0_new).unwrap();
+        f.write_all(&[0u8; 8192]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let qcow2_delta = pack_delta_qcow2_zstd(&base_raw, &extl2_overlay, &delta_out, 2, &opts)
+        .unwrap()
+        .expect("expected delta from qcow2 overlay");
+    assert_eq!(qcow2_delta.seq, 2);
+    assert_eq!(qcow2_delta.changed_clusters, 1);
+
+    let merged_from_qcow2 = roundtrip_dir.join("merged-from-qcow2.raw");
+    apply_delta_qcow2_zstd(
+        &copied_base,
+        &qcow2_delta.blob_path,
+        &merged_from_qcow2,
+        true,
+    )
+    .unwrap();
+    assert_files_equal_bytes(&expected_from_qcow2, &merged_from_qcow2);
+    assert_eq!(
+        sha256_file(&expected_from_qcow2).unwrap(),
+        sha256_file(&merged_from_qcow2).unwrap()
+    );
+
+    // 4. End-to-end `ImageDb::import_delta_image` + OCI Registry `push` (delta-only upload!) + `pull`.
+    let server = MockRegistry::start(None).await;
+    let db_build = ImageDb::open(tmp.path().join("db-build")).unwrap();
+    let db_pull = ImageDb::open(tmp.path().join("db-pull")).unwrap();
+    let client = RegistryClient::from_db(&db_build).unwrap();
+
+    let boot_dir = tmp.path().join("boot");
+    fs::create_dir_all(&boot_dir).unwrap();
+    fs::write(boot_dir.join("vmlinuz"), b"kernel-v1").unwrap();
+
+    let tag_v0 = ImageRef::parse(&format!("{}/oskit/app:v0", server.addr)).unwrap();
+    let rec_v0 = db_build
+        .import_local_raw_image(LocalImportRequest {
+            tag: tag_v0.clone(),
+            config: oskit_image::VmImageConfig::default_for("linux", "amd64"),
+            raw_path: base_raw.clone(),
+            boot_dir: Some(boot_dir),
+            pack_options: opts.clone(),
+            seal_readonly: true,
+        })
+        .unwrap();
+    let push_v0 = client.push(&db_build, &tag_v0, None).await.unwrap();
+    assert!(push_v0.uploaded_blobs >= 3);
+
+    // Metadata-only delta (`ENV` update with unchanged disk) -> reuses parent layers with 0 delta layers!
+    let mut cfg_meta = rec_v0.config.clone();
+    cfg_meta.runtime.env.push("STAGE=meta".to_string());
+    let rec_meta = db_build
+        .import_delta_image(DeltaImportRequest {
+            parent_ref_or_id: rec_v0.id.clone(),
+            tag: None, // untagged intermediate build cache step
+            config: cfg_meta.clone(),
+            modified_disk_path: Some(identical_raw),
+            boot_dir: None,
+            pack_options: opts.clone(),
+            seal_readonly: true,
+        })
+        .unwrap();
+    assert!(rec_meta.manifest.delta_layers().is_empty());
+    assert_eq!(rec_meta.manifest.layers, rec_v0.manifest.layers);
+
+    // Step 1 delta (from qcow2 overlay) -> seq 1
+    let mut cfg_v1 = cfg_meta;
+    cfg_v1.runtime.env.push("STEP=1".to_string());
+    let rec_v1 = db_build
+        .import_delta_image(DeltaImportRequest {
+            parent_ref_or_id: rec_meta.id.clone(),
+            tag: None,
+            config: cfg_v1.clone(),
+            modified_disk_path: Some(extl2_overlay),
+            boot_dir: None,
+            pack_options: opts.clone(),
+            seal_readonly: true,
+        })
+        .unwrap();
+    assert_eq!(rec_v1.manifest.delta_layers().len(), 1);
+    assert_eq!(rec_v1.manifest.delta_layers()[0].seq, 1);
+    assert_eq!(
+        sha256_file(rec_v1.base_raw_path.as_ref().unwrap()).unwrap(),
+        sha256_file(&expected_from_qcow2).unwrap()
+    );
+
+    // Step 2 delta (further modify on top of v1) -> seq 2
+    let step2_raw = tmp.path().join("step2.raw");
+    clone_raw_cow_or_sparse(rec_v1.base_raw_path.as_ref().unwrap(), &step2_raw).unwrap();
+    {
+        let mut f = fs::OpenOptions::new().write(true).open(&step2_raw).unwrap();
+        write_pattern(&mut f, 12 * csz, 128 * 1024, 199);
+        f.sync_all().unwrap();
+    }
+    let mut cfg_v2 = cfg_v1;
+    cfg_v2.runtime.workdir = Some("/srv/app".to_string());
+    let tag_v2 = ImageRef::parse(&format!("{}/oskit/app:v2", server.addr)).unwrap();
+    let rec_v2 = db_build
+        .import_delta_image(DeltaImportRequest {
+            parent_ref_or_id: rec_v1.id.clone(),
+            tag: Some(tag_v2.clone()),
+            config: cfg_v2,
+            modified_disk_path: Some(step2_raw.clone()),
+            boot_dir: None,
+            pack_options: opts.clone(),
+            seal_readonly: true,
+        })
+        .unwrap();
+    let deltas_v2 = rec_v2.manifest.delta_layers();
+    assert_eq!(deltas_v2.len(), 2);
+    assert_eq!(deltas_v2[0].seq, 1);
+    assert_eq!(deltas_v2[1].seq, 2);
+    assert_eq!(
+        sha256_file(rec_v2.base_raw_path.as_ref().unwrap()).unwrap(),
+        sha256_file(&step2_raw).unwrap()
+    );
+
+    // Push v2: ONLY config + 2 delta blobs are uploaded; boot + all base chunks are skipped!
+    let push_v2 = client.push(&db_build, &tag_v2, None).await.unwrap();
+    assert_eq!(push_v2.uploaded_blobs, 3, "expected only config + 2 delta blobs uploaded");
+    assert_eq!(
+        push_v2.skipped_blobs,
+        1 + rec_v0.chunk_digests.len(),
+        "boot + base-disk chunks must be deduplicated"
+    );
+
+    // Pull v2 into a clean ImageDb: chunks + 2 delta layers merge cleanly without `qemu-img`!
+    let pulled_v2 = client
+        .pull(&db_pull, &tag_v2, PullOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(pulled_v2.config.runtime.workdir.as_deref(), Some("/srv/app"));
+    assert_eq!(
+        sha256_file(pulled_v2.base_raw_path.as_ref().unwrap()).unwrap(),
+        sha256_file(&step2_raw).unwrap()
+    );
+}
+
+#[test]
+fn streaming_export_and_import_image_tar_docker_oci_roundtrip_and_corruption_cleanup() {
+    use oskit_image::{DeltaImportRequest, sha256_file};
+
+    let tmp = TestTempDir::new("tar-save-load");
+    let db_src = ImageDb::open(tmp.path().join("db-src")).unwrap();
+    let db_dst = ImageDb::open(tmp.path().join("db-dst")).unwrap();
+
+    let base_raw = tmp.path().join("base.raw");
+    let mod_raw = tmp.path().join("mod.raw");
+    {
+        let mut f = File::create(&base_raw).unwrap();
+        f.set_len(8 * 1024 * 1024).unwrap();
+        write_pattern(&mut f, 0, 128 * 1024, 17);
+        write_pattern(&mut f, 4 * 1024 * 1024, 128 * 1024, 29);
+        f.sync_all().unwrap();
+    }
+    fs::copy(&base_raw, &mod_raw).unwrap();
+    {
+        let mut f = fs::OpenOptions::new().write(true).open(&mod_raw).unwrap();
+        write_pattern(&mut f, 2 * 1024 * 1024, 192 * 1024, 83);
+        f.sync_all().unwrap();
+    }
+
+    let boot_dir = tmp.path().join("boot");
+    fs::create_dir_all(&boot_dir).unwrap();
+    fs::write(boot_dir.join("vmlinuz"), b"tar-test-kernel").unwrap();
+
+    let opts = PackOptions {
+        chunk_size: 2 * 1024 * 1024,
+        zstd_level: 1,
+        threads: 2,
+        skip_zero_chunks: true,
+    };
+
+    let ref_base = ImageRef::parse("127.0.0.1:5000/oskit/save-test:base").unwrap();
+    let rec_base = db_src
+        .import_local_raw_image(LocalImportRequest {
+            tag: ref_base.clone(),
+            config: oskit_image::VmImageConfig::default_for("linux", "amd64"),
+            raw_path: base_raw.clone(),
+            boot_dir: Some(boot_dir),
+            pack_options: opts.clone(),
+            seal_readonly: true,
+        })
+        .unwrap();
+
+    let ref_delta = ImageRef::parse("127.0.0.1:5000/oskit/save-test:delta").unwrap();
+    let mut delta_cfg = rec_base.config.clone();
+    delta_cfg.runtime.env.push("DELTA=1".to_string());
+    let rec_delta = db_src
+        .import_delta_image(DeltaImportRequest {
+            parent_ref_or_id: rec_base.id.clone(),
+            tag: Some(ref_delta.clone()),
+            config: delta_cfg,
+            modified_disk_path: Some(mod_raw.clone()),
+            boot_dir: None,
+            pack_options: opts,
+            seal_readonly: true,
+        })
+        .unwrap();
+
+    // Export both images into a single streaming tar file.
+    let tar_path = tmp.path().join("bundle.tar");
+    {
+        let tar_file = File::create(&tar_path).unwrap();
+        let export_rep = db_src
+            .export_image_tar(
+                &[ref_base.canonical(), ref_delta.canonical()],
+                tar_file,
+            )
+            .unwrap();
+        assert_eq!(export_rep.image_count, 2);
+        assert_eq!(export_rep.exported_tags.len(), 2);
+    }
+
+    // Verify dual Docker + OCI layout files inside tar archive and blob deduplication.
+    {
+        let mut archive = tar::Archive::new(File::open(&tar_path).unwrap());
+        let names: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"oci-layout".to_string()));
+        assert!(names.contains(&"index.json".to_string()));
+        assert!(names.contains(&"manifest.json".to_string()));
+        assert!(names.contains(&"repositories".to_string()));
+        let unique: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(names.len(), unique.len(), "shared blobs must be emitted only once");
+    }
+
+    // Import into clean ImageDb and verify sparse base.raw SHA-256 parity.
+    let import_rep = db_dst
+        .import_image_tar(File::open(&tar_path).unwrap())
+        .unwrap();
+    assert_eq!(import_rep.records.len(), 2);
+    assert!(import_rep.loaded_images.contains(&ref_base.canonical()));
+    assert!(import_rep.loaded_images.contains(&ref_delta.canonical()));
+
+    let loaded_base = db_dst.inspect(&ref_base.canonical()).unwrap();
+    let loaded_delta = db_dst.inspect(&ref_delta.canonical()).unwrap();
+    assert_eq!(loaded_base.id, rec_base.id);
+    assert_eq!(loaded_delta.id, rec_delta.id);
+    assert_eq!(
+        sha256_file(loaded_base.base_raw_path.as_ref().unwrap()).unwrap(),
+        sha256_file(&base_raw).unwrap()
+    );
+    assert_eq!(
+        sha256_file(loaded_delta.base_raw_path.as_ref().unwrap()).unwrap(),
+        sha256_file(&mod_raw).unwrap()
+    );
+    assert!(
+        sparse_allocated_bytes(loaded_delta.base_raw_path.as_ref().unwrap()) < 4 * 1024 * 1024,
+        "imported base.raw must preserve sparsity"
+    );
+
+    // Corrupt blob SHA-256 inside a tar stream -> must fail with DigestMismatch and leave zero staging residue!
+    let bad_tar_path = tmp.path().join("corrupt.tar");
+    {
+        let mut tar = TarBuilder::new(File::create(&bad_tar_path).unwrap());
+        let fake_payload = b"tampered-bytes";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(fake_payload.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        tar.append_data(
+            &mut hdr,
+            "blobs/sha256/0000000000000000000000000000000000000000000000000000000000000000",
+            &fake_payload[..],
+        )
+        .unwrap();
+        tar.finish().unwrap();
+    }
+    let db_clean = ImageDb::open(tmp.path().join("db-clean")).unwrap();
+    let bad_res = db_clean.import_image_tar(File::open(&bad_tar_path).unwrap());
+    assert!(matches!(bad_res, Err(ImageError::DigestMismatch { .. })));
+    assert_eq!(fs::read_dir(db_clean.staging_dir()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(db_clean.blobs_dir()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn registry_mirror_crud_hit_and_bad_mirror_fallback_e2e() {
+    use std::time::Duration;
+    use oskit_image::sha256_file;
+
+    let tmp = TestTempDir::new("registry-mirrors");
+    let db_push = ImageDb::open(tmp.path().join("db-push")).unwrap();
+    let db_mirror_hit = ImageDb::open(tmp.path().join("db-hit")).unwrap();
+    let db_fallback = ImageDb::open(tmp.path().join("db-fallback")).unwrap();
+
+    // 1. Verify ImageDb mirror CRUD (`add`, `list`, `remove(..., Some)`, `remove(..., None)`).
+    db_mirror_hit
+        .add_registry_mirror("ghcr.io", "http://127.0.0.1:15001/")
+        .unwrap();
+    db_mirror_hit
+        .add_registry_mirror("ghcr.io", "http://127.0.0.1:15002")
+        .unwrap();
+    assert_eq!(
+        db_mirror_hit.list_registry_mirrors().unwrap().get("ghcr.io"),
+        Some(&vec![
+            "http://127.0.0.1:15001".to_string(),
+            "http://127.0.0.1:15002".to_string(),
+        ])
+    );
+    db_mirror_hit
+        .remove_registry_mirror("ghcr.io", Some("127.0.0.1:15001"))
+        .unwrap();
+    assert_eq!(
+        db_mirror_hit.list_registry_mirrors().unwrap().get("ghcr.io"),
+        Some(&vec!["http://127.0.0.1:15002".to_string()])
+    );
+    db_mirror_hit.remove_registry_mirror("ghcr.io", None).unwrap();
+    assert!(db_mirror_hit.list_registry_mirrors().unwrap().is_empty());
+
+    // Prepare test VM image.
+    let raw = tmp.path().join("mirror-test.raw");
+    {
+        let mut f = File::create(&raw).unwrap();
+        f.set_len(2 * 1024 * 1024).unwrap();
+        write_pattern(&mut f, 0, 128 * 1024, 61);
+        f.sync_all().unwrap();
+    }
+
+    let upstream = MockRegistry::start(None).await;
+    let good_mirror = MockRegistry::start(None).await;
+    let empty_404_mirror = MockRegistry::start(None).await;
+
+    // Mock 502 server
+    let listener_502 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_502 = format!("127.0.0.1:{}", listener_502.local_addr().unwrap().port());
+    let _srv_502 = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener_502.accept().await {
+            let _ = read_http_request(&mut stream).await;
+            let _ = write_http_response(&mut stream, 502, "Bad Gateway", &[], b"mirror upstream error").await;
+        }
+    });
+
+    // Mock hanging server (triggers timeout)
+    let listener_hang = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_hang = format!("127.0.0.1:{}", listener_hang.local_addr().unwrap().port());
+    let _srv_hang = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener_hang.accept().await {
+            held.push(stream);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    // Unused closed port (triggers connection refused)
+    let closed_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let addr_closed = format!("127.0.0.1:{closed_port}");
+
+    // Import & push to BOTH `good_mirror` and `upstream` under repository `oskit/mirror-img:v1`.
+    let upstream_ref = ImageRef::parse(&format!("{}/oskit/mirror-img:v1", upstream.addr)).unwrap();
+    let mirror_push_ref =
+        ImageRef::parse(&format!("{}/oskit/mirror-img:v1", good_mirror.addr)).unwrap();
+    db_push
+        .import_local_raw_image(LocalImportRequest {
+            tag: upstream_ref.clone(),
+            config: oskit_image::VmImageConfig::default_for("linux", "amd64"),
+            raw_path: raw.clone(),
+            boot_dir: None,
+            pack_options: PackOptions {
+                chunk_size: 1024 * 1024,
+                zstd_level: 1,
+                threads: 2,
+                skip_zero_chunks: true,
+            },
+            seal_readonly: true,
+        })
+        .unwrap();
+    let push_client = RegistryClient::from_db(&db_push).unwrap();
+    push_client
+        .push(&db_push, &upstream_ref, Some(&mirror_push_ref))
+        .await
+        .unwrap();
+    push_client.push(&db_push, &upstream_ref, None).await.unwrap();
+
+    // Scenario A: Mirror Hit -> `good_mirror` serves everything; `upstream` receives 0 GETs!
+    db_mirror_hit
+        .add_registry_mirror(&upstream.addr, &format!("http://{}", good_mirror.addr))
+        .unwrap();
+    let client_hit = RegistryClient::from_db(&db_mirror_hit).unwrap();
+    let pulled_hit = client_hit
+        .pull(&db_mirror_hit, &upstream_ref, PullOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        sha256_file(pulled_hit.base_raw_path.as_ref().unwrap()).unwrap(),
+        sha256_file(&raw).unwrap()
+    );
+    assert!(
+        good_mirror.state.lock().unwrap().blob_gets >= 2,
+        "good_mirror must have served config + chunk blobs"
+    );
+    assert_eq!(
+        upstream.state.lock().unwrap().blob_gets,
+        0,
+        "upstream must not be contacted when primary mirror succeeds"
+    );
+
+    // Scenario B: Bad Mirrors (conn refused -> timeout -> 502 -> 404) seamlessly fall back to `upstream`!
+    for bad in [
+        format!("http://{addr_closed}"),
+        format!("http://{addr_hang}"),
+        format!("http://{addr_502}"),
+        format!("http://{}", empty_404_mirror.addr),
+    ] {
+        db_fallback
+            .add_registry_mirror(&upstream.addr, &bad)
+            .unwrap();
+    }
+    let client_fb = RegistryClient::from_db(&db_fallback)
+        .unwrap()
+        .with_timeouts(Duration::from_millis(150), Duration::from_millis(250))
+        .unwrap();
+
+    // Direct `fetch_manifest` also honors mirror fallback.
+    let (_doc, mf_digest) = client_fb.fetch_manifest(&upstream_ref).await.unwrap();
+    assert!(mf_digest.starts_with("sha256:"));
+
+    let pulled_fb = client_fb
+        .pull(&db_fallback, &upstream_ref, PullOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        sha256_file(pulled_fb.base_raw_path.as_ref().unwrap()).unwrap(),
+        sha256_file(&raw).unwrap()
+    );
+    assert!(
+        upstream.state.lock().unwrap().blob_gets >= 2,
+        "upstream must serve blobs after all bad mirrors fail"
+    );
+}
+
+#[tokio::test]
+async fn staged_manifest_list_create_amend_inspect_push_and_remove() {
+    let tmp = TestTempDir::new("staged-manifest-list");
+    let server = MockRegistry::start(None).await;
+    let db = ImageDb::open(tmp.path().join("db")).unwrap();
+    let db_pull = ImageDb::open(tmp.path().join("db-pull")).unwrap();
+
+    let raw = tmp.path().join("mini.raw");
+    {
+        let mut f = File::create(&raw).unwrap();
+        f.set_len(1024 * 1024).unwrap();
+        write_pattern(&mut f, 0, 64 * 1024, 37);
+    }
+
+    let amd64_ref = ImageRef::parse(&format!("{}/oskit/multi:amd64", server.addr)).unwrap();
+    let arm64_ref = ImageRef::parse(&format!("{}/oskit/multi:arm64", server.addr)).unwrap();
+    let mac_ref = ImageRef::parse(&format!("{}/oskit/multi:darwin-arm64", server.addr)).unwrap();
+
+    for (iref, os, arch) in [
+        (&amd64_ref, "linux", "amd64"),
+        (&arm64_ref, "linux", "arm64"),
+        (&mac_ref, "darwin", "arm64"),
+    ] {
+        db.import_local_raw_image(LocalImportRequest {
+            tag: iref.clone(),
+            config: oskit_image::VmImageConfig::default_for(os, arch),
+            raw_path: raw.clone(),
+            boot_dir: None,
+            pack_options: PackOptions {
+                chunk_size: 1024 * 1024,
+                zstd_level: 1,
+                threads: 1,
+                skip_zero_chunks: true,
+            },
+            seal_readonly: true,
+        })
+        .unwrap();
+    }
+
+    let list_name = format!("{}/oskit/multi:latest", server.addr);
+    let created = db
+        .create_manifest_list(
+            &list_name,
+            &[amd64_ref.canonical(), arm64_ref.canonical()],
+            false,
+        )
+        .unwrap();
+    assert_eq!(created.members.len(), 2);
+    assert_eq!(created.index.manifests.len(), 2);
+
+    // Amend with darwin/arm64 member.
+    let amended = db
+        .create_manifest_list(&list_name, &[mac_ref.canonical()], true)
+        .unwrap();
+    assert_eq!(amended.members.len(), 3);
+
+    let inspected = db.inspect_manifest_list(&list_name).unwrap();
+    assert_eq!(inspected, amended);
+    assert_eq!(db.list_manifest_lists().unwrap().len(), 1);
+
+    // Push members + staged index to mock registry and pull linux/arm64 from it.
+    let client = RegistryClient::from_db(&db).unwrap();
+    for mref in [&amd64_ref, &arm64_ref, &mac_ref] {
+        client.push(&db, mref, None).await.unwrap();
+    }
+    let list_image_ref = ImageRef::parse(&list_name).unwrap();
+    let idx_digest = client.push_index(&list_image_ref, &inspected.index).await.unwrap();
+    assert_eq!(idx_digest, inspected.digest);
+
+    let pulled_arm = client
+        .pull(
+            &db_pull,
+            &list_image_ref,
+            PullOptions {
+                platform: Some(Platform::parse("linux/arm64").unwrap()),
+                ..PullOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pulled_arm.config.architecture, "arm64");
+    assert_eq!(pulled_arm.config.os, "linux");
+
+    assert!(db.remove_manifest_list(&list_name).unwrap());
+    assert!(!db.remove_manifest_list(&list_name).unwrap());
+    assert!(matches!(
+        db.get_manifest_list(&list_name),
+        Err(ImageError::ImageNotFound(_))
+    ));
+}

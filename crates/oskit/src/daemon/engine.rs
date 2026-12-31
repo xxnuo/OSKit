@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -25,20 +25,22 @@ use oskit_client::{
 };
 use oskit_image::{BootMode, ImageDb, ImageRecord, ImageRef, Platform, normalize_arch, normalize_os};
 use oskit_net::{
-    NetworkConfig, NetworkManager, Protocol, StreamServerHandle, VirtualNetwork, VmEndpointConfig,
-    format_mac, mac_for_ip,
+    NetworkConfig, NetworkManager, Protocol, StreamServerHandle, TapVhostConfig, TapVhostHandle,
+    VirtualNetwork, VmEndpointConfig, ensure_tap_vhost_available, format_mac, mac_for_ip,
+    prepare_tap_vhost,
 };
 use oskit_proto::{ArchiveCompression, ExecStartRequest as ProtoExecStartRequest, MountSpec, NetConfig};
 use oskit_store::{
-    BindMountSpec, BindMountTransport, HostFsServer, OverlayStrategy, VolumeCreateOpts,
-    VolumeFsType, VolumeLease, VolumeManager, VolumeMountMode, parse_size_bytes,
+    BindMountSpec, BindMountTransport, HostFsServer, OverlayStrategy, StoreError,
+    VolumeCreateOpts, VolumeFsType, VolumeLease, VolumeManager, VolumeMountMode, parse_size_bytes,
     probe_reflink_capability,
 };
 use oskit_vmm::{
-    AgentClient, AgentTransportKind, AttachedVolumeSpec, BootConfig, BootKind, ColdDiskBus,
-    ExecOutput as VmmExecOutput, GuestPlatform, HostBindMountAttachment, NicModel,
-    QemuRuntimePaths, RunningVm, VmManager, VmManagerConfig, VmSpec, VncConfig,
-    probe_host_capabilities, read_process_start_token,
+    AgentClient, AgentTransportKind, Arch, AttachedVolumeSpec, BootConfig, BootKind, ColdDiskBus,
+    ExecOutput as VmmExecOutput, ExecutionTier, GuestOs, GuestPlatform, HostBindMountAttachment,
+    NicModel, QemuRuntimePaths, RunningVm, Tier2MicroVmConfig, TierPolicy, VmManager,
+    VmManagerConfig, VmSpec, VmState, VncConfig, probe_host_capabilities,
+    read_process_start_token,
 };
 use regex_lite::Regex;
 use serde_json::json;
@@ -59,6 +61,13 @@ use crate::daemon::statedb::{
 use crate::paths::{OskitPaths, now_rfc3339, now_unix_nanos, now_unix_secs, user_home_dir};
 
 const EVENT_HISTORY_CAP: usize = 512;
+const DEFAULT_IDLE_PATROL_INTERVAL_MS: u64 = 10_000;
+const DEFAULT_IDLE_THRESHOLD_MS: u64 = 30_000;
+const DEFAULT_IDLE_COOLDOWN_MS: u64 = 60_000;
+
+pub(crate) fn now_unix_millis() -> u64 {
+    (now_unix_nanos() / 1_000_000).max(0) as u64
+}
 
 /// Live runtime handles held in memory while a container/VM is running or paused.
 pub(crate) struct ActiveContainerRuntime {
@@ -66,8 +75,54 @@ pub(crate) struct ActiveContainerRuntime {
     pub agent: Option<Arc<AgentClient>>,
     pub volume_leases: Mutex<Vec<VolumeLease>>,
     pub stream_handles: AsyncMutex<Vec<StreamServerHandle>>,
+    pub tap_handles: Mutex<Vec<TapVhostHandle>>,
     pub attached_networks: Mutex<Vec<Arc<VirtualNetwork>>>,
     pub stop_requested: Notify,
+    pub killed_by_user: AtomicBool,
+    pub last_active_unix_ms: AtomicU64,
+    pub last_cold_advised_ms: AtomicU64,
+    pub active_streams: AtomicUsize,
+    pub cold_advise_count: AtomicU64,
+    pub cold_advised_bytes: AtomicU64,
+    pub execution_tier: ExecutionTier,
+}
+
+impl ActiveContainerRuntime {
+    pub fn touch_activity(&self) {
+        self.last_active_unix_ms
+            .store(now_unix_millis(), Ordering::Relaxed);
+    }
+}
+
+/// RAII guard tracking active client streams (`attach`, interactive `exec`, `archive`) on a running VM
+/// so the background idle-memory patrol never touches VMs with active interactive I/O.
+struct ActiveStreamGuard {
+    rt: Option<Arc<ActiveContainerRuntime>>,
+}
+
+impl ActiveStreamGuard {
+    fn acquire(engine: &OskitEngine, container_id: &str) -> Self {
+        let rt = engine
+            .running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(container_id)
+            .cloned();
+        if let Some(ref r) = rt {
+            r.active_streams.fetch_add(1, Ordering::Relaxed);
+            r.touch_activity();
+        }
+        Self { rt }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        if let Some(ref r) = self.rt {
+            r.active_streams.fetch_sub(1, Ordering::Relaxed);
+            r.touch_activity();
+        }
+    }
 }
 
 /// Active or completed `docker exec` session tracked by `OskitEngine`.
@@ -97,6 +152,7 @@ pub struct OskitEngine {
     pub(crate) exec_sessions: RwLock<HashMap<String, Arc<ExecSessionRecord>>>,
     pub(crate) event_tx: broadcast::Sender<EventMessage>,
     pub(crate) event_history: Mutex<VecDeque<EventMessage>>,
+    pub(crate) patrol_shutdown: Notify,
     pub(crate) id_seq: AtomicU64,
 }
 
@@ -131,11 +187,75 @@ impl OskitEngine {
             exec_sessions: RwLock::new(HashMap::new()),
             event_tx,
             event_history: Mutex::new(VecDeque::with_capacity(EVENT_HISTORY_CAP)),
+            patrol_shutdown: Notify::new(),
             id_seq: AtomicU64::new(1),
         });
 
         engine.reconcile_on_startup()?;
+        Self::spawn_idle_memory_patrol(&engine);
         Ok(engine)
+    }
+
+    fn spawn_idle_memory_patrol(engine: &Arc<Self>) {
+        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(engine);
+        let interval_ms = env::var("OSKIT_IDLE_PATROL_INTERVAL_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_IDLE_PATROL_INTERVAL_MS)
+            .max(200);
+        let idle_threshold_ms = env::var("OSKIT_IDLE_THRESHOLD_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_IDLE_THRESHOLD_MS)
+            .max(100);
+        let cooldown_ms = env::var("OSKIT_IDLE_COOLDOWN_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_IDLE_COOLDOWN_MS)
+            .max(100);
+
+        rt_handle.spawn(async move {
+            loop {
+                let Some(eng) = weak.upgrade() else {
+                    break;
+                };
+                tokio::select! {
+                    _ = eng.patrol_shutdown.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {}
+                }
+                let candidates: Vec<Arc<ActiveContainerRuntime>> = {
+                    let guard = eng.running.read().unwrap_or_else(|e| e.into_inner());
+                    guard.values().cloned().collect()
+                };
+                let now_ms = now_unix_millis();
+                for rt in candidates {
+                    if rt.active_streams.load(Ordering::Relaxed) > 0 {
+                        continue;
+                    }
+                    let last_act = rt.last_active_unix_ms.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(last_act) < idle_threshold_ms {
+                        continue;
+                    }
+                    let last_cold = rt.last_cold_advised_ms.load(Ordering::Relaxed);
+                    if last_cold != 0 && now_ms.saturating_sub(last_cold) < cooldown_ms {
+                        continue;
+                    }
+                    let vm = rt.vm.lock().await;
+                    if vm.state() == VmState::Running
+                        && let Ok(bytes) = vm.advise_idle_memory()
+                    {
+                        rt.cold_advise_count.fetch_add(1, Ordering::Relaxed);
+                        rt.cold_advised_bytes
+                            .fetch_add(bytes as u64, Ordering::Relaxed);
+                        rt.last_cold_advised_ms
+                            .store(now_unix_millis(), Ordering::Relaxed);
+                    }
+                }
+            }
+        });
     }
 
     fn reconcile_on_startup(&self) -> Result<()> {
@@ -198,6 +318,7 @@ impl OskitEngine {
     }
 
     pub async fn shutdown_all(&self) {
+        self.patrol_shutdown.notify_waiters();
         let active: Vec<(String, Arc<ActiveContainerRuntime>)> = {
             let mut guard = self.running.write().unwrap_or_else(|e| e.into_inner());
             guard.drain().collect()
@@ -214,13 +335,51 @@ impl OskitEngine {
             for h in handles {
                 h.shutdown().await;
             }
+            let taps: Vec<TapVhostHandle> = {
+                let mut th = rt.tap_handles.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *th)
+            };
+            drop(taps);
             let leases: Vec<VolumeLease> = {
                 let mut vl = rt.volume_leases.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *vl)
             };
-            drop(leases);
+            self.finalize_volume_leases(leases, false);
         }
         self.net_mgr.shutdown_all().await;
+    }
+
+    fn finalize_volume_leases(&self, leases: Vec<VolumeLease>, promote_cow: bool) {
+        for mut lease in leases {
+            if lease.mode.is_cow() {
+                if let Some((mode, session)) = lease.take_cow_session() {
+                    if promote_cow && mode.allows_promotion() {
+                        match self.volume_mgr.try_commit_cow_session(session) {
+                            Ok(_meta) => {}
+                            Err((StoreError::VolumeConflict { ref name, ref reason }, sess)) => {
+                                warn!(
+                                    volume = %name,
+                                    reason = %reason,
+                                    "SharedCow promotion skipped due to concurrent baseline update; discarding transient overlay"
+                                );
+                                let _ = self.volume_mgr.discard_cow_session(sess);
+                            }
+                            Err((err, sess)) => {
+                                warn!(
+                                    error = %err,
+                                    "SharedCow promotion failed; discarding transient overlay"
+                                );
+                                let _ = self.volume_mgr.discard_cow_session(sess);
+                            }
+                        }
+                    } else {
+                        let _ = self.volume_mgr.discard_cow_session(session);
+                    }
+                }
+            } else {
+                lease.release();
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -461,6 +620,26 @@ impl OskitEngine {
         spec.ephemeral = ephemeral;
         spec.base_raw_disk = base_raw;
         spec.root_disk_size_bytes = root_disk_size_bytes;
+        if let Some(req_sz) = root_disk_size_bytes
+            && record.disk_virtual_size > 0
+            && req_sz > record.disk_virtual_size
+        {
+            spec.root_disk_resize = true;
+        }
+        if let Some(raw_tier) = record.config.runtime.labels.get("io.oskit.tier") {
+            spec.tier_policy = TierPolicy::from_str(raw_tier)
+                .map_err(|e| HttpError::bad_request(e.to_string()))?;
+        }
+        if record
+            .config
+            .runtime
+            .labels
+            .get("io.oskit.requires_full_kernel")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        {
+            spec.requires_full_kernel = true;
+        }
+        spec.tier2_microvm = self.discover_tier2_host_microvm_config(guest);
         spec.overlay_strategy = OverlayStrategy::Auto;
         spec.cold_disk_bus = ColdDiskBus::parse(&record.config.boot.disk_bus);
         spec.boot = boot;
@@ -486,6 +665,126 @@ impl OskitEngine {
             .filter(|p| p.is_file());
         spec.wait_for_agent = true;
         Ok(spec)
+    }
+
+    pub(crate) fn discover_tier2_host_microvm_config(
+        &self,
+        guest: GuestPlatform,
+    ) -> Option<Tier2MicroVmConfig> {
+        let host_arch = self.vm_mgr.host_platform().arch();
+        if guest.os() != GuestOs::Linux || guest.arch() == host_arch {
+            return None;
+        }
+
+        let host_arch_oci = host_arch.oci_str();
+        let host_linux_guest = match host_arch {
+            Arch::Amd64 => GuestPlatform::LinuxAmd64,
+            Arch::Arm64 => GuestPlatform::LinuxArm64,
+        };
+        let kernel_filename = match host_arch {
+            Arch::Amd64 => "oskit-vmlinuz-x86_64",
+            Arch::Arm64 => "oskit-vmlinuz-aarch64",
+        };
+        let runtime_kernel = self
+            .vm_mgr
+            .runtime_paths()
+            .share_dir
+            .as_ref()
+            .map(|d| d.join("kernels").join(kernel_filename))
+            .filter(|p| p.is_file());
+
+        if let Some(env_raw) = env::var_os("OSKIT_TIER2_HOST_BASE_RAW")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+        {
+            let sibling_kernel = env_raw
+                .parent()
+                .map(|d| d.join("vmlinuz"))
+                .filter(|p| p.is_file());
+            let kp = runtime_kernel.or(sibling_kernel)?;
+            return Some(Tier2MicroVmConfig {
+                host_image_id: format!("env-host-{host_arch_oci}"),
+                host_base_raw_disk: env_raw,
+                host_boot: BootConfig::DirectKernel {
+                    kernel: kp,
+                    initrd: None,
+                    cmdline: default_linux_kernel_cmdline(host_linux_guest),
+                },
+                translator_host_dir: None,
+                guest_fs_type: None,
+                read_only: false,
+            });
+        }
+
+        let mut candidates: Vec<ImageRecord> = self
+            .image_db
+            .list()
+            .ok()?
+            .into_iter()
+            .filter(|rec| {
+                normalize_os(&rec.config.os) == "linux"
+                    && normalize_arch(&rec.config.architecture) == host_arch_oci
+            })
+            .collect();
+
+        candidates.sort_by_key(|rec| {
+            let is_direct = rec.config.boot.mode == BootMode::DirectKernel;
+            let is_base_tag = rec.tags.iter().any(|t| {
+                let lc = t.to_ascii_lowercase();
+                lc.contains("base") || lc.contains("alpine") || lc.contains("microvm")
+            });
+            (!is_direct, !is_base_tag)
+        });
+
+        for rec in candidates {
+            let Ok(base_raw) = self.resolve_image_base_raw(&rec) else {
+                continue;
+            };
+            let rec_kernel = rec
+                .boot_dir
+                .as_ref()
+                .map(|d| {
+                    d.join(
+                        rec.config
+                            .boot
+                            .kernel_filename
+                            .as_deref()
+                            .unwrap_or("vmlinuz"),
+                    )
+                })
+                .filter(|p| p.is_file());
+            let Some(kernel_path) = runtime_kernel.clone().or(rec_kernel) else {
+                continue;
+            };
+            let initrd = rec
+                .config
+                .boot
+                .initrd_filename
+                .as_deref()
+                .and_then(|iname| rec.boot_dir.as_ref().map(|d| d.join(iname)))
+                .filter(|p| p.is_file());
+            let cmdline = rec
+                .config
+                .boot
+                .cmdline
+                .clone()
+                .unwrap_or_else(|| default_linux_kernel_cmdline(host_linux_guest));
+
+            return Some(Tier2MicroVmConfig {
+                host_image_id: rec.id.clone(),
+                host_base_raw_disk: base_raw,
+                host_boot: BootConfig::DirectKernel {
+                    kernel: kernel_path,
+                    initrd,
+                    cmdline,
+                },
+                translator_host_dir: None,
+                guest_fs_type: None,
+                read_only: false,
+            });
+        }
+
+        None
     }
 
     fn should_use_rootstock_for_macos(&self) -> bool {
@@ -831,10 +1130,17 @@ impl OskitEngine {
             .as_ref()
             .and_then(|m| m.get("size"))
         {
-            Some(sz_str) => Some(
-                parse_size_bytes(sz_str)
-                    .map_err(|e| HttpError::bad_request(format!("invalid StorageOpt.size: {e}")))?,
-            ),
+            Some(sz_str) => {
+                let parsed = parse_size_bytes(sz_str)
+                    .map_err(|e| HttpError::bad_request(format!("invalid StorageOpt.size: {e}")))?;
+                if image_rec.disk_virtual_size > 0 && parsed < image_rec.disk_virtual_size {
+                    return Err(HttpError::bad_request(format!(
+                        "StorageOpt.size ({parsed} bytes) cannot be smaller than base image virtual size ({} bytes)",
+                        image_rec.disk_virtual_size
+                    )));
+                }
+                Some(parsed)
+            }
             None => None,
         };
 
@@ -848,6 +1154,48 @@ impl OskitEngine {
         if let Some(ref req_labels) = create_req.labels {
             for (k, v) in req_labels {
                 merged_labels.insert(k.clone(), v.clone());
+            }
+        }
+
+        if let Some(raw_tier) = merged_labels
+            .get("io.oskit.tier")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let policy = TierPolicy::from_str(raw_tier)
+                .map_err(|e| HttpError::bad_request(e.to_string()))?;
+            let mut probe_spec = self.build_vm_spec_for_image(
+                &id,
+                &image_rec,
+                cpus,
+                memory_mib,
+                root_disk_size_bytes,
+                true,
+            )?;
+            probe_spec.tier_policy = policy;
+            probe_spec.requires_full_kernel = merged_labels
+                .get("io.oskit.requires_full_kernel")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+            self.vm_mgr
+                .resolve_plan_for_spec(&probe_spec)
+                .map_err(|e| HttpError::bad_request(e.to_string()))?;
+        }
+
+        if let Some(net_drv) = merged_labels
+            .get("io.oskit.network_driver")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if net_drv.eq_ignore_ascii_case("tap-vhost") {
+                ensure_tap_vhost_available()
+                    .map_err(|e| HttpError::bad_request(e.to_string()))?;
+            } else if !matches!(
+                net_drv.to_ascii_lowercase().as_str(),
+                "bridge" | "oskit" | "user"
+            ) {
+                return Err(HttpError::bad_request(format!(
+                    "unsupported network driver `{net_drv}` (expected `bridge` or `tap-vhost`)"
+                )));
             }
         }
 
@@ -1123,12 +1471,14 @@ impl OskitEngine {
             .ok_or_else(|| HttpError::bad_request(format!("invalid volume bind spec `{spec}`")))?;
         let mut ro = false;
         let mut cow = false;
+        let mut cow_ro = false;
         let mut transport: Option<String> = None;
         if let Some(opt_str) = opts {
             for tok in opt_str.split(',') {
                 match tok.trim().to_ascii_lowercase().as_str() {
                     "ro" | "readonly" => ro = true,
                     "cow" => cow = true,
+                    "cow-ro" | "cow_ro" | "cowro" => cow_ro = true,
                     "virtiofs" => transport = Some("virtiofs".to_string()),
                     "oskitfs" | "oskit-fs" => transport = Some("oskitfs".to_string()),
                     "rw" | "z" | "cached" | "delegated" | "consistent" | "" => {}
@@ -1162,13 +1512,17 @@ impl OskitEngine {
                 .volume_mgr
                 .inspect_volume(src)
                 .map_err(|e| HttpError::bad_request(e.to_string()))?;
-            let default_cow = vol_info
+            let opt_mode = vol_info
                 .metadata
                 .driver_opts
                 .get("mode")
-                .is_some_and(|m| m.eq_ignore_ascii_case("cow"));
+                .map(|m| m.trim().to_ascii_lowercase());
+            let default_cow = opt_mode.as_deref() == Some("cow");
+            let default_cow_ro = matches!(opt_mode.as_deref(), Some("cow-ro" | "cow_ro"));
             let mode = if ro {
                 "ro"
+            } else if cow_ro || default_cow_ro {
+                "cow-ro"
             } else if cow || default_cow {
                 "cow"
             } else {
@@ -1274,7 +1628,27 @@ impl OskitEngine {
             if let Some(tr) = labels.get("io.oskit.agent_transport") {
                 base_spec.agent_transport = AgentTransportKind::parse(tr);
             }
+            if let Some(raw_tier) = labels
+                .get("io.oskit.tier")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                base_spec.tier_policy = TierPolicy::from_str(raw_tier)
+                    .map_err(|e| HttpError::bad_request(e.to_string()))?;
+            }
+            if labels
+                .get("io.oskit.requires_full_kernel")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            {
+                base_spec.requires_full_kernel = true;
+            }
         }
+
+        let resolved_plan = self
+            .vm_mgr
+            .resolve_plan_for_spec(&base_spec)
+            .map_err(|e| HttpError::bad_request(e.to_string()))?;
+        let is_tier2 = resolved_plan.execution_tier() == ExecutionTier::Tier2UserspaceMicroVm;
 
         // Check whether a SharedRam CoW warmup snapshot is available for `(image_id, guest, cpus, memory_mib)`.
         let snap_key = self
@@ -1317,6 +1691,7 @@ impl OskitEngine {
                     let mount_mode = match mode.as_str() {
                         "ro" => VolumeMountMode::ReadOnly,
                         "cow" => VolumeMountMode::SharedCow,
+                        "cow-ro" | "cow_ro" => VolumeMountMode::SharedCowTransient,
                         _ => VolumeMountMode::ExclusiveRw,
                     };
                     let lease = match self.volume_mgr.acquire_mount_with_opts(
@@ -1400,10 +1775,18 @@ impl OskitEngine {
         //    and bind `-p` host port forwarders.
         let mut attached_networks: Vec<Arc<VirtualNetwork>> = Vec::new();
         let mut vm_attachments = Vec::new();
+        let mut tap_handles: Vec<TapVhostHandle> = Vec::new();
         let mut updated_net_endpoints: HashMap<String, PersistedNetworkEndpoint> = HashMap::new();
         let mut updated_ports: HashMap<String, Option<Vec<PortBinding>>> =
             container.host_config.port_bindings.clone().unwrap_or_default();
         let mut primary_net_cfg: Option<NetConfig> = None;
+
+        let label_wants_tap = container
+            .config
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("io.oskit.network_driver"))
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("tap-vhost"));
 
         let net_names: Vec<(String, Vec<String>)> = container
             .networks
@@ -1416,6 +1799,22 @@ impl OskitEngine {
                 .net_mgr
                 .get_network(&net_key)
                 .ok_or_else(|| HttpError::not_found(format!("network `{net_key}` not found")))?;
+            let net_is_tap = label_wants_tap
+                || self
+                    .state_db
+                    .find_network(vnet.name())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|pn| pn.driver.eq_ignore_ascii_case("tap-vhost"));
+            if net_is_tap {
+                if let Err(e) = ensure_tap_vhost_available() {
+                    for net in &attached_networks {
+                        net.detach_vm(&container.id).await;
+                    }
+                    self.finalize_volume_leases(volume_leases, false);
+                    return Err(HttpError::bad_request(e.to_string()));
+                }
+            }
             let short_id = container.id[..12].to_string();
             if !aliases.contains(&short_id) {
                 aliases.push(short_id);
@@ -1424,19 +1823,46 @@ impl OskitEngine {
             // or allocate IP via attach_vm with locally administered MAC.
             let mac = mac_from_container_id(&container.id, idx as u8);
             let _ = mac_for_ip;
-            let vm_att = vnet
-                .attach_vm(VmEndpointConfig {
-                    vm_id: container.id.clone(),
-                    name: container.name.clone(),
-                    mac,
-                    ip: None,
-                    aliases: aliases.clone(),
-                })
-                .map_err(|e| HttpError::conflict(e.to_string()))?;
+            let vm_att = match vnet.attach_vm(VmEndpointConfig {
+                vm_id: container.id.clone(),
+                name: container.name.clone(),
+                mac,
+                ip: None,
+                aliases: aliases.clone(),
+            }) {
+                Ok(a) => a,
+                Err(e) => {
+                    for net in &attached_networks {
+                        net.detach_vm(&container.id).await;
+                    }
+                    self.finalize_volume_leases(volume_leases, false);
+                    return Err(HttpError::conflict(e.to_string()));
+                }
+            };
 
             let ip = vm_att.ip();
             let prefix_len = vm_att.subnet().prefix_len() as i64;
             let gw = vm_att.gateway_ip();
+
+            if net_is_tap {
+                let mut tap_cfg = TapVhostConfig::new(mac);
+                tap_cfg.mtu = vm_att.mtu();
+                tap_cfg.queues = (container.cpus.clamp(1, 8)) as u16;
+                match prepare_tap_vhost(&tap_cfg) {
+                    Ok(th) => {
+                        base_spec.networks.push(th.attachment().clone());
+                        tap_handles.push(th);
+                    }
+                    Err(e) => {
+                        for net in &attached_networks {
+                            net.detach_vm(&container.id).await;
+                        }
+                        vnet.detach_vm(&container.id).await;
+                        self.finalize_volume_leases(volume_leases, false);
+                        return Err(HttpError::bad_request(e.to_string()));
+                    }
+                }
+            }
 
             if idx == 0 {
                 primary_net_cfg = Some(NetConfig {
@@ -1512,7 +1938,9 @@ impl OskitEngine {
                 },
             );
             attached_networks.push(vnet);
-            vm_attachments.push(vm_att);
+            if !net_is_tap {
+                vm_attachments.push(vm_att);
+            }
         }
 
         base_spec.guest_net_config = primary_net_cfg;
@@ -1520,6 +1948,7 @@ impl OskitEngine {
         // 3. Boot VM: prefer SharedRam `boot_warm` whenever a matching snapshot exists and
         //    at most one NIC is attached (matching the snapshot's baked template `virtio-net-pci`
         //    while live-connecting `oskit-net` for `host.oskit.internal`, DNS, `-p`, and custom nets).
+        let _ = is_tier2;
         let has_vhost_fs = base_spec
             .bind_mounts
             .iter()
@@ -1532,6 +1961,7 @@ impl OskitEngine {
                         && (att.readonly || m.read_only))
             });
         let prefer_warm = has_warm_snapshot
+            && tap_handles.is_empty()
             && vm_attachments.len() <= 1
             && base_spec.vnc.is_none()
             && !has_vhost_fs
@@ -1611,6 +2041,7 @@ impl OskitEngine {
                             for net in &attached_networks {
                                 net.detach_vm(&container.id).await;
                             }
+                            self.finalize_volume_leases(volume_leases, false);
                             return Err(e);
                         }
                     }
@@ -1634,6 +2065,7 @@ impl OskitEngine {
                     for net in &attached_networks {
                         net.detach_vm(&container.id).await;
                     }
+                    self.finalize_volume_leases(volume_leases, false);
                     return Err(e);
                 }
             }
@@ -1641,6 +2073,7 @@ impl OskitEngine {
 
         let pid = running_vm.pid();
         let start_token = pid.and_then(read_process_start_token);
+        let execution_tier = running_vm.accel_plan().execution_tier();
         let boot_kind_str = match running_vm.boot_kind() {
             BootKind::Cold => "cold",
             BootKind::WarmSnapshot => "warm_snapshot",
@@ -1665,13 +2098,22 @@ impl OskitEngine {
             .put_container(&container)
             .map_err(|e| HttpError::internal(e.to_string()))?;
 
+        let now_ms = now_unix_millis();
         let runtime = Arc::new(ActiveContainerRuntime {
             vm: Arc::new(AsyncMutex::new(running_vm)),
             agent: agent.clone(),
             volume_leases: Mutex::new(volume_leases),
             stream_handles: AsyncMutex::new(stream_handles),
+            tap_handles: Mutex::new(tap_handles),
             attached_networks: Mutex::new(attached_networks),
             stop_requested: Notify::new(),
+            killed_by_user: AtomicBool::new(false),
+            last_active_unix_ms: AtomicU64::new(now_ms),
+            last_cold_advised_ms: AtomicU64::new(0),
+            active_streams: AtomicUsize::new(0),
+            cold_advise_count: AtomicU64::new(0),
+            cold_advised_bytes: AtomicU64::new(0),
+            execution_tier,
         });
         self.running
             .write()
@@ -1796,6 +2238,7 @@ impl OskitEngine {
                 .bind_process_controls(stdin_sender, Some(resize_tx))
                 .await;
 
+            let rt_for_out = Arc::clone(&runtime);
             tokio::spawn(async move {
                 let mut out_open = true;
                 let mut resize_open = true;
@@ -1804,9 +2247,11 @@ impl OskitEngine {
                         maybe_out = exec_handle.output_rx.recv(), if out_open => {
                             match maybe_out {
                                 Some(VmmExecOutput::Stdout(b)) => {
+                                    rt_for_out.touch_activity();
                                     io_hub.append_output(StreamType::Stdout, b);
                                 }
                                 Some(VmmExecOutput::Stderr(b)) => {
+                                    rt_for_out.touch_activity();
                                     io_hub.append_output(StreamType::Stderr, b);
                                 }
                                 None => {
@@ -1878,13 +2323,19 @@ impl OskitEngine {
             auto_remove = c.auto_remove;
         }
 
-        let has_exclusive_rw_vol = rt_opt.as_ref().is_some_and(|rt| {
-            rt.volume_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|l| l.mode == VolumeMountMode::ExclusiveRw)
-        });
+        let (has_exclusive_rw_vol, has_any_cow_vol, has_promotable_cow, was_killed) =
+            match rt_opt.as_ref() {
+                Some(rt) => {
+                    let vl = rt.volume_leases.lock().unwrap_or_else(|e| e.into_inner());
+                    let excl = vl.iter().any(|l| l.mode == VolumeMountMode::ExclusiveRw);
+                    let any_cow = vl.iter().any(|l| l.mode.is_cow());
+                    let prom_cow = vl.iter().any(|l| l.mode.allows_promotion());
+                    let killed = rt.killed_by_user.load(Ordering::SeqCst);
+                    (excl, any_cow, prom_cow, killed)
+                }
+                None => (false, false, false, false),
+            };
+        let promote_cow = exit_code == 0 && !was_killed && has_promotable_cow;
         let has_win_rw_bind = persisted_rec.as_ref().is_some_and(|c| {
             c.mounts
                 .iter()
@@ -1895,11 +2346,11 @@ impl OskitEngine {
                     .or_else(|_| self.image_db.inspect(&c.image))
                     .is_ok_and(|img| img.config.os.eq_ignore_ascii_case("windows"))
         });
-        let needs_guest_sync = has_exclusive_rw_vol || has_win_rw_bind;
+        let needs_guest_sync = has_exclusive_rw_vol || has_win_rw_bind || promote_cow;
 
-        // Fast path for `--rm` containers without exclusive RW volume or Windows DirSync mutations:
+        // Fast path for `--rm` containers without CoW volume leases, exclusive RW volumes, or Windows DirSync mutations:
         // record exit and wake `/attach` + `/wait` immediately while tearing down QEMU & NICs in parallel.
-        let fast_ephemeral_exit = auto_remove && !needs_guest_sync;
+        let fast_ephemeral_exit = auto_remove && !needs_guest_sync && !has_any_cow_vol;
         if fast_ephemeral_exit {
             self.recent_exits
                 .write()
@@ -1955,11 +2406,16 @@ impl OskitEngine {
                     for net in nets {
                         net.detach_vm(&cid).await;
                     }
+                    let taps: Vec<TapVhostHandle> = {
+                        let mut th = rt.tap_handles.lock().unwrap_or_else(|e| e.into_inner());
+                        std::mem::take(&mut *th)
+                    };
+                    drop(taps);
                     let leases: Vec<VolumeLease> = {
                         let mut vl = rt.volume_leases.lock().unwrap_or_else(|e| e.into_inner());
                         std::mem::take(&mut *vl)
                     };
-                    drop(leases);
+                    engine.finalize_volume_leases(leases, false);
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let _ = engine.remove_container_by_id(&cid, true, false).await;
@@ -1971,10 +2427,15 @@ impl OskitEngine {
             rt.stop_requested.notify_waiters();
             {
                 let mut vm = rt.vm.lock().await;
-                if (!vm.is_ephemeral() || needs_guest_sync)
+                if (promote_cow || !vm.is_ephemeral() || needs_guest_sync)
                     && let Some(ag) = rt.agent.as_ref()
                 {
-                    let _ = tokio::time::timeout(Duration::from_millis(8000), ag.sync_fs()).await;
+                    let sync_timeout = if promote_cow {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(8000)
+                    };
+                    let _ = tokio::time::timeout(sync_timeout, ag.sync_fs()).await;
                 }
                 let _ = vm.kill().await;
             }
@@ -1992,11 +2453,16 @@ impl OskitEngine {
             for net in nets {
                 net.detach_vm(container_id).await;
             }
+            let taps: Vec<TapVhostHandle> = {
+                let mut th = rt.tap_handles.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *th)
+            };
+            drop(taps);
             let leases: Vec<VolumeLease> = {
                 let mut vl = rt.volume_leases.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *vl)
             };
-            drop(leases);
+            self.finalize_volume_leases(leases, promote_cow);
         }
 
         self.recent_exits
@@ -2073,6 +2539,9 @@ impl OskitEngine {
             if c.status == "paused" {
                 let _ = vm.unpause().await;
             }
+            if let Some(ref ag) = rt.agent {
+                let _ = tokio::time::timeout(Duration::from_secs(5), ag.sync_fs()).await;
+            }
             let _ = vm.stop(grace).await;
         }
         self.finalize_container_exit(&c.id, 0, None).await;
@@ -2107,6 +2576,7 @@ impl OskitEngine {
             .get(&c.id)
             .cloned();
         if let Some(rt) = rt_opt {
+            rt.killed_by_user.store(true, Ordering::SeqCst);
             rt.stop_requested.notify_waiters();
             let mut vm = rt.vm.lock().await;
             let _ = vm.kill().await;
@@ -2359,6 +2829,7 @@ impl OskitEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&c.id);
             if let Some(rt) = rt_opt {
+                rt.killed_by_user.store(true, Ordering::SeqCst);
                 rt.stop_requested.notify_waiters();
                 let mut vm = rt.vm.lock().await;
                 let _ = vm.kill().await;
@@ -2377,6 +2848,16 @@ impl OskitEngine {
                 for net in nets {
                     net.detach_vm(&c.id).await;
                 }
+                let taps: Vec<TapVhostHandle> = {
+                    let mut th = rt.tap_handles.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *th)
+                };
+                drop(taps);
+                let leases: Vec<VolumeLease> = {
+                    let mut vl = rt.volume_leases.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *vl)
+                };
+                self.finalize_volume_leases(leases, false);
             }
         }
 
@@ -2615,6 +3096,22 @@ impl OskitEngine {
         if let Some(ref vnc_ep) = c.vnc_endpoint {
             extra.insert("OskitVncEndpoint".to_string(), json!(vnc_ep));
         }
+        if let Some(rt) = self
+            .running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+        {
+            extra.insert("OskitExecutionTier".to_string(), json!(rt.execution_tier));
+            extra.insert(
+                "OskitIdleAdviseCount".to_string(),
+                json!(rt.cold_advise_count.load(Ordering::Relaxed)),
+            );
+            extra.insert(
+                "OskitIdleAdvisedBytes".to_string(),
+                json!(rt.cold_advised_bytes.load(Ordering::Relaxed)),
+            );
+        }
 
         let inspect = ContainerInspect {
             id: c.id,
@@ -2768,8 +3265,10 @@ impl OskitEngine {
             Vec::new()
         };
 
+        let stream_guard = ActiveStreamGuard::acquire(self, &c.id);
         let upgrade = req.wants_upgrade();
         Ok(HttpResp::hijack(tty, upgrade, move |io: PrefixedIo| async move {
+            let _stream_guard = stream_guard;
             let (mut rd, mut wr) = tokio::io::split(io);
 
             for frame in history {
@@ -3000,13 +3499,15 @@ impl OskitEngine {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| HttpError::bad_request("missing `path` query parameter"))?
             .to_string();
-        let (_, agent) = self.require_running_agent(id_or_name).await?;
+        let (c, agent) = self.require_running_agent(id_or_name).await?;
+        let stream_guard = ActiveStreamGuard::acquire(self, &c.id);
         let stat_b64 = self.stat_guest_path_header(&agent, &path).await?;
 
         let (duplex_client, mut duplex_server) = tokio::io::duplex(64 * 1024);
         let (tx, resp) = HttpResp::chunked_stream("application/x-tar");
 
         tokio::spawn(async move {
+            let _stream_guard = stream_guard;
             let _ = agent.get_archive(&path, duplex_client).await;
         });
 
@@ -3037,7 +3538,8 @@ impl OskitEngine {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| HttpError::bad_request("missing `path` query parameter"))?
             .to_string();
-        let (_, agent) = self.require_running_agent(id_or_name).await?;
+        let (c, agent) = self.require_running_agent(id_or_name).await?;
+        let _stream_guard = ActiveStreamGuard::acquire(self, &c.id);
 
         if let Some(rx) = req.body_stream.take() {
             let reader = StreamBodyReader::new(rx);
@@ -3122,6 +3624,7 @@ impl OskitEngine {
 
         let start_req: ApiExecStartRequest = req.json_body()?;
         let (c, agent) = self.require_running_agent(&session.container_id).await?;
+        let stream_guard = ActiveStreamGuard::acquire(self, &c.id);
 
         let tty = start_req.tty || session.req.tty.unwrap_or(false);
         let detach = start_req.detach;
@@ -3172,6 +3675,7 @@ impl OskitEngine {
         if detach {
             let sess_bg = Arc::clone(&session);
             tokio::spawn(async move {
+                let _stream_guard = stream_guard;
                 while handle.output_rx.recv().await.is_some() {}
                 let code = handle
                     .wait()
@@ -3191,6 +3695,7 @@ impl OskitEngine {
         let sess_hijack = Arc::clone(&session);
 
         Ok(HttpResp::hijack(tty, upgrade, move |io: PrefixedIo| async move {
+            let _stream_guard = stream_guard;
             let (mut rd, mut wr) = tokio::io::split(io);
             let stdin_tx = handle.stdin_tx.take();
 

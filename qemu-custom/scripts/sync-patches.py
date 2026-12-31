@@ -68,22 +68,33 @@ def list_commits(repo: Path, base_ref: str) -> list[tuple[str, str]]:
 
 
 def format_patch_content(repo: Path, sha: str, index: int, total: int) -> str:
-    # Deterministic patch output without volatile commit-hash header line or git version footer
+    # Deterministic patch output independent of local git configuration
+    # (core.abbrev, diff.stat*, diff.noprefix, format.numbered, etc.).
     out = git_output(
         repo,
         [
+            "-c",
+            "core.abbrev=40",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.renames=true",
+            "-c",
+            "format.numbered=false",
             "format-patch",
             "-1",
             sha,
             "--stdout",
             "--no-signature",
             "--zero-commit",
+            "--no-stat",
+            "--full-index",
             "--subject-prefix=PATCH",
             f"--start-number={index}",
         ],
     )
-    # Strip volatile AuthorDate line if desired? Keep standard format-patch header
-    # minus trailing whitespace variation.
     return out
 
 

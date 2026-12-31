@@ -5,12 +5,14 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use oskit_client::{BuildProgress, ErrorDetail};
 use oskit_image::{
-    CopySpec, ImageRef, Instruction, LocalImportRequest, PackOptions, PullOptions, RegistryClient,
-    ShellOrExec, apply_instruction_to_config, parse_oskitfile, plan_build,
+    CopySpec, DeltaImportRequest, ImageRecord, ImageRef, Instruction, LocalImportRequest,
+    PackOptions, PullOptions, RegistryClient, ShellOrExec, VmImageConfig,
+    apply_instruction_to_config, parse_oskitfile, plan_build,
 };
 use oskit_proto::{ArchiveCompression, ExecStartRequest};
 use oskit_store::{OverlayStrategy, clone_or_fallback, convert_qcow2_to_raw, unseal_writable};
@@ -30,6 +32,7 @@ pub struct BuildRequestParams {
     pub platform: Option<String>,
     pub build_args: HashMap<String, String>,
     pub no_cache: bool,
+    pub squash: bool,
 }
 
 pub async fn run_build_pipeline(
@@ -201,8 +204,8 @@ async fn execute_build_inner(
         let mut current_cfg = active_record.config.clone();
         let mut builder_vm: Option<RunningVm> = None;
         let mut wants_warmup = false;
-        let mut dirty_disk = false;
         let mut last_cache_key: Option<String> = None;
+        let squash_this_stage = params.squash && (stage_idx + 1 == total_stages);
 
         for (step_pos, step) in plan.steps.iter().enumerate() {
             send_stream_line(
@@ -222,10 +225,9 @@ async fn execute_build_inner(
                 continue;
             }
 
-            // Check build cache if no VM has modified the disk yet.
+            // Fast-forward zero-VM step cache hits across any number of prior cached RUN/COPY steps.
             if !params.no_cache
                 && builder_vm.is_none()
-                && !dirty_disk
                 && let Ok(Some(cached_id)) = engine.image_db.get_build_cache(&step.cache_key)
                 && let Ok(cached_rec) = engine.image_db.inspect(&cached_id)
             {
@@ -248,7 +250,7 @@ async fn execute_build_inner(
                 continue;
             }
 
-            // Ensure ephemeral builder VM is booted (`cache.no-flush=on`).
+            // Ensure ephemeral builder VM is booted (`cache.no-flush=on`) from `active_record`.
             if builder_vm.is_none() {
                 send_stream_line(tx, " ---> Booting ephemeral build VM ...").await;
                 let vm_id = format!("build-{}-{stage_idx}", &build_id[..12]);
@@ -296,7 +298,6 @@ async fn execute_build_inner(
                         let _ = vm.kill().await;
                         return Err(format!("COPY/ADD to `{dst_dir}` failed: {e}"));
                     }
-                    dirty_disk = true;
                 }
                 Instruction::Run(cmd_form) => {
                     let cmd_vec = match cmd_form {
@@ -360,7 +361,6 @@ async fn execute_build_inner(
                             exit.exit_code
                         ));
                     }
-                    dirty_disk = true;
                 }
                 other => {
                     apply_instruction_to_config(&mut current_cfg, other);
@@ -368,65 +368,200 @@ async fn execute_build_inner(
             }
             apply_instruction_to_config(&mut current_cfg, &step.instruction);
             last_cache_key = Some(step.cache_key.clone());
+
+            let has_more_steps = step_pos + 1 < plan.steps.len();
+            let more_vm_steps = plan.steps[step_pos + 1..].iter().any(|s| {
+                matches!(
+                    s.instruction,
+                    Instruction::Copy(_) | Instruction::Add(_) | Instruction::Run(_)
+                )
+            });
+
+            // Per-step incremental delta cache export (`sync_fs()` + `pause()` -> delta -> `unpause()`).
+            if !params.no_cache && has_more_steps && active_record.manifest.is_oskit_vm() {
+                if !more_vm_steps {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        agent.trim_fs(vec!["/".to_string()]),
+                    )
+                    .await;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), agent.sync_fs()).await;
+                if let Err(e) = vm.pause().await {
+                    let _ = vm.kill().await;
+                    return Err(format!("failed pausing build VM for step cache export: {e}"));
+                }
+                let inst_disk = match find_instance_disk_path(vm.instance_dir()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = vm.kill().await;
+                        return Err(e);
+                    }
+                };
+                let step_rec = match export_delta_step_image(
+                    &engine.image_db,
+                    &active_record.id,
+                    None,
+                    current_cfg.clone(),
+                    Some(inst_disk),
+                    active_record.boot_dir.clone(),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = vm.kill().await;
+                        return Err(e);
+                    }
+                };
+                let _ = engine.image_db.set_build_cache(&step.cache_key, &step_rec.id);
+                active_record = step_rec;
+
+                if more_vm_steps {
+                    if let Err(e) = vm.unpause().await {
+                        let _ = vm.kill().await;
+                        return Err(format!("failed resuming build VM after step cache export: {e}"));
+                    }
+                } else {
+                    let mut finished_vm = builder_vm.take().expect("builder_vm present");
+                    let _ = finished_vm.kill().await;
+                }
+            }
         }
 
-        // 3. Finalize stage image if modified (either disk changed or metadata config changed).
+        // 3. Finalize stage image if modified (either VM still holds unexported changes, `--squash` requested, or metadata config changed).
+        let stage_tag = select_stage_tag(params, stage_idx, total_stages, build_id)?;
         let stage_image_id = if let Some(mut vm) = builder_vm.take() {
             send_stream_line(tx, " ---> Trimming & syncing guest filesystem ...").await;
             if let Some(agent) = vm.agent() {
-                let _ = agent.trim_fs(vec!["/".to_string()]).await;
-                let _ = agent.sync_fs().await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    agent.trim_fs(vec!["/".to_string()]),
+                )
+                .await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), agent.sync_fs()).await;
             }
-            vm.pause()
-                .await
-                .map_err(|e| format!("failed pausing build VM for disk export: {e}"))?;
+            if let Err(e) = vm.pause().await {
+                let _ = vm.kill().await;
+                return Err(format!("failed pausing build VM for disk export: {e}"));
+            }
 
-            let staged_raw = work_dir.join(format!("stage-{stage_idx}.raw"));
             let inst_dir = vm.instance_dir().to_path_buf();
-            let export_res = export_instance_disk_to_raw(&inst_dir, &staged_raw).await;
-            // Use `vm.kill()` rather than `vm.stop()` because vCPUs are paused (`QMP stop`),
-            // so guest `oskit-agent` cannot service an `OP_SHUTDOWN` RPC.
-            let _ = vm.kill().await;
-            export_res?;
+            let imported = if squash_this_stage || !active_record.manifest.is_oskit_vm() {
+                let staged_raw = work_dir.join(format!("stage-{stage_idx}.raw"));
+                let export_res = export_instance_disk_to_raw(&inst_dir, &staged_raw).await;
+                let _ = vm.kill().await;
+                export_res?;
 
-            let stage_tag = select_stage_tag(params, stage_idx, total_stages, build_id)?;
-            let imported = engine
-                .image_db
-                .import_local_raw_image(LocalImportRequest {
-                    tag: stage_tag,
-                    config: plan.final_config.clone(),
-                    raw_path: staged_raw.clone(),
-                    boot_dir: active_record.boot_dir.clone(),
+                let db = engine.image_db.clone();
+                let cfg = plan.final_config.clone();
+                let boot_dir = active_record.boot_dir.clone();
+                let sr = staged_raw.clone();
+                let st = stage_tag.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    db.import_local_raw_image(LocalImportRequest {
+                        tag: st,
+                        config: cfg,
+                        raw_path: sr,
+                        boot_dir,
+                        pack_options: PackOptions::default(),
+                        seal_readonly: true,
+                    })
+                })
+                .await
+                .map_err(|e| format!("commit worker failed: {e}"))?
+                .map_err(|e| format!("failed committing squashed VM image: {e}"));
+                let _ = fs::remove_file(&staged_raw);
+                res?
+            } else {
+                let inst_disk = match find_instance_disk_path(&inst_dir) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = vm.kill().await;
+                        return Err(e);
+                    }
+                };
+                let export_res = export_delta_step_image(
+                    &engine.image_db,
+                    &active_record.id,
+                    Some(stage_tag.clone()),
+                    plan.final_config.clone(),
+                    Some(inst_disk),
+                    active_record.boot_dir.clone(),
+                )
+                .await;
+                let _ = vm.kill().await;
+                export_res?
+            };
+
+            if !params.no_cache
+                && let Some(ref ck) = last_cache_key
+            {
+                let _ = engine.image_db.set_build_cache(ck, &imported.id);
+            }
+            imported.id
+        } else if squash_this_stage {
+            let base_raw = engine
+                .resolve_image_base_raw(&active_record)
+                .map_err(|e| format!("missing base raw disk: {e}"))?;
+            let db = engine.image_db.clone();
+            let cfg = plan.final_config.clone();
+            let boot_dir = active_record.boot_dir.clone();
+            let st = stage_tag.clone();
+            let imported = tokio::task::spawn_blocking(move || {
+                db.import_local_raw_image(LocalImportRequest {
+                    tag: st,
+                    config: cfg,
+                    raw_path: base_raw,
+                    boot_dir,
                     pack_options: PackOptions::default(),
                     seal_readonly: true,
                 })
-                .map_err(|e| format!("failed committing built VM image: {e}"))?;
-            let _ = fs::remove_file(&staged_raw);
-            if let Some(ref ck) = last_cache_key {
+            })
+            .await
+            .map_err(|e| format!("squash worker failed: {e}"))?
+            .map_err(|e| format!("failed committing squashed VM image: {e}"))?;
+            if !params.no_cache
+                && let Some(ref ck) = last_cache_key
+            {
                 let _ = engine.image_db.set_build_cache(ck, &imported.id);
             }
             imported.id
         } else if current_cfg != active_record.config {
-            let base_raw = engine
-                .resolve_image_base_raw(&active_record)
-                .map_err(|e| format!("missing base raw disk: {e}"))?;
-            let stage_tag = select_stage_tag(params, stage_idx, total_stages, build_id)?;
-            let imported = engine
-                .image_db
-                .import_local_raw_image(LocalImportRequest {
-                    tag: stage_tag,
-                    config: plan.final_config.clone(),
-                    raw_path: base_raw,
-                    boot_dir: active_record.boot_dir.clone(),
-                    pack_options: PackOptions::default(),
-                    seal_readonly: true,
-                })
-                .map_err(|e| format!("failed saving metadata-updated image: {e}"))?;
-            if let Some(ref ck) = last_cache_key {
+            let imported = if active_record.manifest.is_oskit_vm() {
+                export_delta_step_image(
+                    &engine.image_db,
+                    &active_record.id,
+                    Some(stage_tag.clone()),
+                    plan.final_config.clone(),
+                    None,
+                    active_record.boot_dir.clone(),
+                )
+                .await?
+            } else {
+                let base_raw = engine
+                    .resolve_image_base_raw(&active_record)
+                    .map_err(|e| format!("missing base raw disk: {e}"))?;
+                engine
+                    .image_db
+                    .import_local_raw_image(LocalImportRequest {
+                        tag: stage_tag.clone(),
+                        config: plan.final_config.clone(),
+                        raw_path: base_raw,
+                        boot_dir: active_record.boot_dir.clone(),
+                        pack_options: PackOptions::default(),
+                        seal_readonly: true,
+                    })
+                    .map_err(|e| format!("failed saving metadata-updated image: {e}"))?
+            };
+            if !params.no_cache
+                && let Some(ref ck) = last_cache_key
+            {
                 let _ = engine.image_db.set_build_cache(ck, &imported.id);
             }
             imported.id
         } else {
+            let _ = engine.image_db.tag(&active_record.id, &stage_tag);
             active_record.id.clone()
         };
 
@@ -488,6 +623,47 @@ async fn execute_build_inner(
     .await;
     send_stream_line(tx, &format!("Successfully built {}", short_id(&final_image_id))).await;
     Ok(())
+}
+
+pub(crate) fn find_instance_disk_path(inst_dir: &Path) -> Result<PathBuf, String> {
+    let qcow2_candidate = inst_dir.join("instance.qcow2");
+    if qcow2_candidate.is_file() {
+        return Ok(qcow2_candidate);
+    }
+    let raw_candidate = inst_dir.join("instance.raw");
+    if raw_candidate.is_file() {
+        return Ok(raw_candidate);
+    }
+    Err(format!(
+        "no writable instance disk found in {}",
+        inst_dir.display()
+    ))
+}
+
+async fn export_delta_step_image(
+    image_db: &oskit_image::ImageDb,
+    parent_id: &str,
+    tag: Option<ImageRef>,
+    config: VmImageConfig,
+    modified_disk_path: Option<PathBuf>,
+    boot_dir: Option<PathBuf>,
+) -> Result<ImageRecord, String> {
+    let db = image_db.clone();
+    let pid = parent_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        db.import_delta_image(DeltaImportRequest {
+            parent_ref_or_id: pid,
+            tag,
+            config,
+            modified_disk_path,
+            boot_dir,
+            pack_options: PackOptions::default(),
+            seal_readonly: true,
+        })
+    })
+    .await
+    .map_err(|e| format!("delta export worker failed: {e}"))?
+    .map_err(|e| format!("failed exporting delta VM image: {e}"))
 }
 
 pub(crate) async fn export_instance_disk_to_raw(

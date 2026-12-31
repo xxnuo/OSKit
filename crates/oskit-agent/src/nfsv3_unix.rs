@@ -15,12 +15,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use oskit_proto::{
     DirEntryPlus, FileKind, FsyncReq, GetattrReq, LinkReq, LookupReq, MkdirReq, NodeTarget,
     Opcode, OpenReq, OpenResp, OpendirReq, OpendirResp, PathTarget, ReadReq, ReaddirPlusReq,
-    ReaddirPlusResp, ReadlinkReq, ReadlinkResp, ReleaseReq, ReleasedirReq, RenameReq, RmdirReq,
-    SetattrReq, StatAttr, StatFsInfo, StatfsReq, SymlinkReq, UnlinkReq, WriteHeader, WriteReq,
-    WriteResp, PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_RDONLY, PROTO_O_RDWR, PROTO_O_TRUNC,
-    SETATTR_ATIME, SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE,
+    ReaddirPlusResp, ReadlinkReq, ReadlinkResp, RenameReq, RmdirReq, SetattrReq, StatAttr,
+    StatFsInfo, StatfsReq, SymlinkReq, UnlinkReq, WriteHeader, WriteReq, WriteResp,
+    PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_RDONLY, PROTO_O_RDWR, PROTO_O_TRUNC, SETATTR_ATIME,
+    SETATTR_MODE, SETATTR_MTIME, SETATTR_SIZE,
 };
 
+use crate::batch_release::ReleaseBatcher;
 use crate::server::HostRpcClient;
 
 // ONC RPC v2 constants (RFC 5531)
@@ -551,16 +552,19 @@ struct NfsState {
     fsid: u64,
     read_only: bool,
     rpc: Arc<HostRpcClient>,
+    release_batcher: ReleaseBatcher,
     handles: Mutex<HandleTable>,
 }
 
 impl NfsState {
     fn new(vol_id: u32, read_only: bool, rpc: Arc<HostRpcClient>) -> Self {
+        let release_batcher = ReleaseBatcher::new(Arc::clone(&rpc));
         Self {
             vol_id,
             fsid: (vol_id as u64).saturating_add(1),
             read_only,
             rpc,
+            release_batcher,
             handles: Mutex::new(HandleTable::new()),
         }
     }
@@ -688,23 +692,12 @@ impl NfsState {
     }
 
     fn release_dir(&self, dh: u64) -> Result<(), u32> {
-        let req = ReleasedirReq {
-            vol_id: self.vol_id,
-            dh,
-        }
-        .encode();
-        let _ = self.rpc.call(Opcode::Releasedir, &req).map_err(errno_to_nfs3)?;
+        self.release_batcher.enqueue(self.vol_id, dh);
         Ok(())
     }
 
     fn release_file(&self, fh: u64) {
-        let req = ReleaseReq {
-            vol_id: self.vol_id,
-            fh,
-            flags: 0,
-        }
-        .encode();
-        let _ = self.rpc.call(Opcode::Release, &req);
+        self.release_batcher.enqueue(self.vol_id, fh);
     }
 
     fn dispatch_rpc(&self, msg: &[u8]) -> Option<Vec<u8>> {
@@ -1263,6 +1256,7 @@ impl NfsState {
             w.put_wcc_data(None, self.fsid);
             return Ok(());
         }
+        self.release_batcher.flush_sync();
         let dir_rel = match self.fh_path(dir_fh) {
             Ok(p) => p,
             Err(st) => {
@@ -1316,6 +1310,7 @@ impl NfsState {
             w.put_wcc_data(None, self.fsid);
             return Ok(());
         }
+        self.release_batcher.flush_sync();
         let from_dir = match self.fh_path(from_dir_fh) {
             Ok(p) => p,
             Err(st) => {
@@ -1583,6 +1578,7 @@ impl NfsState {
             w.put_wcc_data(None, self.fsid);
             return Ok(());
         }
+        self.release_batcher.flush_sync();
         let after = self.fh_path(fh).ok().and_then(|rel| self.getattr_rel(&rel).ok());
         w.put_u32(NFS3_OK);
         w.put_wcc_data(after.as_ref().map(|a| (a, fh)), self.fsid);
@@ -1638,6 +1634,7 @@ fn write_rpc_record(stream: &mut TcpStream, msg: &[u8]) -> io::Result<()> {
 pub struct NfsLoopbackServer {
     port: u16,
     stop: Arc<AtomicBool>,
+    state: Arc<NfsState>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -1647,6 +1644,7 @@ impl NfsLoopbackServer {
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(NfsState::new(vol_id, read_only, rpc));
+        let bg_state = Arc::clone(&state);
         let stop_bg = Arc::clone(&stop);
 
         let accept_thread = thread::Builder::new()
@@ -1659,7 +1657,7 @@ impl NfsLoopbackServer {
                                 break;
                             }
                             let _ = stream.set_nodelay(true);
-                            let st = Arc::clone(&state);
+                            let st = Arc::clone(&bg_state);
                             let conn_stop = Arc::clone(&stop_bg);
                             let _ = thread::Builder::new()
                                 .name("oskit-nfs-conn".into())
@@ -1686,6 +1684,7 @@ impl NfsLoopbackServer {
         Ok(Self {
             port,
             stop,
+            state,
             accept_thread: Some(accept_thread),
         })
     }
@@ -1703,6 +1702,7 @@ impl NfsLoopbackServer {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+        self.state.release_batcher.shutdown();
     }
 }
 

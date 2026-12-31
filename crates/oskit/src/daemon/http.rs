@@ -413,7 +413,7 @@ pub trait RequestHandler: Send + Sync + 'static {
 }
 
 fn is_streaming_upload_route(method: &str, path: &str) -> bool {
-    (method.eq_ignore_ascii_case("POST") && path == "/build")
+    (method.eq_ignore_ascii_case("POST") && (path == "/build" || path == "/images/load"))
         || (method.eq_ignore_ascii_case("PUT")
             && path.starts_with("/containers/")
             && path.ends_with("/archive"))

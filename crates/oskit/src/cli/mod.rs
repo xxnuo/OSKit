@@ -141,6 +141,20 @@ pub enum Commands {
     Build(BuildArgs),
     /// Create a new image from a VM/container's disk changes.
     Commit(CommitArgs),
+    /// Save one or more images to a tar archive (streamed to STDOUT by default).
+    Save {
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        #[arg(required = true)]
+        images: Vec<String>,
+    },
+    /// Load an image from a tar archive or STDIN.
+    Load {
+        #[arg(short = 'i', long = "input")]
+        input: Option<PathBuf>,
+        #[arg(short = 'q', long = "quiet")]
+        quiet: bool,
+    },
 
     // -----------------------------------------------------------------------
     // Volumes, Networks, System & Compose
@@ -210,6 +224,8 @@ pub enum Commands {
         #[arg(long = "memory-mib")]
         memory_mib: Option<u64>,
         #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
         force: bool,
     },
     /// Manage cached `SharedRam` CoW fast-boot snapshots.
@@ -260,6 +276,9 @@ pub struct RunArgs {
     pub workdir: Option<String>,
     #[arg(long)]
     pub network: Option<String>,
+    /// Override network backend driver (`bridge` userspace stack or Linux `tap-vhost`).
+    #[arg(long = "network-driver")]
+    pub network_driver: Option<String>,
     #[arg(long = "network-alias")]
     pub network_alias: Vec<String>,
     #[arg(long)]
@@ -268,6 +287,9 @@ pub struct RunArgs {
     pub hostname: Option<String>,
     #[arg(long)]
     pub platform: Option<String>,
+    /// Execution tier policy (`auto`, `1`, `2`, or `3`).
+    #[arg(long)]
+    pub tier: Option<String>,
     #[arg(short = 'l', long = "label")]
     pub label: Vec<String>,
     #[arg(long = "storage-opt")]
@@ -356,6 +378,9 @@ pub struct BuildArgs {
     pub build_args: Vec<String>,
     #[arg(long = "no-cache")]
     pub no_cache: bool,
+    /// Flatten all delta layers into a fresh chunked `base.raw` image.
+    #[arg(long)]
+    pub squash: bool,
     #[arg(default_value = ".")]
     pub context: PathBuf,
 }
@@ -366,6 +391,9 @@ pub struct CommitArgs {
     pub message: Option<String>,
     #[arg(short = 'c', long = "change")]
     pub changes: Vec<String>,
+    /// Flatten all delta layers into a fresh chunked `base.raw` image.
+    #[arg(long)]
+    pub squash: bool,
     pub container: String,
     pub repository: Option<String>,
 }
@@ -402,6 +430,12 @@ pub enum VolumeCommand {
     Prune {
         #[arg(short = 'f', long = "force")]
         force: bool,
+    },
+    /// Reclaim zeroed sparse blocks on a named block volume (triggers online guest FITRIM when mounted).
+    Reclaim {
+        name: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -612,17 +646,48 @@ pub enum ImageCommand {
         #[arg(long = "no-push-members")]
         no_push_members: bool,
     },
+    /// Save one or more images to a tar archive.
+    Save {
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        #[arg(required = true)]
+        images: Vec<String>,
+    },
+    /// Load an image from a tar archive or STDIN.
+    Load {
+        #[arg(short = 'i', long = "input")]
+        input: Option<PathBuf>,
+        #[arg(short = 'q', long = "quiet")]
+        quiet: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ManifestCommand {
+    /// Create or amend a locally staged multi-architecture OCI Image Index.
+    Create {
+        #[arg(short = 'a', long = "amend")]
+        amend: bool,
+        list_ref: String,
+        #[arg(required = true)]
+        images: Vec<String>,
+    },
+    /// Inspect a locally staged manifest list or remote OCI Image Index / Manifest JSON.
+    Inspect {
+        #[arg(long)]
+        insecure: bool,
+        #[arg(long)]
+        remote: bool,
+        reference: String,
+    },
     /// Push a multi-architecture OCI image index to a registry.
     Push {
         target: String,
-        #[arg(required = true)]
         images: Vec<String>,
         #[arg(long = "no-push-members")]
         no_push_members: bool,
+        #[arg(short = 'p', long = "purge")]
+        purge: bool,
     },
 }
 
@@ -630,6 +695,8 @@ pub enum ManifestCommand {
 pub enum RegistryCommand {
     #[command(subcommand)]
     Insecure(RegistryInsecureCommand),
+    #[command(subcommand)]
+    Mirror(RegistryMirrorCommand),
 }
 
 #[derive(Debug, Subcommand)]
@@ -641,6 +708,23 @@ pub enum RegistryInsecureCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum RegistryMirrorCommand {
+    Add {
+        upstream: String,
+        mirror: String,
+    },
+    Rm {
+        upstream: String,
+        mirror: Option<String>,
+    },
+    #[command(visible_alias = "list")]
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum StorageCommand {
     Status {
         #[arg(long)]
@@ -649,6 +733,8 @@ pub enum StorageCommand {
     Reclaim {
         #[arg(long)]
         volume: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -710,6 +796,12 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         }
         Commands::Build(args) => handlers::cmd_build(&paths, host_override, args).await,
         Commands::Commit(args) => handlers::cmd_commit(&paths, host_override, args).await,
+        Commands::Save { output, images } => {
+            handlers::cmd_save(&paths, host_override, &images, output.as_deref()).await
+        }
+        Commands::Load { input, quiet } => {
+            handlers::cmd_load(&paths, host_override, input.as_deref(), quiet).await
+        }
         Commands::Volume(sub) => ext_handlers::cmd_volume(&paths, host_override, sub).await,
         Commands::Network(sub) => ext_handlers::cmd_network(&paths, host_override, sub).await,
         Commands::Info { format } => {
@@ -734,9 +826,19 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
             image,
             cpus,
             memory_mib,
+            tier,
             force,
         } => {
-            ext_handlers::cmd_warmup(&paths, host_override, &image, cpus, memory_mib, force).await
+            ext_handlers::cmd_warmup(
+                &paths,
+                host_override,
+                &image,
+                cpus,
+                memory_mib,
+                tier.as_deref(),
+                force,
+            )
+            .await
         }
         Commands::Snapshot(sub) => ext_handlers::cmd_snapshot(&paths, host_override, sub).await,
         Commands::Image(sub) => ext_handlers::cmd_image(&paths, host_override, sub).await,
