@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xxnuo <alexcheery5@gmail.com>
+Date: Thu, 31 Dec 2026 20:01:07 +0800
+Subject: [PATCH] backends/meson: enable hostmem-file on Windows for CoW
+ SharedRam
+
+
+diff --git a/backends/meson.build b/backends/meson.build
+index 224e96753527b99817bc86b0f48b102776ba3587..b98cee81d19f880535201996ccac619082bd6bcb 100644
+--- a/backends/meson.build
++++ b/backends/meson.build
+@@ -13,10 +13,13 @@ if have_hmp
+   system_ss.add(files('cryptodev-hmp-cmds.c'))
+ endif
+ 
++if host_os != 'emscripten'
++  system_ss.add(files('hostmem-file.c'))
++endif
++
+ if host_os != 'windows'
+   system_ss.add(files('rng-random.c'))
+   if host_os != 'emscripten'
+-    system_ss.add(files('hostmem-file.c'))
+     system_ss.add([files('hostmem-shm.c'), rt])
+   endif
+ endif

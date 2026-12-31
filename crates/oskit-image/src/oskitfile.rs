@@ -1,6 +1,6 @@
 //! Declarative `OSKitfile` / `Dockerfile` parser and deterministic build planner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -103,10 +103,20 @@ pub fn parse_oskitfile_path(path: &Path) -> Result<OskitFile> {
 /// Parses an `OSKitfile` / `Dockerfile` string supporting comments, `\` continuations,
 /// `ARG` variable expansion, multi-stage `FROM`, `RESOURCES`, and `WARMUP SNAPSHOT`.
 pub fn parse_oskitfile(input: &str) -> Result<OskitFile> {
+    parse_oskitfile_with_args(input, &BTreeMap::new())
+}
+
+/// Parses an `OSKitfile` / `Dockerfile` string applying caller-supplied `--build-arg` overrides
+/// to global and stage `ARG` declarations.
+pub fn parse_oskitfile_with_args(
+    input: &str,
+    build_args: &BTreeMap<String, String>,
+) -> Result<OskitFile> {
     let logical_lines = collect_logical_lines(input);
     let mut global_args: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut stages: Vec<BuildStage> = Vec::new();
     let mut current_vars: BTreeMap<String, String> = BTreeMap::new();
+    let mut declared_vars: BTreeSet<String> = BTreeSet::new();
 
     for (line_no, raw_line) in logical_lines {
         let trimmed = raw_line.trim();
@@ -128,24 +138,30 @@ pub fn parse_oskitfile(input: &str) -> Result<OskitFile> {
                     base_image,
                     instructions: Vec::new(),
                 });
-                // Global ARGs remain visible to FROM; reset stage scope to global defaults.
+                // Global ARGs remain visible to FROM and stage scope (including `--build-arg` overrides).
                 current_vars = global_args
                     .iter()
                     .filter_map(|(k, v)| v.as_ref().map(|val| (k.clone(), val.clone())))
                     .collect();
+                declared_vars = global_args.keys().cloned().collect();
             }
             "ARG" => {
                 let (name, default) = parse_arg(line_no, rest, &current_vars)?;
+                let effective = build_args.get(&name).cloned().or_else(|| default.clone());
+                declared_vars.insert(name.clone());
                 if stages.is_empty() {
-                    if let Some(ref val) = default {
+                    if let Some(ref val) = effective {
                         current_vars.insert(name.clone(), val.clone());
                     }
-                    global_args.insert(name, default);
+                    global_args.insert(name, effective);
                 } else {
-                    if let Some(ref val) = default {
+                    let stage_val = effective.or_else(|| {
+                        global_args
+                            .get(&name)
+                            .and_then(|opt| opt.as_ref().cloned())
+                    });
+                    if let Some(ref val) = stage_val {
                         current_vars.insert(name.clone(), val.clone());
-                    } else if let Some(Some(gval)) = global_args.get(&name) {
-                        current_vars.insert(name.clone(), gval.clone());
                     }
                     stages
                         .last_mut()
@@ -174,12 +190,14 @@ pub fn parse_oskitfile(input: &str) -> Result<OskitFile> {
                         Instruction::Add(parse_copy_or_add(line_no, &expanded, false)?)
                     }
                     "RUN" => {
-                        let expanded = expand_vars(rest, &current_vars);
+                        let expanded =
+                            expand_vars_preserving_unknown(rest, &current_vars, &declared_vars);
                         Instruction::Run(parse_shell_or_exec(&expanded))
                     }
                     "ENV" => {
                         let pairs = parse_kv_pairs(line_no, rest, &current_vars)?;
                         for (k, v) in &pairs {
+                            declared_vars.insert(k.clone());
                             current_vars.insert(k.clone(), v.clone());
                         }
                         Instruction::Env(pairs)
@@ -929,5 +947,136 @@ fn eval_brace_var(expr: &str, vars: &BTreeMap<String, String>) -> String {
         }
     } else {
         vars.get(expr).cloned().unwrap_or_default()
+    }
+}
+
+/// Expands declared `ARG` / `ENV` references in `RUN` commands while leaving undeclared
+/// runtime shell variables (such as `$PATH`, `$HOME`, or loop variables) intact for `/bin/sh`.
+fn expand_vars_preserving_unknown(
+    input: &str,
+    vars: &BTreeMap<String, String>,
+    declared: &BTreeSet<String>,
+) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '$' {
+            out.push('\\');
+            out.push('$');
+            i += 2;
+            continue;
+        }
+        if chars[i] != '$' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let dollar_pos = i;
+        i += 1;
+        if i >= chars.len() {
+            out.push('$');
+            break;
+        }
+        if chars[i] == '{' {
+            i += 1;
+            let start = i;
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '{' {
+                    depth += 1;
+                } else if chars[i] == '}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            let expr: String = chars[start..i].iter().collect();
+            let closed = i < chars.len() && chars[i] == '}';
+            if closed {
+                i += 1;
+            }
+            let var_name = expr
+                .split_once(":-")
+                .or_else(|| expr.split_once(":+"))
+                .map(|(n, _)| n)
+                .unwrap_or(expr.as_str());
+            if closed && declared.contains(var_name) {
+                out.push_str(&eval_brace_var(&expr, vars));
+            } else {
+                for ch in &chars[dollar_pos..i] {
+                    out.push(*ch);
+                }
+            }
+        } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let name: String = chars[start..i].iter().collect();
+            if declared.contains(&name) {
+                if let Some(val) = vars.get(&name) {
+                    out.push_str(val);
+                }
+            } else {
+                for ch in &chars[dollar_pos..i] {
+                    out.push(*ch);
+                }
+            }
+        } else {
+            out.push('$');
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod build_arg_tests {
+    use super::*;
+
+    #[test]
+    fn build_args_override_global_and_stage_args_and_preserve_runtime_shell_vars() {
+        let recipe = r#"
+ARG BASE_IMAGE=oskit/linux-base:24.04
+ARG RUNNER_VERSION=2.323.0
+ARG RUNNER_ARCH=x64
+ARG RUNNER_SHA256=
+
+FROM ${BASE_IMAGE}
+LABEL io.oskit.runner.version="${RUNNER_VERSION}" io.oskit.runner.arch="${RUNNER_ARCH}"
+RUN export PATH="/usr/local/bin:$PATH" && /opt/bootstrap.sh --version "${RUNNER_VERSION}" --arch "${RUNNER_ARCH}" ${RUNNER_SHA256:+--sha256 ${RUNNER_SHA256}} && echo "$HOME"
+"#;
+        let mut args = BTreeMap::new();
+        args.insert("BASE_IMAGE".into(), "custom/base:v2".into());
+        args.insert("RUNNER_VERSION".into(), "2.339.1".into());
+        args.insert("RUNNER_ARCH".into(), "arm64".into());
+        args.insert("RUNNER_SHA256".into(), "deadbeef".into());
+
+        let parsed = parse_oskitfile_with_args(recipe, &args).unwrap();
+        assert_eq!(parsed.stages[0].base_image, "custom/base:v2");
+
+        let Instruction::Label(ref lbls) = parsed.stages[0].instructions[0] else {
+            panic!("expected LABEL");
+        };
+        assert_eq!(
+            lbls,
+            &vec![
+                ("io.oskit.runner.version".into(), "2.339.1".into()),
+                ("io.oskit.runner.arch".into(), "arm64".into()),
+            ]
+        );
+
+        let Instruction::Run(ShellOrExec::Shell(ref cmd)) = parsed.stages[0].instructions[1] else {
+            panic!("expected RUN shell");
+        };
+        assert!(cmd.contains(r#"export PATH="/usr/local/bin:$PATH""#), "cmd={cmd}");
+        assert!(cmd.contains(r#"--version "2.339.1""#), "cmd={cmd}");
+        assert!(cmd.contains(r#"--arch "arm64""#), "cmd={cmd}");
+        assert!(cmd.contains("--sha256 deadbeef"), "cmd={cmd}");
+        assert!(cmd.contains(r#"echo "$HOME""#), "cmd={cmd}");
     }
 }

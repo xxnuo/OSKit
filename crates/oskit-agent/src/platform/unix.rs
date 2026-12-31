@@ -1520,6 +1520,12 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
                 .iter()
                 .map(|d| format!("nameserver {d}\n"))
                 .collect();
+            if fs::symlink_metadata("/etc/resolv.conf")
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file("/etc/resolv.conf");
+            }
             if let Err(e) = fs::write("/etc/resolv.conf", content) {
                 warnings.push(format!("write /etc/resolv.conf failed: {e}"));
                 ok = false;
@@ -1543,8 +1549,7 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
         if let Some(ref mac) = net.mac {
             if run_cmd("ifconfig", &[&iface, "lladdr", mac]).is_err() {
                 if let Err(e) = run_cmd("ifconfig", &[&iface, "ether", mac]) {
-                    warnings.push(e);
-                    ok = false;
+                    warnings.push(format!("runtime MAC update unsupported on {iface}: {e}"));
                 }
             }
         }
@@ -1561,6 +1566,7 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
                 warnings.push(format!("failed setting MTU ({mtu}/4096/1500) on {iface}"));
             }
         }
+        let mut applied_ip_mask: Option<(String, String)> = None;
         if let Some(ref ip_cidr) = net.ip_cidr {
             match cidr_to_ip_and_netmask(ip_cidr) {
                 Ok((ip, mask)) => {
@@ -1569,6 +1575,8 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
                     {
                         warnings.push(e);
                         ok = false;
+                    } else {
+                        applied_ip_mask = Some((ip, mask));
                     }
                 }
                 Err(e) => {
@@ -1593,6 +1601,12 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
                 .iter()
                 .map(|d| format!("nameserver {d}\n"))
                 .collect();
+            if fs::symlink_metadata("/etc/resolv.conf")
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file("/etc/resolv.conf");
+            }
             if let Err(e) = fs::write("/etc/resolv.conf", content) {
                 warnings.push(format!("write /etc/resolv.conf failed: {e}"));
                 ok = false;
@@ -1606,6 +1620,16 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
                 }
                 let _ = run_cmd("networksetup", &args);
             }
+        }
+        macos_sync_scutil_network(
+            &iface,
+            applied_ip_mask.as_ref().map(|(ip, _)| ip.as_str()),
+            applied_ip_mask.as_ref().map(|(_, mask)| mask.as_str()),
+            net.gateway.as_deref(),
+            &net.dns,
+        );
+        if net.gateway.as_deref() == Some("10.88.0.1") {
+            ensure_host_oskit_internal_in_etc_hosts("10.88.0.2");
         }
         ok
     }
@@ -1667,6 +1691,110 @@ fn wait_macos_diskarbitration_ready(timeout: std::time::Duration) {
             break;
         }
         thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_host_oskit_internal_in_etc_hosts(host_alias_ip: &str) {
+    let existing = fs::read_to_string("/etc/hosts").unwrap_or_default();
+    if existing.contains("host.oskit.internal") {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&format!("{host_alias_ip}\thost.oskit.internal\n"));
+    let _ = fs::write("/etc/hosts", updated);
+}
+
+#[cfg(target_os = "macos")]
+fn macos_primary_scutil_service_id() -> String {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    if let Ok(mut child) = Command::new("/usr/sbin/scutil")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"list Setup:/Network/Service/[^/]+/IPv4\nquit\n");
+        }
+        if let Ok(out) = child.wait_with_output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(idx) = line.find("Setup:/Network/Service/") {
+                    let rest = &line[idx + "Setup:/Network/Service/".len()..];
+                    if let Some((svc, _)) = rest.split_once('/')
+                        && !svc.trim().is_empty()
+                    {
+                        return svc.trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+    "oskit-primary".to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_sync_scutil_network(
+    iface: &str,
+    ip: Option<&str>,
+    mask: Option<&str>,
+    gateway: Option<&str>,
+    dns: &[String],
+) {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    if ip.is_none() && gateway.is_none() && dns.is_empty() {
+        return;
+    }
+    let svc_id = macos_primary_scutil_service_id();
+    let mut script = String::with_capacity(512);
+    script.push_str("d.init\n");
+    script.push_str(&format!("d.add PrimaryInterface {iface}\n"));
+    script.push_str(&format!("d.add PrimaryService {svc_id}\n"));
+    if let Some(gw) = gateway {
+        script.push_str(&format!("d.add Router {gw}\n"));
+    }
+    script.push_str("set State:/Network/Global/IPv4\n");
+
+    if let Some(addr) = ip {
+        script.push_str("d.init\n");
+        script.push_str(&format!("d.add Addresses * {addr}\n"));
+        script.push_str(&format!("d.add InterfaceName {iface}\n"));
+        if let Some(m) = mask {
+            script.push_str(&format!("d.add SubnetMasks * {m}\n"));
+        }
+        if let Some(gw) = gateway {
+            script.push_str(&format!("d.add Router {gw}\n"));
+        }
+        script.push_str(&format!("set State:/Network/Service/{svc_id}/IPv4\n"));
+    }
+
+    if !dns.is_empty() {
+        let joined = dns.join(" ");
+        script.push_str("d.init\n");
+        script.push_str(&format!("d.add ServerAddresses * {joined}\n"));
+        script.push_str(&format!("set State:/Network/Service/{svc_id}/DNS\n"));
+        script.push_str("set State:/Network/Global/DNS\n");
+    }
+    script.push_str("quit\n");
+
+    if let Ok(mut child) = Command::new("/usr/sbin/scutil")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(script.as_bytes());
+        }
+        let _ = child.wait();
     }
 }
 
@@ -2060,6 +2188,39 @@ fn macos_disk_is_blank(dev: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_ensure_synthetic_root_dir(target: &str) {
+    let Some(stripped) = target.strip_prefix('/') else {
+        return;
+    };
+    let top = stripped.split('/').next().unwrap_or("").trim();
+    if top.is_empty() || !Path::new("/System/Volumes/Data").is_dir() {
+        return;
+    }
+    let root_entry = format!("/{top}");
+    if Path::new(&root_entry).exists() || fs::symlink_metadata(&root_entry).is_ok() {
+        return;
+    }
+    let data_dir = format!("/System/Volumes/Data/{top}");
+    let _ = fs::create_dir_all(&data_dir);
+    let existing = fs::read_to_string("/etc/synthetic.conf").unwrap_or_default();
+    let already_listed = existing
+        .lines()
+        .any(|line| line.split('\t').next().map(str::trim) == Some(top));
+    if !already_listed {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&format!("{top}\tSystem/Volumes/Data/{top}\n"));
+        let _ = fs::write("/etc/synthetic.conf", updated);
+    }
+    let apfs_util = "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util";
+    if Path::new(apfs_util).exists() {
+        let _ = Command::new(apfs_util).arg("-t").output();
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn macos_reprobe_raw_disk(whole_disk: &str, read_only: bool) {
     let Some(raw) = macos_raw_disk_path(whole_disk) else {
         return;
@@ -2426,6 +2587,7 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
             })
             .ok_or_else(|| "could not resolve macOS block device".to_string())?;
         macos_reprobe_raw_disk(&dev, spec.read_only);
+        macos_ensure_synthetic_root_dir(&spec.target);
         fs::create_dir_all(&spec.target)
             .map_err(|e| format!("mkdir {} failed: {e}", spec.target))?;
 

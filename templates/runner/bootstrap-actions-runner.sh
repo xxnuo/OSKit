@@ -315,6 +315,16 @@ chown "\${RUNNER_USER}:\${RUNNER_USER}" "\$JIT_FILE"
 printf '%s' "\$JIT_CONFIG" > "\$JIT_FILE"
 unset JIT_CONFIG RUNNERKIT_JIT_CONFIG
 
+RUNNER_HOME="\$(getent passwd "\$RUNNER_USER" 2>/dev/null | cut -d: -f6 || true)"
+if [[ -z "\$RUNNER_HOME" || "\$RUNNER_HOME" == "/root" ]]; then
+    RUNNER_HOME="/home/\${RUNNER_USER}"
+fi
+mkdir -p "\$RUNNER_HOME" 2>/dev/null || true
+chown "\${RUNNER_USER}:\${RUNNER_USER}" "\$RUNNER_HOME" 2>/dev/null || true
+export HOME="\$RUNNER_HOME"
+export USER="\$RUNNER_USER"
+export LOGNAME="\$RUNNER_USER"
+
 RUN_SCRIPT='
 set -euo pipefail
 install_dir="\$1"

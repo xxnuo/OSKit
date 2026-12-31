@@ -5,3 +5,4 @@ windows/0004-mem-win32-support-cow-file-backed-ram-mapping-for-memory-backend.pa
 common/0005-util-thread-pool-prewarm-aio-workers-and-set-macos-p-core-qos.patch
 common/0006-vmapple-rootstock-port-headless-vmapple-rootstock-accel-ascendin.patch
 common/0007-virtio-rootstock-whpx-add-oskit-vsock-pci-sharedram-multi-restor.patch
+common/0008-backends-meson-enable-hostmem-file-on-windows-for-cow-sharedram.patch

@@ -249,6 +249,7 @@ impl VmManagerConfig {
 #[derive(Debug, Clone)]
 pub struct VmManager {
     host: HostPlatform,
+    has_host_override: bool,
     instances_dir: PathBuf,
     runtime: QemuRuntimePaths,
     root_disk_mgr: RootDiskManager,
@@ -257,6 +258,7 @@ pub struct VmManager {
 
 impl VmManager {
     pub fn new(config: VmManagerConfig) -> VmmResult<Self> {
+        let has_host_override = config.host_override.is_some();
         let host = match config.host_override {
             Some(h) => h,
             None => HostPlatform::current()?,
@@ -264,8 +266,9 @@ impl VmManager {
         let instances_dir = config.state_root.join("instances");
         fs::create_dir_all(&instances_dir)
             .map_err(|e| VmmError::io_path(&instances_dir, e))?;
-        let canon_root =
-            fs::canonicalize(&config.state_root).unwrap_or_else(|_| config.state_root.clone());
+        let canon_root = crate::qmp::strip_win32_verbatim_prefix(
+            fs::canonicalize(&config.state_root).unwrap_or_else(|_| config.state_root.clone()),
+        );
         let instances_dir = canon_root.join("instances");
         let snapshots_dir = canon_root.join("snapshots");
         let work_dir = canon_root.join("work");
@@ -278,6 +281,7 @@ impl VmManager {
 
         Ok(Self {
             host,
+            has_host_override,
             instances_dir,
             runtime,
             root_disk_mgr,
@@ -386,6 +390,42 @@ impl VmManager {
                 return Ok(fb);
             }
             return Err(VmmError::InvalidConfig(reason));
+        }
+        if !self.has_host_override && spec.tier_policy == TierPolicy::Auto && plan.backend.is_native()
+        {
+            let caps = probe_host_capabilities();
+            let native_unavailable_reason = match plan.backend {
+                crate::platform::AccelBackend::Kvm if !caps.kvm_available => {
+                    Some("Linux /dev/kvm hardware hypervisor unavailable on this host")
+                }
+                crate::platform::AccelBackend::Whpx { .. } if !caps.whpx_available => {
+                    Some("Windows Hypervisor Platform (WHPX) unavailable or disabled on this host")
+                }
+                crate::platform::AccelBackend::Hvf if !caps.hvf_available => {
+                    Some("macOS Hypervisor.framework (HVF) unavailable on this host")
+                }
+                crate::platform::AccelBackend::AppleVz if !caps.apple_vz_available => {
+                    Some("macOS Virtualization.framework (AppleVz) unavailable on this host")
+                }
+                _ => None,
+            };
+            if let Some(reason) = native_unavailable_reason {
+                warn!(
+                    vm_id = %spec.vm_id,
+                    guest = %spec.guest,
+                    reason,
+                    "native hardware hypervisor unavailable under Auto policy; falling back to Tier 3 software MTTCG"
+                );
+                let mut fb = AccelPlan::resolve_with_tier(
+                    self.host,
+                    spec.guest,
+                    spec.macos_arm64_policy,
+                    TierPolicy::Tier3,
+                    true,
+                )?;
+                fb.fallback_note = Some(reason.to_string());
+                return Ok(fb);
+            }
         }
         Ok(plan)
     }

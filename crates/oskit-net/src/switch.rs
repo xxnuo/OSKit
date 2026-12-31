@@ -140,6 +140,7 @@ struct PortTable {
     ports: HashMap<PortId, mpsc::Sender<Bytes>>,
     mac_to_port: HashMap<[u8; 6], PortId>,
     port_to_mac: HashMap<PortId, [u8; 6]>,
+    ip_to_port: HashMap<Ipv4Addr, PortId>,
     vm_to_port: HashMap<String, (PortId, [u8; 6], Ipv4Addr)>,
 }
 
@@ -149,6 +150,7 @@ impl PortTable {
             ports: HashMap::new(),
             mac_to_port: HashMap::new(),
             port_to_mac: HashMap::new(),
+            ip_to_port: HashMap::new(),
             vm_to_port: HashMap::new(),
         }
     }
@@ -359,6 +361,7 @@ impl VirtualNetwork {
             table.ports.insert(port_id, tx);
             table.mac_to_port.insert(cfg.mac, port_id);
             table.port_to_mac.insert(port_id, cfg.mac);
+            table.ip_to_port.insert(ip, port_id);
             table.vm_to_port.insert(cfg.vm_id.clone(), (port_id, cfg.mac, ip));
         }
 
@@ -427,9 +430,17 @@ impl VirtualNetwork {
             let mut table = self.ports.write().expect("PortTable lock poisoned");
             if let Some((port_id, mac, ip)) = table.vm_to_port.remove(vm_id) {
                 table.ports.remove(&port_id);
-                table.port_to_mac.remove(&port_id);
+                let learned_mac = table.port_to_mac.remove(&port_id);
                 if table.mac_to_port.get(&mac) == Some(&port_id) {
                     table.mac_to_port.remove(&mac);
+                }
+                if let Some(lm) = learned_mac {
+                    if table.mac_to_port.get(&lm) == Some(&port_id) {
+                        table.mac_to_port.remove(&lm);
+                    }
+                }
+                if table.ip_to_port.get(&ip) == Some(&port_id) {
+                    table.ip_to_port.remove(&ip);
                 }
                 Some((mac, ip))
             } else {
@@ -462,7 +473,7 @@ impl VirtualNetwork {
             table.mac_to_port.insert(src_mac, src_port);
             table.port_to_mac.insert(src_port, src_mac);
             drop(table);
-            self.learn_ip_mac(&frame, src_mac);
+            self.learn_ip_mac(src_port, &frame, src_mac);
         }
 
         // Unicast directly to gateway MAC bypasses peer VM ports.
@@ -490,12 +501,12 @@ impl VirtualNetwork {
         }
 
         // Known unicast peer VM: zero-copy L2 bypass directly to peer channel!
+        let dst_ip = Self::extract_target_ipv4(&frame);
         let peer_target = {
             let table = self.ports.read().expect("PortTable lock poisoned");
-            table
-                .mac_to_port
-                .get(&dst_mac)
-                .copied()
+            dst_ip
+                .and_then(|ip| table.ip_to_port.get(&ip).copied())
+                .or_else(|| table.mac_to_port.get(&dst_mac).copied())
                 .filter(|&pid| pid != src_port)
                 .and_then(|pid| table.ports.get(&pid).cloned())
         };
@@ -520,7 +531,7 @@ impl VirtualNetwork {
         let _ = self.gateway.frame_in_tx.send(frame).await;
     }
 
-    async fn dispatch_from_gateway(&self, frame: Bytes) {
+    async fn dispatch_from_gateway(&self, mut frame: Bytes) {
         let Some(dst_mac) = eth_dst_mac(&frame) else {
             return;
         };
@@ -534,19 +545,49 @@ impl VirtualNetwork {
             }
             return;
         }
+        let dst_ip = Self::extract_target_ipv4(&frame);
         let target = {
             let table = self.ports.read().expect("PortTable lock poisoned");
-            table
-                .mac_to_port
-                .get(&dst_mac)
-                .and_then(|pid| table.ports.get(pid).cloned())
+            let pid = dst_ip
+                .and_then(|ip| table.ip_to_port.get(&ip).copied())
+                .or_else(|| table.mac_to_port.get(&dst_mac).copied());
+            pid.and_then(|p| {
+                let actual_mac = table.port_to_mac.get(&p).copied();
+                table.ports.get(&p).cloned().map(|tx| (tx, actual_mac))
+            })
         };
-        if let Some(tx) = target {
+        if let Some((tx, actual_mac)) = target {
+            if let Some(mac) = actual_mac {
+                if mac != dst_mac && frame.len() >= 6 {
+                    let mut buf = Vec::from(frame.as_ref());
+                    buf[0..6].copy_from_slice(&mac);
+                    frame = Bytes::from(buf);
+                }
+            }
             let _ = tx.send(frame).await;
         }
     }
 
-    fn learn_ip_mac(&self, frame: &[u8], src_mac: [u8; 6]) {
+    fn extract_target_ipv4(frame: &[u8]) -> Option<Ipv4Addr> {
+        let (et, l3) = eth_type_and_offset(frame)?;
+        match et {
+            ETH_P_IPV4 if frame.len() >= l3 + 20 => Some(Ipv4Addr::new(
+                frame[l3 + 16],
+                frame[l3 + 17],
+                frame[l3 + 18],
+                frame[l3 + 19],
+            )),
+            ETH_P_ARP if frame.len() >= l3 + 28 => Some(Ipv4Addr::new(
+                frame[l3 + 24],
+                frame[l3 + 25],
+                frame[l3 + 26],
+                frame[l3 + 27],
+            )),
+            _ => None,
+        }
+    }
+
+    fn learn_ip_mac(&self, src_port: PortId, frame: &[u8], src_mac: [u8; 6]) {
         let Some((et, l3)) = eth_type_and_offset(frame) else {
             return;
         };
@@ -563,7 +604,10 @@ impl VirtualNetwork {
             return;
         }
         if let Ok(mut map) = self.directory.ip_to_mac.write() {
-            map.entry(ip).or_insert(src_mac);
+            map.insert(ip, src_mac);
+        }
+        if let Ok(mut table) = self.ports.write() {
+            table.ip_to_port.insert(ip, src_port);
         }
     }
 

@@ -12,9 +12,10 @@ use oskit_client::{BuildProgress, ErrorDetail};
 use oskit_image::{
     CopySpec, DeltaImportRequest, ImageRecord, ImageRef, Instruction, LocalImportRequest,
     PackOptions, PullOptions, RegistryClient, ShellOrExec, VmImageConfig,
-    apply_instruction_to_config, parse_oskitfile, plan_build,
+    apply_instruction_to_config, parse_oskitfile_with_args, plan_build,
 };
-use oskit_proto::{ArchiveCompression, ExecStartRequest};
+use oskit_net::{StreamServerHandle, VirtualNetwork, VmEndpointConfig};
+use oskit_proto::{ArchiveCompression, ExecStartRequest, NetConfig};
 use oskit_store::{OverlayStrategy, clone_or_fallback, convert_qcow2_to_raw, unseal_writable};
 use oskit_vmm::{ExecOutput, RunningVm};
 use serde_json::json;
@@ -25,6 +26,81 @@ use uuid::Uuid;
 use crate::api_types::WarmupRequest;
 use crate::daemon::engine::OskitEngine;
 use crate::daemon::http::StreamBodyReader;
+
+struct BuildVmSession {
+    vm: RunningVm,
+    ephemeral: bool,
+    stream_handle: Option<StreamServerHandle>,
+    attached_net: Option<(Arc<VirtualNetwork>, String)>,
+}
+
+impl BuildVmSession {
+    async fn prepare_for_disk_export(&mut self, is_darwin: bool) -> Result<(), String> {
+        if let Some(agent) = self.vm.agent().cloned() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                agent.trim_fs(vec!["/".to_string()]),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), agent.sync_fs()).await;
+            if is_darwin {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    run_guest_quiet(
+                        &agent,
+                        &[
+                            "/bin/sh",
+                            "-c",
+                            "sync; nohup /sbin/shutdown -h now >/dev/null 2>&1 </dev/null &",
+                        ],
+                    ),
+                )
+                .await;
+            }
+        }
+        if is_darwin {
+            self.vm
+                .stop(Duration::from_secs(40))
+                .await
+                .map_err(|e| format!("failed shutting down macOS build VM cleanly for APFS commit: {e}"))
+        } else {
+            self.vm
+                .pause()
+                .await
+                .map_err(|e| format!("failed pausing build VM for disk export: {e}"))
+        }
+    }
+
+    async fn kill(&mut self) {
+        let inst_dir = self.vm.instance_dir().to_path_buf();
+        let _ = self.vm.kill().await;
+        if let Some(h) = self.stream_handle.take() {
+            h.shutdown().await;
+        }
+        if let Some((vnet, vm_id)) = self.attached_net.take() {
+            vnet.detach_vm(&vm_id).await;
+        }
+        if !self.ephemeral && inst_dir.exists() {
+            if let Ok(disk) = find_instance_disk_path(&inst_dir) {
+                let _ = unseal_writable(&disk);
+            }
+            let _ = fs::remove_dir_all(&inst_dir);
+        }
+    }
+}
+
+impl std::ops::Deref for BuildVmSession {
+    type Target = RunningVm;
+    fn deref(&self) -> &Self::Target {
+        &self.vm
+    }
+}
+
+impl std::ops::DerefMut for BuildVmSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.vm
+    }
+}
 
 pub struct BuildRequestParams {
     pub dockerfile: Option<String>,
@@ -126,14 +202,14 @@ async fn execute_build_inner(
     let df_text = fs::read_to_string(&df_path)
         .map_err(|e| format!("cannot read `{df_rel}` in build context: {e}"))?;
 
-    let oskitfile =
-        parse_oskitfile(&df_text).map_err(|e| format!("failed parsing `{df_rel}`: {e}"))?;
-
     let sorted_args: BTreeMap<String, String> = params
         .build_args
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+
+    let oskitfile = parse_oskitfile_with_args(&df_text, &sorted_args)
+        .map_err(|e| format!("failed parsing `{df_rel}`: {e}"))?;
 
     // Track completed stages (`stage_name_or_index -> image_id`) for multi-stage builds.
     let mut stage_outputs: HashMap<String, String> = HashMap::new();
@@ -202,7 +278,7 @@ async fn execute_build_inner(
 
         let mut active_record = base_record;
         let mut current_cfg = active_record.config.clone();
-        let mut builder_vm: Option<RunningVm> = None;
+        let mut builder_vm: Option<BuildVmSession> = None;
         let mut wants_warmup = false;
         let mut last_cache_key: Option<String> = None;
         let squash_this_stage = params.squash && (stage_idx + 1 == total_stages);
@@ -250,10 +326,14 @@ async fn execute_build_inner(
                 continue;
             }
 
-            // Ensure ephemeral builder VM is booted (`cache.no-flush=on`) from `active_record`.
+            // Ensure ephemeral builder VM is booted (`cache.no-flush=on`) from `active_record`
+            // and attached to the default `bridge` network so `RUN` commands have full DNS/NAT
+            // and `host.oskit.internal` connectivity.
             if builder_vm.is_none() {
                 send_stream_line(tx, " ---> Booting ephemeral build VM ...").await;
                 let vm_id = format!("build-{}-{stage_idx}", &build_id[..12]);
+                let is_darwin_guest = current_cfg.os.eq_ignore_ascii_case("darwin");
+                let vm_ephemeral = !is_darwin_guest;
                 let mut spec = engine
                     .build_vm_spec_for_image(
                         &vm_id,
@@ -261,16 +341,106 @@ async fn execute_build_inner(
                         current_cfg.defaults.cpus,
                         current_cfg.defaults.memory_mib,
                         Some(current_cfg.defaults.disk_gb.saturating_mul(1024 * 1024 * 1024)),
-                        true,
+                        vm_ephemeral,
                     )
                     .map_err(|e| format!("failed preparing build VM spec: {e}"))?;
                 spec.overlay_strategy = OverlayStrategy::Auto;
-                let vm = engine
-                    .vm_mgr
-                    .boot_warm(spec)
-                    .await
-                    .map_err(|e| format!("failed booting build VM: {e}"))?;
-                builder_vm = Some(vm);
+
+                let mut stream_handle: Option<StreamServerHandle> = None;
+                let mut attached_net: Option<(Arc<VirtualNetwork>, String)> = None;
+                if let Some(vnet) = engine.net_mgr.get_network("bridge") {
+                    let b = hex::decode(&build_id[..build_id.len().min(6)])
+                        .unwrap_or_else(|_| vec![1, 2, 3]);
+                    let mac = [
+                        0x02,
+                        0x4F,
+                        0x42,
+                        b.first().copied().unwrap_or(1),
+                        b.get(1).copied().unwrap_or(2),
+                        b.get(2).copied().unwrap_or(3).wrapping_add(stage_idx as u8),
+                    ];
+                    if let Ok(vm_att) = vnet.attach_vm(VmEndpointConfig {
+                        vm_id: vm_id.clone(),
+                        name: vm_id.clone(),
+                        mac,
+                        ip: None,
+                        aliases: Vec::new(),
+                    }) {
+                        let target_is_linux = current_cfg.os.eq_ignore_ascii_case("linux");
+                        let ip = vm_att.ip();
+                        let prefix_len = vm_att.subnet().prefix_len();
+                        let gw = vm_att.gateway_ip();
+                        let mac_str = format!(
+                            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                        );
+
+                        let inst_dir = engine.vm_mgr.instances_dir().join(&vm_id);
+                        let _ = fs::create_dir_all(&inst_dir);
+                        let mut bound_backend = None;
+                        #[cfg(unix)]
+                        {
+                            let direct_sock = inst_dir.join("net0.sock");
+                            let sock = if direct_sock.as_os_str().len() < 95 {
+                                direct_sock
+                            } else {
+                                engine
+                                    .paths
+                                    .run_dir()
+                                    .join(format!("b{}-{stage_idx}.s", &build_id[..8]))
+                            };
+                            if sock.as_os_str().len() < 95
+                                && let Ok((backend, handle)) = vm_att.serve_unix_stream(&sock)
+                            {
+                                stream_handle = Some(handle);
+                                bound_backend = Some(backend);
+                            }
+                        }
+                        if bound_backend.is_none()
+                            && let Ok((backend, handle)) = vm_att.serve_tcp_stream(0).await
+                        {
+                            stream_handle = Some(handle);
+                            bound_backend = Some(backend);
+                        }
+                        if let Some(backend) = bound_backend {
+                            spec.networks.push(backend);
+                            spec.guest_net_config = Some(NetConfig {
+                                iface: target_is_linux.then(|| "eth0".to_string()),
+                                mac: Some(mac_str),
+                                ip_cidr: Some(format!("{ip}/{prefix_len}")),
+                                gateway: Some(gw.to_string()),
+                                dns: vec![gw.to_string()],
+                                mtu: Some(vm_att.mtu() as u32),
+                            });
+                            attached_net = Some((vnet, vm_id.clone()));
+                        } else {
+                            vnet.detach_vm(&vm_id).await;
+                        }
+                    }
+                }
+
+                // Always cold-boot image builder VMs (`boot_cold`) rather than restoring a warm
+                // RAM snapshot whose in-memory filesystem driver state (`vmstate.bin`) diverged
+                // from `base.raw` during `warmup`, ensuring exported disk layers have 100%
+                // consistent on-disk filesystem metadata (critical for macOS APFS + Ambrosia).
+                let vm = match engine.vm_mgr.boot_cold(spec).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(h) = stream_handle.take() {
+                            h.shutdown().await;
+                        }
+                        if let Some((vnet, vid)) = attached_net.take() {
+                            vnet.detach_vm(&vid).await;
+                        }
+                        return Err(format!("failed booting build VM: {e}"));
+                    }
+                };
+                builder_vm = Some(BuildVmSession {
+                    vm,
+                    ephemeral: vm_ephemeral,
+                    stream_handle,
+                    attached_net,
+                });
             }
 
             let vm = builder_vm.as_mut().expect("builder_vm initialized");
@@ -378,18 +548,30 @@ async fn execute_build_inner(
             });
 
             // Per-step incremental delta cache export (`sync_fs()` + `pause()` -> delta -> `unpause()`).
-            if !params.no_cache && has_more_steps && active_record.manifest.is_oskit_vm() {
-                if !more_vm_steps {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        agent.trim_fs(vec!["/".to_string()]),
-                    )
-                    .await;
-                }
-                let _ = tokio::time::timeout(Duration::from_secs(5), agent.sync_fs()).await;
-                if let Err(e) = vm.pause().await {
-                    let _ = vm.kill().await;
-                    return Err(format!("failed pausing build VM for step cache export: {e}"));
+            let is_darwin_stage = current_cfg.os.eq_ignore_ascii_case("darwin");
+            if !params.no_cache
+                && has_more_steps
+                && active_record.manifest.is_oskit_vm()
+                && (!is_darwin_stage || !more_vm_steps)
+            {
+                if is_darwin_stage {
+                    if let Err(e) = vm.prepare_for_disk_export(true).await {
+                        let _ = vm.kill().await;
+                        return Err(e);
+                    }
+                } else {
+                    if !more_vm_steps {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            agent.trim_fs(vec!["/".to_string()]),
+                        )
+                        .await;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(5), agent.sync_fs()).await;
+                    if let Err(e) = vm.pause().await {
+                        let _ = vm.kill().await;
+                        return Err(format!("failed pausing build VM for step cache export: {e}"));
+                    }
                 }
                 let inst_disk = match find_instance_disk_path(vm.instance_dir()) {
                     Ok(p) => p,
@@ -432,18 +614,11 @@ async fn execute_build_inner(
         // 3. Finalize stage image if modified (either VM still holds unexported changes, `--squash` requested, or metadata config changed).
         let stage_tag = select_stage_tag(params, stage_idx, total_stages, build_id)?;
         let stage_image_id = if let Some(mut vm) = builder_vm.take() {
+            let is_darwin_stage = plan.final_config.os.eq_ignore_ascii_case("darwin");
             send_stream_line(tx, " ---> Trimming & syncing guest filesystem ...").await;
-            if let Some(agent) = vm.agent() {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    agent.trim_fs(vec!["/".to_string()]),
-                )
-                .await;
-                let _ = tokio::time::timeout(Duration::from_secs(5), agent.sync_fs()).await;
-            }
-            if let Err(e) = vm.pause().await {
+            if let Err(e) = vm.prepare_for_disk_export(is_darwin_stage).await {
                 let _ = vm.kill().await;
-                return Err(format!("failed pausing build VM for disk export: {e}"));
+                return Err(e);
             }
 
             let inst_dir = vm.instance_dir().to_path_buf();

@@ -113,7 +113,7 @@ OSKit 遵循“能走硬件虚拟化绝不软件翻译、能只转译用户态�
 
 ```bash
 # 为镜像预热生成 SharedRam 写时复制热快照（Tier 2 跨架构亦可显式指定 --tier 2）
-oskit warmup my-linux:latest --cpus 4 --memory 4096
+oskit warmup my-linux:latest --cpus 4 --memory-mib 4096
 
 # 查看与清理本地热快照
 oskit snapshot ls
@@ -180,7 +180,7 @@ oskit run --rm --network fastnet --network-driver tap-vhost my-linux:latest ip a
 ```dockerfile
 # OSKitfile
 FROM my-linux:latest
-VM_RESOURCES cpus=4 memory=4G
+RESOURCES cpus=4 memory=4G
 COPY ./scripts /opt/scripts
 RUN /opt/scripts/install-toolchain.sh
 ENV PATH=/opt/toolchain/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

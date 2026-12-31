@@ -1,6 +1,6 @@
 # RunnerKit v2 底座重构方案与分阶段实施路线图
 
-在 `OSKit` 核心虚拟化、极速存储、跨平台热快照、Kiri 同级 Docker Engine API (v1.48) 与 OCI 镜像能力完备后，我们将全面重构 `/home/xxnuo/projects/RunnerKit`，在真实的 Self-Hosted GitHub Actions 场景（本机 Linux KVM + 手头 macOS / Windows / ARM64 闲置真机联调）中充分验证底座。
+在 `OSKit` 核心虚拟化、极速存储、跨平台热快照、Kiri 同级 Docker Engine API (v1.48) 与 OCI 镜像能力完备后，我们将全面重构 `RunnerKit`，在真实的 Self-Hosted GitHub Actions 场景（Linux KVM + macOS / Windows / ARM64 异构闲置真机联调）中充分验证底座。
 
 > [!NOTE]
 > **范围边界决策**：当前阶段 100% 聚焦打磨 **OSKit 虚拟化底座** 与 **RunnerKit v2 纯 Rust 守护进程调度/缓存底座**；可视化 Web 监控面板明确划入下一阶段（二期）开发，一期通过守护进程结构化状态接口（`runnerkit status --json`）与实时流日志命令（`runnerkit logs -f`）满足全部运维可观测需求。
@@ -9,7 +9,7 @@
 
 ## 1. 现有 RunnerKit 痛点复盘与重构对照
 
-基于对现有 `/home/xxnuo/projects/RunnerKit` 代码库的完整审计，重构前后对比如下：
+基于对原有 `RunnerKit`（v1）代码库的完整审计，重构前后对比如下：
 
 | 痛点维度 | 现有 RunnerKit (`v1`) 现状与缺陷 | 基于 OSKit 的 RunnerKit (`v2`) 解决方案 |
 |---|---|---|
@@ -129,7 +129,7 @@ toolchain_volume = "rk-toolchain-macos-amd64"
 
 ### Phase 1：`xxnuo/QEMU` Fork + `OSKit/QEMU` Submodule 就位、深度裁剪与跨平台定制构建
 - **交付内容**：
-  1. 在 GitHub 建立 `xxnuo/QEMU` Fork（基于上游 `v11.2.0` 创建 `oskit-11.2` 分支），挂载为 `/home/xxnuo/projects/OSKit/QEMU` Git Submodule，并建立 `qemu-custom/` Kconfig 与构建工具链。
+  1. 建立定制 QEMU Fork（基于上游 `v11.2.0` 创建 `oskit-11.2` 分支），挂载为 `OSKit/QEMU` Git Submodule，并建立 `qemu-custom/` Kconfig 与构建工具链。
   2. 编写 `x86_64-oskit.mak`（仅 Q35）与 `aarch64-oskit.mak`（仅 virt）白名单设备配置。
   3. 在 `OSKit/QEMU` 落地 WHPX x64/ARM64 暂停快照迁移补丁、Win32 文件迁移通道与 `FILE_MAP_COPY` CoW 内存映射补丁、AIO 线程池预热与 macOS QoS 补丁。
   4. 打通本机 Linux（静态 `musl` 零动态依赖）原生编译、Windows（MinGW64）交叉编译及 macOS 构建脚本。
@@ -159,7 +159,7 @@ toolchain_volume = "rk-toolchain-macos-amd64"
 
 ### Phase 4：`RunnerKit` v2 守护进程底座重构与双层缓存落地
 - **交付内容**：
-  1. 在 `/home/xxnuo/projects/RunnerKit` 中接入 OSKit 引擎，彻底替换旧 `docker`/`tart`/`local` 后端。
+  1. 在 `RunnerKit` 中接入 OSKit 引擎，彻底替换旧 `docker`/`tart`/`local` 后端。
   2. 实现单守护进程 `runnerkitd` 多 Pool 管理、宿主机 CPU/RAM 资源预算动态准入控制、`redb` 可靠任务状态机与孤儿 VM 自动清扫。
   3. 实现 GraphQL + `ETag` 并发轮询与 GitHub Webhook 双模零延迟触发。
   4. 实现 L1 OSKit CoW 共享工具链块卷集成 + L2 内置本地 `actions/cache` 兼容缓存服务端。

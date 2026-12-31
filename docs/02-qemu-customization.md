@@ -122,3 +122,5 @@ OSKit **不做通用虚拟化**，拒绝一切历史包袱硬件。每个宿主�
    - 移植并适配跨平台无头 `vmapple` 机型（`CONFIG_VMAPPLE=y`，内置纯软件 AES 实现解除 macOS Security.framework 硬绑定，支持全部 6 宿主运行 `macos/arm64`）、新增 `linux-amd64` 异构 ARM64 硬件页表加速后端 `-accel rootstock`、修正 VirtIO PCI capability 升序排列以兼容 XNU `AppleVirtIO` 驱动。
 7. **`common/0007-virtio-rootstock-whpx-add-oskit-vsock-pci-sharedram-multi-restor.patch`**（OSKit 新增）：
    - 新增免特权全平台 `oskit-vsock-pci` 虚拟设备（含 `25 ms -> 200 ms` 指数退避宿主机 Socket 重连）、完善 `SharedRam` 多轮热恢复状态一致性，并在 `virtio_init_region_cache()` 非迁移态显式对未初始化队列零初始化 `VRingUsed.idx`（根治 XNU `AppleVirtIO` 未初始化 `event_vq` 导致恢复断言崩溃）。
+8. **`common/0008-backends-meson-enable-hostmem-file-on-windows-for-cow-sharedram.patch`**（OSKit 新增）：
+   - 在 `backends/meson.build` 中放开 Windows 平台对 `hostmem-file.c`（`memory-backend-file`）的编译，使补丁 `0004` 的 Win32 `PAGE_WRITECOPY` + `FILE_MAP_COPY` 写时复制内存快照在 Windows 宿主机上完整生效。

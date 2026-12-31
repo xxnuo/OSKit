@@ -600,7 +600,9 @@ pub async fn cmd_daemon(
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 
     daemon.shutdown().await;

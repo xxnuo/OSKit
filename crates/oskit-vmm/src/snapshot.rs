@@ -357,8 +357,12 @@ impl SnapshotManager {
         fs::create_dir_all(&snapshots_dir)
             .map_err(|e| VmmError::io_path(&snapshots_dir, e))?;
         fs::create_dir_all(&work_dir).map_err(|e| VmmError::io_path(&work_dir, e))?;
-        let snapshots_dir = fs::canonicalize(&snapshots_dir).unwrap_or(snapshots_dir);
-        let work_dir = fs::canonicalize(&work_dir).unwrap_or(work_dir);
+        let snapshots_dir = crate::qmp::strip_win32_verbatim_prefix(
+            fs::canonicalize(&snapshots_dir).unwrap_or(snapshots_dir),
+        );
+        let work_dir = crate::qmp::strip_win32_verbatim_prefix(
+            fs::canonicalize(&work_dir).unwrap_or(work_dir),
+        );
         Ok(Self {
             snapshots_dir,
             work_dir,

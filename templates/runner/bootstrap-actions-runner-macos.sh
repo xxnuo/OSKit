@@ -285,6 +285,15 @@ write_entrypoint() {
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "\$(id -u)" -eq 0 ]]; then
+    if [[ -x /usr/local/bin/oskit-macos-dns-sync ]]; then
+        /usr/local/bin/oskit-macos-dns-sync || true
+    fi
+    if ! grep -q 'host\.oskit\.internal' /etc/hosts 2>/dev/null; then
+        printf '\n10.88.0.2\thost.oskit.internal\n' >> /etc/hosts 2>/dev/null || true
+    fi
+fi
+
 RUNNER_INSTALL_DIR="\${RUNNER_INSTALL_DIR:-${INSTALL_DIR}}"
 RUNNER_USER="\${RUNNER_USER:-${RUNNER_USER}}"
 RUNNER_CACHE_DIR="\${RUNNER_CACHE_DIR:-${CACHE_DIR}}"
@@ -365,9 +374,9 @@ if ! id -u "\$RUNNER_USER" >/dev/null 2>&1; then
 fi
 
 RUNNER_GROUP="\$(id -gn "\$RUNNER_USER" 2>/dev/null || printf 'staff')"
-chown "\${RUNNER_USER}:\${RUNNER_GROUP}" "\${RUNNER_CACHE_DIR}" 2>/dev/null || true
+chown -H "\${RUNNER_USER}:\${RUNNER_GROUP}" "\${RUNNER_CACHE_DIR}/" 2>/dev/null || true
 for sub in toolcache cargo rustup gradle gomod gocache pnpm npm sccache uv homebrew; do
-    chown "\${RUNNER_USER}:\${RUNNER_GROUP}" "\${RUNNER_CACHE_DIR}/\${sub}" 2>/dev/null || true
+    chown -H "\${RUNNER_USER}:\${RUNNER_GROUP}" "\${RUNNER_CACHE_DIR}/\${sub}" 2>/dev/null || true
 done
 
 JIT_FILE="\$(mktemp "\${RUNNER_INSTALL_DIR}/.jitconfig.XXXXXX")"
@@ -385,6 +394,16 @@ set -euo pipefail
 install_dir="\$1"
 jit_file="\$2"
 shift 2
+export PATH="/cache/cargo/bin:/cache/pnpm:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:\${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+if [[ -n "\${RUNNERKIT_CACHE_URL:-}" ]]; then
+    hook_file="/tmp/rk-cache-hook.cjs"
+    [[ -s "\$hook_file" ]] || hook_file="/opt/oskit-runner/cache-redirect.cjs"
+    case "\${NODE_OPTIONS:-}" in
+        *"\$hook_file"*) ;;
+        "") export NODE_OPTIONS="--require \${hook_file}" ;;
+        *) export NODE_OPTIONS="\${NODE_OPTIONS} --require \${hook_file}" ;;
+    esac
+fi
 jit_val="\$(cat "\$jit_file")"
 rm -f "\$jit_file"
 cd "\$install_dir"
@@ -419,10 +438,39 @@ EOF
     log "installed entrypoint: ${entry_path}"
 }
 
-ensure_runner_user_macos
+ensure_macos_synthetic_root_dirs() {
+    local changed=0 p top data_target
+    if [[ ! -d /System/Volumes/Data ]]; then
+        return 0
+    fi
+    for p in "$@"; do
+        [[ "$p" == /* ]] || continue
+        top="${p#/}"
+        top="${top%%/*}"
+        [[ -n "$top" ]] || continue
+        if [[ ! -e "/${top}" && ! -L "/${top}" ]]; then
+            data_target="/System/Volumes/Data/${top}"
+            mkdir -p "$data_target"
+            chmod 0755 "$data_target"
+            touch /etc/synthetic.conf
+            chmod 0644 /etc/synthetic.conf
+            chown root:wheel /etc/synthetic.conf 2>/dev/null || true
+            if ! awk -F '\t' -v k="$top" '$1 == k {found=1} END {exit !found}' /etc/synthetic.conf 2>/dev/null; then
+                printf '%s\tSystem/Volumes/Data/%s\n' "$top" "$top" >> /etc/synthetic.conf
+            fi
+            changed=1
+        fi
+    done
+    if [[ "$changed" -eq 1 && -x /System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util ]]; then
+        /System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util -t >/dev/null 2>&1 || true
+    fi
+}
 
-mkdir -p "$INSTALL_DIR" "$WORK_DIR"
-chmod 0755 "$INSTALL_DIR" "$WORK_DIR"
+ensure_runner_user_macos
+ensure_macos_synthetic_root_dirs "$INSTALL_DIR" "$WORK_DIR" "$CACHE_DIR"
+
+mkdir -p "$INSTALL_DIR" "$WORK_DIR" "$CACHE_DIR"
+chmod 0755 "${INSTALL_DIR}/" "${WORK_DIR}/" "${CACHE_DIR}/"
 for sub in toolcache cargo rustup gradle gomod gocache pnpm npm sccache uv homebrew; do
     mkdir -p "${CACHE_DIR}/${sub}" 2>/dev/null || true
 done
@@ -440,6 +488,9 @@ if [[ -n "$TARBALL_PATH" ]]; then
         EXPECTED_SHA256="$(awk '{print tolower($1)}' "${TARBALL_PATH}.sha256" | head -n1)"
     fi
 else
+    if [[ "$(id -u)" -eq 0 && -x /usr/local/bin/oskit-macos-dns-sync ]]; then
+        /usr/local/bin/oskit-macos-dns-sync || true
+    fi
     LOCAL_ARCHIVE="${STAGING_DIR}/${ARCHIVE_NAME}"
     log "downloading ${DOWNLOAD_URL}"
     curl -fsSL --retry 3 --retry-delay 2 -o "$LOCAL_ARCHIVE" "$DOWNLOAD_URL"
@@ -471,8 +522,8 @@ if command -v xattr >/dev/null 2>&1; then
 fi
 
 RUNNER_GROUP="$(id -gn "$RUNNER_USER" 2>/dev/null || printf 'staff')"
-chown -R "${RUNNER_USER}:${RUNNER_GROUP}" "$INSTALL_DIR" "$WORK_DIR"
-chown -R "${RUNNER_USER}:${RUNNER_GROUP}" "$CACHE_DIR" 2>/dev/null || true
+chown -RH "${RUNNER_USER}:${RUNNER_GROUP}" "${INSTALL_DIR}/" "${WORK_DIR}/"
+chown -RH "${RUNNER_USER}:${RUNNER_GROUP}" "${CACHE_DIR}/" 2>/dev/null || true
 
 write_cache_hooks
 write_entrypoint

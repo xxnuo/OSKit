@@ -109,7 +109,7 @@ flowchart TB
 
 | 宿主机平台 | 主力执行引擎（真 `vma2` XNU 内核，支持 15 / 26 / 27） | 备选 / 降级兜底引擎 | 冷启动耗时（预期） | `SharedRam` / VZ 热恢复目标 |
 |---|---|---|---|---|
-| **`darwin-arm64`** (`ssh tm` M4) | **双擎**：① 原生 `AppleVzMacDriver`（零损耗官方支持）；② `oskit-qemu-aarch64 -M vmapple -accel hvf,kernel-irqchip=on` + `Ambrosia`（统一 `SharedRam` 快照） | — | `10 ~ 22 s` | **`0.8 ~ 1.8 s`** |
+| **`darwin-arm64`** (Apple M4) | **双擎**：① 原生 `AppleVzMacDriver`（零损耗官方支持）；② `oskit-qemu-aarch64 -M vmapple -accel hvf,kernel-irqchip=on` + `Ambrosia`（统一 `SharedRam` 快照） | — | `10 ~ 22 s` | **`0.8 ~ 1.8 s`** |
 | **`linux-arm64`** (具备 PAC + 16K 页) | `oskit-qemu-aarch64 -M vmapple -accel kvm` + `Ambrosia`（自动附带 `kvm.plist` GIC 补丁） | 无 PAC 芯片走 `-accel rootstock`；无 `TGran16` 芯片走 Tier 2 微 VM 或 MTTCG + `SharedRam` | `12 ~ 25 s` | **`0.8 ~ 1.8 s`** |
 | **`windows-arm64`** (Win11 24H2+) | `oskit-qemu-aarch64 -M vmapple -accel whpx,migration=on` + `Ambrosia`（修补 `whpx-all.c` 动态 GIC 基址 + `kvm.plist`） | 若宿主芯片/WHPX 限制 4K 页表或拦截 PAC，自动降级 `-accel tcg,thread=multi` (`pauth-null=on`) + `SharedRam`（或 Tier 2 微 VM） | WHPX `15 ~ 30 s`<br>TCG `90 ~ 150 s` | WHPX **`1.2 ~ 2.5 s`**<br>TCG **`2.0 ~ 4.0 s`** |
 | **`linux-amd64`** | **优先**：`-M vmapple -accel rootstock,store=<cache>`（借 KVM 硬件页表，原生 50%~80% 速度）；<br>**通用**：`-M vmapple -accel tcg,thread=multi` (`-smp 4..8 -cpu max,sme=off,pauth-null=on`) | Tier 2 `linux/amd64` 180ms 微 VM + 用户态转译 | Rootstock `30 ~ 50 s`<br>TCG `80 ~ 130 s` | **`1.5 ~ 3.5 s`** |
@@ -163,7 +163,7 @@ flowchart TB
 
 ### 3.5 `AppleVzMacDriver` (`vz_macos.rs`) 现存 6 项缺口补全清单
 
-在 `ssh tm`（Apple M4, macOS 27.3.1）上落地并实测修复审计发现的全部缺口：
+在 Apple Silicon（Apple M4, macOS 27.3.1）宿主上落地并实测修复审计发现的全部缺口：
 
 1. **`boot_apple_vz` 补齐 `agent.init_instance()` 调用**（`crates/oskit-vmm/src/vm.rs`）：与 QEMU `boot_cold_with_kind` 对齐，连接 vsock `oskit-agent` 后立即下发 `InitInstanceRequest`，打通 VZ 下的 hostname、时钟、静态 IP/网关/DNS/MTU 9000、L2 APFS 块卷自动格式化挂载与 L3 回环 NFSv3 目录共享。
 2. **构建与分发自动签名 `com.apple.security.virtualization`**：在 `xtask` 及 macOS 构建脚本中为 `oskit` 二进制自动执行 `codesign --entitlements` 注入 `com.apple.security.virtualization`（QEMU 二进制继续注入 `com.apple.security.hypervisor`）。
@@ -193,20 +193,20 @@ flowchart TB
 
 严格遵循“每完成一个完整闭环即真机验证、单测回归、独立 Commit 并 Push”的工程纪律推进：
 
-### Phase 1：`darwin-arm64`（`ssh tm` Apple M4）原生 `AppleVz` 闭环与 3 款 IPSW 真机基准线
+### Phase 1：`darwin-arm64`（Apple M4）原生 `AppleVz` 闭环与 3 款 IPSW 真机基准线
 - **代码改动**：
   1. 修复 `crates/oskit-vmm/src/vm.rs` 中 `boot_apple_vz` 漏调 `init_instance()` 问题；
   2. 在 `crates/oskit-vmm/src/vz_macos.rs` 补齐 `setBlockDeviceIdentifier:` L2 序列号透传、VZ 状态保存/恢复 API 接线及安装后客体 `Data` 卷无人值守 `oskit-agent` + `.AppleSetupDone` 注入；
   3. 在 `xtask` / 构建流程补齐 macOS `com.apple.security.virtualization` 自动签名；
   4. 放开 `platform.rs` 的多档策略抽象骨架（`ExecutionTier`）。
-- **真机验收（`ssh tm`）**：在 Apple M4 上实机编译 `oskit` + `oskit-agent`，使用 IPSW（优先 `26.6.2` / `27.3.1` / `15.6.1`）完成无人值守安装、冷启动、`AF_VSOCK` 握手、静态网络、L2 APFS 卷、L3 回环 NFSv3 目录直挂与 VZ 快照热恢复验证。
+- **真机验收（Apple M4）**：在 Apple M4 上实机编译 `oskit` + `oskit-agent`，使用 IPSW（优先 `26.6.2` / `27.3.1` / `15.6.1`）完成无人值守安装、冷启动、`AF_VSOCK` 握手、静态网络、L2 APFS 卷、L3 回环 NFSv3 目录直挂与 VZ 快照热恢复验证。
 
 ### Phase 2：`OSKit/QEMU 11.2.0` 跨平台 `-M vmapple` 改造与 `Ambrosia` 固件集成
 - **代码改动**：
   1. 在 `OSKit/QEMU` (`oskit-11.2`) 合入跨平台无头 `vmapple` 改造（解耦 HVF/PVG、4 GiB RAM 布局、`avp-rtc`、`DMA doorbell`、`GICv2m` MSI、`virtio-net` 无 `ctrl_vq`、VirtIO PCI capability 升序链表、TCG `pauth-null=on`、内置 crypto AES-256-CBC、`whpx-all.c` 动态 GICv3 基址及完整 VMState 快照支持），同步导出补丁至 `qemu-custom/patches/` 并开启 `aarch64-oskit.mak` 中 `CONFIG_VMAPPLE=y`；
   2. 编译打包 `Ambrosia` 固件（`ambrosia.bin`）纳入 OSKit `runtime/share/` 固件分发目录；
   3. 在 `crates/oskit-vmm`（`platform.rs`, `args.rs`, `vm.rs`）新增 `BootMode::Vmapple` 与三档自动分流调度器（`darwin-arm64` 支持 `AppleVz` / `Vmapple+HVF`，`linux-arm64` 走 `Vmapple+KVM`，`windows-arm64` 走 `Vmapple+WHPX/TCG`，三大 `amd64` 宿主走 `Vmapple+Rootstock/MTTCG` 并自动钳制 4~8 核与 `pauth-null=on`）。
-- **构建验收**：在本机 `linux-amd64`、远端 `linux-arm64`（`nvidia@lzc-pod-plsaEK.lan`）与 `darwin-arm64`（`ssh tm`）完成新版 `oskit-qemu-aarch64` 编译与 QMP `-M vmapple` 自检。
+- **构建验收**：在 `linux-amd64`、`linux-arm64`（ARMv9 KVM）与 `darwin-arm64`（Apple M4）三类宿主完成新版 `oskit-qemu-aarch64` 编译与 QMP `-M vmapple` 自检。
 
 ### Phase 3：纯 Rust 全平台免 Mac 离线 IPSW 制盘与无人值守 `oskit-agent` 封盘
 - **代码改动**：
@@ -214,16 +214,16 @@ flowchart TB
   2. 打通 `oskit image bootstrap macos --arch arm64 --ipsw <file>` 在 Linux / Windows / macOS 全平台上的「离线写盘 -> 首启 EACS 自动建 Data 卷 -> `finish_eacs` -> 次启 `oskit-agent` 就绪并固化 `SharedRam` 快照」全自动流水线。
 - **真机验收**：在 **无 Mac 参与的 Linux 宿主机** 上直接从本地 `UniversalMac_*.ipsw` 离线生成可启动 `macos/arm64` 镜像。
 
-### Phase 4：跨架构与异构宿主真机全链路验证（`kompiler.lan`、`lzc-pod-plsaEK.lan`、`ssh tm`）+ `Rootstock` 加速接入
+### Phase 4：跨架构与异构宿主真机全链路验证（`linux-amd64`、`linux-arm64`、`darwin-arm64`）+ `Rootstock` 加速接入
 - **三台专用真机分工**：
-  - **`amd64` Linux KVM 主力编译与跨架构测试机**：`ssh xxnuo@kompiler.lan`（高速多核编译 QEMU / Rust 产物，执行 `Rootstock` 硬件页表加速与 MTTCG + `SharedRam` 秒级热恢复实测）；
-  - **`arm64` Linux KVM 真机测试机**：`ssh nvidia@lzc-pod-plsaEK.lan`（执行 ARMv9 KVM `-M vmapple` + `Ambrosia` `kvm.plist` 原生满速实测）；
-  - **`arm64` macOS (Apple Silicon) 真机测试机**：`ssh tm`（Apple M4，执行 `AppleVzMacDriver` 与 `-M vmapple -accel hvf` 双擎实测）。
+  - **`amd64` Linux KVM 主力编译与跨架构测试机**（AMD Ryzen 9 9950X 16C/32T）：高速多核编译 QEMU / Rust 产物，执行 `Rootstock` 硬件页表加速与 MTTCG + `SharedRam` 秒级热恢复实测；
+  - **`arm64` Linux KVM 真机测试机**（14C Tegra ARMv9 16KB KVM）：执行 ARMv9 KVM `-M vmapple` + `Ambrosia` `kvm.plist` 原生满速实测；
+  - **`arm64` macOS (Apple Silicon) 真机测试机**（Apple M4）：执行 `AppleVzMacDriver` 与 `-M vmapple -accel hvf` 双擎实测。
 - **代码改动与真机验收**：
-  1. 在 **`linux-arm64`（`nvidia@lzc-pod-plsaEK.lan` KVM）** 上实机启动 `macos/arm64`（验证 `kvm.plist`、冷启动、`AF_VSOCK` / `virtio-serial` `oskit-agent`、网络、L2 APFS、L3 NFSv3 与 `SharedRam` 秒级热恢复）；
-  2. 在 **`linux-amd64`（`xxnuo@kompiler.lan` MTTCG + `pauth-null=on`）** 上实机冷启动 `macos/arm64` 并执行 `oskit warmup` 生成 `SharedRam` CoW 快照，实测 **`1.5 ~ 4 秒` 跨架构热恢复执行 `uname -m` (`arm64`) 与 `sw_vers`**；
-  3. 编译并接入 **`Rootstock`（`-accel rootstock`）**，在 `xxnuo@kompiler.lan` KVM 上对比验证硬件页表 JIT 加速运行 `macos/arm64` 与 `linux/arm64` 的性能跃升；
-  4. 在 **`darwin-arm64`（`ssh tm`）** 上同时验证 `AppleVz` 与 `oskit-qemu-aarch64 -M vmapple -accel hvf` 双路径，交叉编译 Windows `oskit` / `oskit-qemu-aarch64` 产物并完成全工作区单测回归与推送。
+  1. 在 **`linux-arm64`（ARMv9 KVM）** 上实机启动 `macos/arm64`（验证 `kvm.plist`、冷启动、`AF_VSOCK` / `virtio-serial` `oskit-agent`、网络、L2 APFS、L3 NFSv3 与 `SharedRam` 秒级热恢复）；
+  2. 在 **`linux-amd64`（Ryzen 9 9950X MTTCG + `pauth-null=on`）** 上实机冷启动 `macos/arm64` 并执行 `oskit warmup` 生成 `SharedRam` CoW 快照，实测 **`1.5 ~ 4 秒` 跨架构热恢复执行 `uname -m` (`arm64`) 与 `sw_vers`**；
+  3. 编译并接入 **`Rootstock`（`-accel rootstock`）**，在 `linux-amd64` KVM 上对比验证硬件页表 JIT 加速运行 `macos/arm64` 与 `linux/arm64` 的性能跃升；
+  4. 在 **`darwin-arm64`（Apple M4）** 上同时验证 `AppleVz` 与 `oskit-qemu-aarch64 -M vmapple -accel hvf` 双路径，交叉编译 Windows `oskit` / `oskit-qemu-aarch64` 产物并完成全工作区单测回归与推送。
 
 ---
 
@@ -233,9 +233,9 @@ flowchart TB
 
 | 宿主机硬件与系统 | 客体 IPSW 版本 | 执行引擎与加速器 | 免 Mac / 零特权制盘耗时 | 冷启动耗时 | 热快照恢复耗时 | L2 APFS / L3 NFSv3 / 网络 / `cp` |
 |---|---|---|---|---|---|---|
-| **`linux-amd64`** (`xxnuo@kompiler.lan`, Ryzen 9 9950X Zen 5 16C/32T, Btrfs) | **macOS 26.6.2 Tahoe** (`25G83`, `arm64`) | **Mode A**: `QEMU 11.2 -M vmapple -accel rootstock` (KVM 硬件页表, 4C/8GiB) | **`188.49 s`** (`21.44 GiB`, 免 Mac 纯 Linux 离线制盘) | **`18.82 s`** | **`3.36 s`** (`SharedRam` CoW `4.22 GiB`, 提速 `5.6x`) | **PASS**（`en0` MTU 9000、L2 `/mnt/data`、L3 `/mnt/bind` & `/tmp/bind`、`cp`） |
-| **`linux-amd64`** (`xxnuo@kompiler.lan`, Ryzen 9 9950X Zen 5 16C/32T, Btrfs) | **macOS 26.6.2 Tahoe** (`25G83`, `arm64`) | **Mode B**: `QEMU 11.2 -M vmapple -accel tcg,thread=multi` (`pauth-null=on`, 4C/8GiB) | 同上复用 | `136.37 s` | **`5.48 s`** (`SharedRam` CoW, 提速 **`24.9x`**) | **PASS**（`en0` IPv4、L2 `/mnt/data`、L3 `/mnt/bind`、`cp`） |
-| **`darwin-arm64`** (`ssh tm`, Apple M4 10C/32GiB, macOS 27.3.1, APFS) | **macOS 27.2.1** (`26B131`, `arm64`) | **Engine 1**: 原生 `AppleVzMacDriver` (`Virtualization.framework`, 4C/6GiB) | `374.46 s`（免 `sudo` 纯 Rust APFS Fletcher-64 `0:0` 封盘） | **`16.10 s`** | —（无头锁定会话自动回退 APFS 0ms 克隆冷启） | **PASS**（`en0` IPv4、L2 `/mnt/l2` 裸/GPT APFS、L3 `/mnt/host` `15.92 s`、`cp`） |
-| **`darwin-arm64`** (`ssh tm`, Apple M4 10C/32GiB, macOS 27.3.1, APFS) | **macOS 27.2.1** (`26B131`, `arm64`) | **Engine 2**: `QEMU 11.2 -M vmapple -accel hvf` + `Ambrosia` + `oskit-vsock-pci` (4C/6GiB) | `329.23 s`（纯 Rust 离线制盘 + EACS 首启） | **`12.98 s`** | **`0.841 s`**（免钥匙串无头 SSH 快照，提速 **`15.4x`**） | **PASS**（`en0` MTU 9000、L2 `/mnt/l2`、热恢复直挂 L3 `/mnt/host` **`0.891 s`**、`cp`） |
-| **`linux-arm64`** (`nvidia@lzc-pod-plsaEK.lan`, 14C Tegra ARMv9, 16KB KVM, 无 `vhost_vsock`) | **macOS 15.6.1 Sequoia** (`24G90`, `arm64`) | `QEMU 11.2 -M vmapple -accel kvm` + `Ambrosia` (`kvm.plist`) + 纯用户态 `oskit-vsock-pci` (`port 10240`) | `514.13 s` (`18.53 GiB`, 免 Mac 纯 Linux 离线制盘) | **`19.77 s`** | **`1.024 s`** (`SharedRam` CoW `4.23 GiB`, 提速 **`19.3x`**) | **PASS**（`en0` MTU 9000、L2 `/mnt/l2`、热恢复直挂 L3 `/mnt/host` `1.326 s`、`cp` `58 ms`） |
+| **`linux-amd64`** (AMD Ryzen 9 9950X Zen 5 16C/32T, Btrfs) | **macOS 26.6.2 Tahoe** (`25G83`, `arm64`) | **Mode A**: `QEMU 11.2 -M vmapple -accel rootstock` (KVM 硬件页表, 4C/8GiB) | **`188.49 s`** (`21.44 GiB`, 免 Mac 纯 Linux 离线制盘) | **`18.82 s`** | **`3.36 s`** (`SharedRam` CoW `4.22 GiB`, 提速 `5.6x`) | **PASS**（`en0` MTU 9000、L2 `/mnt/data`、L3 `/mnt/bind` & `/tmp/bind`、`cp`） |
+| **`linux-amd64`** (AMD Ryzen 9 9950X Zen 5 16C/32T, Btrfs) | **macOS 26.6.2 Tahoe** (`25G83`, `arm64`) | **Mode B**: `QEMU 11.2 -M vmapple -accel tcg,thread=multi` (`pauth-null=on`, 4C/8GiB) | 同上复用 | `136.37 s` | **`5.48 s`** (`SharedRam` CoW, 提速 **`24.9x`**) | **PASS**（`en0` IPv4、L2 `/mnt/data`、L3 `/mnt/bind`、`cp`） |
+| **`darwin-arm64`** (Apple M4 10C/32GiB, macOS 27.3.1, APFS) | **macOS 27.2.1** (`26B131`, `arm64`) | **Engine 1**: 原生 `AppleVzMacDriver` (`Virtualization.framework`, 4C/6GiB) | `374.46 s`（免 `sudo` 纯 Rust APFS Fletcher-64 `0:0` 封盘） | **`16.10 s`** | —（无头锁定会话自动回退 APFS 0ms 克隆冷启） | **PASS**（`en0` IPv4、L2 `/mnt/l2` 裸/GPT APFS、L3 `/mnt/host` `15.92 s`、`cp`） |
+| **`darwin-arm64`** (Apple M4 10C/32GiB, macOS 27.3.1, APFS) | **macOS 27.2.1** (`26B131`, `arm64`) | **Engine 2**: `QEMU 11.2 -M vmapple -accel hvf` + `Ambrosia` + `oskit-vsock-pci` (4C/6GiB) | `329.23 s`（纯 Rust 离线制盘 + EACS 首启） | **`12.98 s`** | **`0.841 s`**（免钥匙串无头 SSH 快照，提速 **`15.4x`**） | **PASS**（`en0` MTU 9000、L2 `/mnt/l2`、热恢复直挂 L3 `/mnt/host` **`0.891 s`**、`cp`） |
+| **`linux-arm64`** (14C Tegra ARMv9, 16KB KVM, 无 `vhost_vsock`) | **macOS 15.6.1 Sequoia** (`24G90`, `arm64`) | `QEMU 11.2 -M vmapple -accel kvm` + `Ambrosia` (`kvm.plist`) + 纯用户态 `oskit-vsock-pci` (`port 10240`) | `514.13 s` (`18.53 GiB`, 免 Mac 纯 Linux 离线制盘) | **`19.77 s`** | **`1.024 s`** (`SharedRam` CoW `4.23 GiB`, 提速 **`19.3x`**) | **PASS**（`en0` MTU 9000、L2 `/mnt/l2`、热恢复直挂 L3 `/mnt/host` `1.326 s`、`cp` `58 ms`） |
 

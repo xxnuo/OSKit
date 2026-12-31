@@ -645,14 +645,29 @@ impl QmpClient {
     }
 }
 
-fn format_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+pub(crate) fn strip_win32_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
     #[cfg(windows)]
     {
-        format!("file:{}", raw.replace('\\', "/"))
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn format_file_uri(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let clean = strip_win32_verbatim_prefix(path.to_path_buf());
+        format!("file:{}", clean.to_string_lossy().replace('\\', "/"))
     }
     #[cfg(not(windows))]
     {
+        let raw = path.to_string_lossy();
         format!("file:{raw}")
     }
 }

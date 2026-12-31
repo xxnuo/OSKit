@@ -61,7 +61,7 @@ pub use macrecovery::{
 pub use oskitfile::{
     BuildPlan, BuildStage, BuildStep, CopySpec, Instruction, OskitFile, ResourceSpec, ShellOrExec,
     apply_instruction_to_config, expand_vars, hash_context_sources, parse_byte_size,
-    parse_oskitfile, parse_oskitfile_path, plan_build,
+    parse_oskitfile, parse_oskitfile_path, parse_oskitfile_with_args, plan_build,
 };
 pub use reference::{
     ImageRef, Platform, is_loopback_host, normalize_arch, normalize_os, validate_digest,

@@ -14,6 +14,7 @@ use crate::vz_macos::AppleVzMacDriver;
 #[serde(rename_all = "snake_case")]
 pub enum QemuBinarySource {
     EnvRuntimeDir,
+    AdjacentExeRuntime,
     UserRuntimeDir,
     WorkspaceTmpRuntime,
     PathOskitQemu,
@@ -95,6 +96,9 @@ impl QemuRuntimePaths {
         let mut fw_dirs = Vec::new();
         if let Some(rt) = env_runtime_dir {
             push_runtime_share_dirs(rt, &mut fw_dirs);
+        }
+        if let Some(adj) = adjacent_exe_runtime_root() {
+            push_runtime_share_dirs(&adj, &mut fw_dirs);
         }
         if let Some(home) = user_home {
             push_runtime_share_dirs(&home.join(".oskit").join("runtime"), &mut fw_dirs);
@@ -258,6 +262,27 @@ fn discover_arch_binary(
     if let Some(rt) = env_runtime_dir {
         for cand in [rt.join("bin").join(&custom_name), rt.join(&custom_name)] {
             if let Some(res) = check_bin(cand, QemuBinarySource::EnvRuntimeDir, true, searched) {
+                return Some(res);
+            }
+        }
+    }
+
+    // 1b. Dist bundle adjacent to the running `oskit[.exe]` binary (`<prefix>/bin/oskit[.exe]`)
+    if let Some(exe_path) = env::current_exe().ok()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        let mut adj_candidates = vec![exe_dir.join(&custom_name)];
+        if let Some(prefix) = exe_dir.parent() {
+            let bin_cand = prefix.join("bin").join(&custom_name);
+            if !adj_candidates.contains(&bin_cand) {
+                adj_candidates.push(bin_cand);
+            }
+        }
+        for cand in adj_candidates {
+            if cand.is_file()
+                && let Some(res) =
+                    check_bin(cand, QemuBinarySource::AdjacentExeRuntime, true, searched)
+            {
                 return Some(res);
             }
         }
@@ -475,6 +500,19 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn adjacent_exe_runtime_root() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    if exe_dir.join("share").is_dir() {
+        return Some(exe_dir.to_path_buf());
+    }
+    let parent = exe_dir.parent()?;
+    if parent.join("share").is_dir() {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
 /// Invokes `<qemu_bin> --version` and parses the semantic version string (e.g. `"11.2.0"`).
 pub fn probe_qemu_version(qemu_bin: &Path) -> Option<String> {
     let output = Command::new(qemu_bin).arg("--version").output().ok()?;
@@ -569,26 +607,47 @@ fn probe_dev_rw(path: &str) -> bool {
 fn probe_whpx_available(runtime: &QemuRuntimePaths) -> bool {
     #[cfg(windows)]
     {
+        let _ = runtime;
         use windows_sys::Win32::Foundation::FreeLibrary;
-        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        // `WHvCapabilityCodeHypervisorPresent` = 0x00000000 in `<WinHvPlatformDefs.h>`.
+        // Note: `C:\Windows\System32\WinHvPlatform.dll` is present on Windows 11 even when
+        // the `HypervisorPlatform` optional feature / Hyper-V hypervisor is disabled, so we
+        // must query `WHvGetCapability(0, ...)` to confirm WHPX is actually operational.
+        type WhvGetCapabilityFn = unsafe extern "system" fn(
+            capability_code: i32,
+            capability_buffer: *mut core::ffi::c_void,
+            capability_buffer_size_in_bytes: u32,
+            written_size_in_bytes: *mut u32,
+        ) -> i32;
+
         let dll: Vec<u16> = "WinHvPlatform.dll\0".encode_utf16().collect();
         let h = unsafe { LoadLibraryW(dll.as_ptr()) };
-        if !h.is_null() {
-            unsafe {
-                FreeLibrary(h);
+        if h.is_null() {
+            return false;
+        }
+        let ok = unsafe {
+            let sym = GetProcAddress(h, c"WHvGetCapability".as_ptr().cast());
+            if let Some(raw_fn) = sym {
+                let func: WhvGetCapabilityFn = core::mem::transmute(raw_fn);
+                let mut present: u32 = 0;
+                let mut written: u32 = 0;
+                let hr = func(
+                    0,
+                    (&mut present as *mut u32).cast(),
+                    core::mem::size_of::<u32>() as u32,
+                    &mut written,
+                );
+                hr >= 0 && present != 0
+            } else {
+                false
             }
-            return true;
+        };
+        unsafe {
+            FreeLibrary(h);
         }
-        let bin = runtime
-            .qemu_x86_64
-            .as_ref()
-            .or(runtime.qemu_aarch64.as_ref());
-        if let Some(resolved) = bin
-            && let Ok(out) = Command::new(&resolved.path).args(["-accel", "help"]).output()
-        {
-            return String::from_utf8_lossy(&out.stdout).contains("whpx");
-        }
-        false
+        ok
     }
     #[cfg(not(windows))]
     {

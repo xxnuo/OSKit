@@ -2156,6 +2156,8 @@ impl OskitEngine {
         let _ = fs::create_dir_all(&inst_dir);
 
         for (idx, att) in vm_attachments.iter().enumerate() {
+            #[cfg(not(unix))]
+            let _ = idx;
             #[cfg(unix)]
             {
                 let direct_sock = inst_dir.join(format!("net{idx}.sock"));

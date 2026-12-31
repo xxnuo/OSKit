@@ -66,7 +66,20 @@ pub fn create_qcow2_overlay(
     if let Some(parent) = overlay_path.parent() {
         fs::create_dir_all(parent).map_err(|e| StoreError::io_path(parent, e))?;
     }
-    let base_abs = fs::canonicalize(base_raw).unwrap_or_else(|_| base_raw.to_path_buf());
+    let raw_canon = fs::canonicalize(base_raw).unwrap_or_else(|_| base_raw.to_path_buf());
+    #[cfg(windows)]
+    let base_abs = {
+        let s = raw_canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            raw_canon
+        }
+    };
+    #[cfg(not(windows))]
+    let base_abs = raw_canon;
     let base_size = fs::metadata(&base_abs)
         .map_err(|e| StoreError::io_path(&base_abs, e))?
         .len();
