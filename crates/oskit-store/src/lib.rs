@@ -36,9 +36,12 @@ pub use l3_bind::{
     VhostUserFsDescriptor,
 };
 pub use qcow2::{
-    QCOW2_CLUSTER_BITS, QCOW2_CLUSTER_SIZE, QCOW2_CREATE_OPTIONS, QCOW2_SUBCLUSTER_SIZE,
-    Qcow2CreateMethod, convert_qcow2_to_raw, convert_qcow2_to_raw_native, create_qcow2_overlay,
-    create_qcow2_overlay_native, find_qemu_img, resize_qcow2, resize_qcow2_native,
+    MAX_ROOT_QCOW2_BACKING_DEPTH, QCOW2_CLUSTER_BITS, QCOW2_CLUSTER_SIZE, QCOW2_CREATE_OPTIONS,
+    QCOW2_SUBCLUSTER_SIZE, Qcow2CreateMethod, Qcow2HeaderInfo, convert_qcow2_to_raw,
+    convert_qcow2_to_raw_native, create_qcow2_overlay, create_qcow2_overlay_native,
+    create_qcow2_overlay_native_with_format, create_qcow2_overlay_with_format, detect_disk_format,
+    find_qemu_img, inspect_qcow2_header, is_qcow2_file, qcow2_backing_depth, resize_qcow2,
+    resize_qcow2_native, rewrite_qcow2_backing_file,
 };
 pub use reflink::{
     CloneOutcome, FilesystemKind, PunchStats, ReflinkCapability, ReflinkMechanism, allocated_bytes,

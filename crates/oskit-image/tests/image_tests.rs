@@ -980,6 +980,7 @@ async fn local_http_registry_v2_push_delete_pull_roundtrip() {
                 concurrency: 8,
                 seal_readonly: true,
                 extract_container_rootfs: false,
+                ..PullOptions::default()
             },
         )
         .await
@@ -1082,6 +1083,7 @@ async fn local_http_registry_bearer_auth_and_multiarch_index() {
                 concurrency: 4,
                 seal_readonly: true,
                 extract_container_rootfs: false,
+                ..PullOptions::default()
             },
         )
         .await

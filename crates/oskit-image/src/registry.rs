@@ -19,12 +19,15 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::chunker::{
-    DEFAULT_PULL_CONCURRENCY, SparseWriter, apply_qcow2_delta_to_raw,
-    decompress_zstd_chunk_to_sparse, seal_file_readonly, sparse_allocated_bytes,
-    unpack_boot_tar_zstd,
+    DEFAULT_PULL_CONCURRENCY, SparseWriter, apply_qcow2_delta_in_place, clone_raw_cow_or_sparse,
+    decompress_zstd_chunk_to_sparse, make_file_writable, seal_file_readonly,
+    sparse_allocated_bytes, unpack_boot_tar_zstd,
 };
 use crate::error::{ImageError, Result};
-use crate::imagedb::{ImageDb, ImageRecord, RegistryConfig, compute_raw_fingerprint, now_rfc3339};
+use crate::imagedb::{
+    ImageDb, ImageRecord, RegistryConfig, compute_raw_fingerprint, now_rfc3339,
+};
+use crate::qcow2_delta::materialize_delta_disk_from_parent;
 use crate::reference::{ImageRef, Platform, strip_port};
 use crate::spec::{
     ContainerImageConfig, MEDIA_TYPE_DOCKER_MANIFEST_LIST, MEDIA_TYPE_DOCKER_MANIFEST_V2,
@@ -74,10 +77,13 @@ pub struct PullOptions {
     pub platform: Option<Platform>,
     /// Maximum concurrent chunk downloads/decompressions (default `8`).
     pub concurrency: usize,
-    /// Seal resulting `base.raw` as `0444` read-only.
+    /// Seal resulting `base.raw` / `base.qcow2` as `0444` read-only.
     pub seal_readonly: bool,
     /// Extract standard OCI/Docker container rootfs layers when pulling a container image.
     pub extract_container_rootfs: bool,
+    /// On non-Reflink filesystems (ext4/NTFS), flatten derived images into a standalone `base.raw`
+    /// instead of keeping a space-saving read-only `base.qcow2` backed by a local parent `base.raw`.
+    pub flatten: bool,
 }
 
 impl Default for PullOptions {
@@ -87,6 +93,7 @@ impl Default for PullOptions {
             concurrency: DEFAULT_PULL_CONCURRENCY,
             seal_readonly: true,
             extract_container_rootfs: true,
+            flatten: false,
         }
     }
 }
@@ -862,13 +869,46 @@ impl RegistryClient {
         image_ref: &ImageRef,
         opts: PullOptions,
     ) -> Result<ImageRecord> {
+        self.pull_with_reflink_control(db, image_ref, opts, true)
+            .await
+    }
+
+    /// Compatibility alias for [`RegistryClient::pull`].
+    pub async fn pull_image(
+        &self,
+        db: &ImageDb,
+        image_ref: &ImageRef,
+        opts: PullOptions,
+    ) -> Result<ImageRecord> {
+        self.pull(db, image_ref, opts).await
+    }
+
+    /// Pulls an image with an explicit `flatten` flag overriding `opts.flatten`.
+    pub async fn pull_image_with_opts(
+        &self,
+        db: &ImageDb,
+        image_ref: &ImageRef,
+        mut opts: PullOptions,
+        flatten: bool,
+    ) -> Result<ImageRecord> {
+        opts.flatten = flatten;
+        self.pull(db, image_ref, opts).await
+    }
+
+    pub(crate) async fn pull_with_reflink_control(
+        &self,
+        db: &ImageDb,
+        image_ref: &ImageRef,
+        opts: PullOptions,
+        allow_reflink: bool,
+    ) -> Result<ImageRecord> {
         let endpoints = self.pull_endpoints(image_ref);
         let mut start_idx = 0usize;
         let mut last_err: Option<ImageError> = None;
 
         while start_idx < endpoints.len() {
             match self
-                .pull_with_endpoint_fallback(db, image_ref, &opts, start_idx)
+                .pull_with_endpoint_fallback(db, image_ref, &opts, start_idx, allow_reflink)
                 .await
             {
                 Ok(record) => return Ok(record),
@@ -891,6 +931,7 @@ impl RegistryClient {
         image_ref: &ImageRef,
         opts: &PullOptions,
         initial_idx: usize,
+        allow_reflink: bool,
     ) -> std::result::Result<ImageRecord, (usize, ImageError)> {
         let (doc, mut image_id, matched_idx) = self
             .fetch_manifest_from_idx(image_ref, initial_idx)
@@ -935,11 +976,20 @@ impl RegistryClient {
             }
         };
 
-        self.materialize_pulled_manifest(db, image_ref, opts, active_idx, image_id, manifest)
-            .await
-            .map_err(|e| (active_idx, e))
+        self.materialize_pulled_manifest(
+            db,
+            image_ref,
+            opts,
+            active_idx,
+            image_id,
+            manifest,
+            allow_reflink,
+        )
+        .await
+        .map_err(|e| (active_idx, e))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn materialize_pulled_manifest(
         &self,
         db: &ImageDb,
@@ -948,6 +998,7 @@ impl RegistryClient {
         preferred_idx: usize,
         mut image_id: String,
         manifest: crate::spec::OciImageManifest,
+        allow_reflink: bool,
     ) -> Result<ImageRecord> {
         let source_ref = tag_ref;
         let manifest_bytes = serde_json::to_vec(&manifest)?;
@@ -986,23 +1037,171 @@ impl RegistryClient {
                 .unwrap_or_else(|| vm_config.defaults.disk_gb.saturating_mul(1024 * 1024 * 1024));
 
             let chunk_digests: Vec<String> = chunks.iter().map(|c| c.digest.clone()).collect();
+            let delta_digests: Vec<String> = deltas.iter().map(|d| d.digest.clone()).collect();
+
+            // Zero-redownload optimization for derived images: if a local parent image already has
+            // identical base-disk chunks and a read-only `base.raw`, skip all base-chunk HTTP
+            // downloads and only pull the remaining compact `qcow2+zstd` delta layer(s).
+            let local_parent = if !chunks.is_empty() {
+                db.find_matching_base_parent(&chunk_digests, &delta_digests)?
+            } else {
+                None
+            };
 
             let boot_dir = if let Some(boot_layer) = manifest.boot_layer() {
                 let target_boot = img_dir.join("boot");
-                self.stream_boot_layer(
-                    source_ref,
-                    boot_layer.digest.as_str(),
-                    &target_boot,
-                    preferred_idx,
-                )
-                .await?;
+                let reused_parent_boot = local_parent
+                    .as_ref()
+                    .and_then(|(parent_rec, _)| {
+                        let same_digest = parent_rec
+                            .manifest
+                            .boot_layer()
+                            .is_some_and(|pb| pb.digest == boot_layer.digest);
+                        if same_digest {
+                            parent_rec.boot_dir.as_ref().filter(|d| d.is_dir())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(parent_boot_src) = reused_parent_boot {
+                    if parent_boot_src != &target_boot {
+                        copy_dir_recursive_local(parent_boot_src, &target_boot)?;
+                    }
+                } else {
+                    self.stream_boot_layer(
+                        source_ref,
+                        boot_layer.digest.as_str(),
+                        &target_boot,
+                        preferred_idx,
+                    )
+                    .await?;
+                }
                 Some(target_boot)
             } else {
                 None
             };
 
-            let final_raw = img_dir.join("base.raw");
-            if !chunks.is_empty() || !deltas.is_empty() {
+            let mut final_disk_path: Option<PathBuf> = None;
+            let mut base_disk_format: Option<String> = None;
+            let mut parent_base_image_id: Option<String> = None;
+
+            if let Some((parent_rec, matched_delta_count)) = local_parent {
+                let parent_base_raw = db.resolved_base_disk_path(&parent_rec)?;
+                let remaining_deltas = &deltas[matched_delta_count..];
+
+                if remaining_deltas.len() <= 1 {
+                    let downloaded_delta = if let Some(delta) = remaining_deltas.first() {
+                        let tmp_delta = db.staging_dir().join(format!(
+                            ".delta-{}-{}.qcow2.zst",
+                            std::process::id(),
+                            uuid::Uuid::new_v4()
+                        ));
+                        self.download_blob_to_file(
+                            source_ref,
+                            &delta.digest,
+                            &tmp_delta,
+                            preferred_idx,
+                        )
+                        .await?;
+                        Some(tmp_delta)
+                    } else {
+                        None
+                    };
+
+                    let p_raw = parent_base_raw.clone();
+                    let d_path = downloaded_delta.clone();
+                    let idir = img_dir.clone();
+                    let seal = opts.seal_readonly;
+                    let flatten = opts.flatten;
+                    let mat_res = tokio::task::spawn_blocking(move || {
+                        materialize_delta_disk_from_parent(
+                            &p_raw,
+                            d_path.as_deref(),
+                            &idir,
+                            disk_virtual_size,
+                            seal,
+                            flatten,
+                            allow_reflink,
+                        )
+                    })
+                    .await
+                    .map_err(|e| ImageError::Io(io::Error::other(e.to_string())))?;
+
+                    if let Some(ref tmp_d) = downloaded_delta {
+                        let _ = fs::remove_file(tmp_d);
+                    }
+                    let mat = mat_res?;
+                    if mat.backed_by_parent {
+                        parent_base_image_id = Some(parent_rec.id.clone());
+                    }
+                    base_disk_format = Some(mat.format.to_string());
+                    final_disk_path = Some(mat.path);
+                } else {
+                    // Multiple unapplied delta layers on top of the local parent: clone parent
+                    // `base.raw` once and apply all remaining deltas in place to keep depth <= 2.
+                    let final_raw = img_dir.join("base.raw");
+                    let stale_qcow2 = img_dir.join("base.qcow2");
+                    let tmp_raw = img_dir.join(format!(
+                        ".pull-parent-{}-{}.raw.tmp",
+                        std::process::id(),
+                        uuid::Uuid::new_v4()
+                    ));
+                    let p_raw = parent_base_raw.clone();
+                    let dst_clone = tmp_raw.clone();
+                    tokio::task::spawn_blocking(move || clone_raw_cow_or_sparse(&p_raw, &dst_clone))
+                        .await
+                        .map_err(|e| ImageError::Io(io::Error::other(e.to_string())))??;
+
+                    for delta in remaining_deltas {
+                        let tmp_delta = db.staging_dir().join(format!(
+                            ".delta-{}-{}.qcow2.zst",
+                            std::process::id(),
+                            uuid::Uuid::new_v4()
+                        ));
+                        if let Err(err) = self
+                            .download_blob_to_file(
+                                source_ref,
+                                &delta.digest,
+                                &tmp_delta,
+                                preferred_idx,
+                            )
+                            .await
+                        {
+                            let _ = fs::remove_file(&tmp_delta);
+                            let _ = fs::remove_file(&tmp_raw);
+                            return Err(err);
+                        }
+                        let t_raw = tmp_raw.clone();
+                        let t_delta = tmp_delta.clone();
+                        let apply_res = tokio::task::spawn_blocking(move || {
+                            apply_qcow2_delta_in_place(&t_raw, &t_delta)
+                        })
+                        .await
+                        .map_err(|e| ImageError::Io(io::Error::other(e.to_string())))?;
+                        let _ = fs::remove_file(&tmp_delta);
+                        if let Err(err) = apply_res {
+                            let _ = fs::remove_file(&tmp_raw);
+                            return Err(err);
+                        }
+                    }
+
+                    if opts.seal_readonly {
+                        seal_file_readonly(&tmp_raw)?;
+                    }
+                    if final_raw.exists() {
+                        let _ = make_file_writable(&final_raw);
+                    }
+                    fs::rename(&tmp_raw, &final_raw)?;
+                    if stale_qcow2.exists() {
+                        let _ = make_file_writable(&stale_qcow2);
+                        let _ = fs::remove_file(&stale_qcow2);
+                    }
+                    base_disk_format = Some("raw".to_string());
+                    final_disk_path = Some(final_raw);
+                }
+            } else if !chunks.is_empty() || !deltas.is_empty() {
+                let final_raw = img_dir.join("base.raw");
+                let stale_qcow2 = img_dir.join("base.qcow2");
                 let tmp_raw = img_dir.join(format!(
                     ".pull-{}-{}.raw.tmp",
                     std::process::id(),
@@ -1053,55 +1252,63 @@ impl RegistryClient {
                 writer.sync_all()?;
                 drop(writer);
 
-                let mut current_raw = tmp_raw;
                 for delta in deltas {
                     let tmp_delta = db.staging_dir().join(format!(
                         ".delta-{}-{}.qcow2.zst",
                         std::process::id(),
                         uuid::Uuid::new_v4()
                     ));
-                    self.download_blob_to_file(
-                        source_ref,
-                        &delta.digest,
-                        &tmp_delta,
-                        preferred_idx,
-                    )
-                    .await?;
-                    let merged_tmp = img_dir.join(format!(
-                        ".merged-{}-{}.raw.tmp",
-                        std::process::id(),
-                        uuid::Uuid::new_v4()
-                    ));
-                    let base_clone = current_raw.clone();
-                    let delta_clone = tmp_delta.clone();
-                    let out_clone = merged_tmp.clone();
+                    if let Err(err) = self
+                        .download_blob_to_file(source_ref, &delta.digest, &tmp_delta, preferred_idx)
+                        .await
+                    {
+                        let _ = fs::remove_file(&tmp_delta);
+                        let _ = fs::remove_file(&tmp_raw);
+                        return Err(err);
+                    }
+                    let t_raw = tmp_raw.clone();
+                    let t_delta = tmp_delta.clone();
                     let merge_res = tokio::task::spawn_blocking(move || {
-                        apply_qcow2_delta_to_raw(&base_clone, &delta_clone, &out_clone, false)
+                        apply_qcow2_delta_in_place(&t_raw, &t_delta)
                     })
                     .await
                     .map_err(|e| ImageError::Io(io::Error::other(e.to_string())))?;
                     let _ = fs::remove_file(&tmp_delta);
-                    let _ = fs::remove_file(&current_raw);
-                    merge_res?;
-                    current_raw = merged_tmp;
+                    if let Err(err) = merge_res {
+                        let _ = fs::remove_file(&tmp_raw);
+                        return Err(err);
+                    }
                 }
 
                 if opts.seal_readonly {
-                    seal_file_readonly(&current_raw)?;
+                    seal_file_readonly(&tmp_raw)?;
                 }
-                fs::rename(&current_raw, &final_raw)?;
+                if final_raw.exists() {
+                    let _ = make_file_writable(&final_raw);
+                }
+                fs::rename(&tmp_raw, &final_raw)?;
+                if stale_qcow2.exists() {
+                    let _ = make_file_writable(&stale_qcow2);
+                    let _ = fs::remove_file(&stale_qcow2);
+                }
+                base_disk_format = Some("raw".to_string());
+                final_disk_path = Some(final_raw);
             }
 
-            let (base_raw_path, allocated_size, raw_fingerprint) = if final_raw.exists() {
-                (
-                    Some(final_raw.clone()),
-                    sparse_allocated_bytes(&final_raw),
-                    Some(compute_raw_fingerprint(&final_raw)?),
-                )
-            } else {
-                (None, 0, None)
-            };
+            let (base_raw_path, allocated_size, raw_fingerprint) =
+                if let Some(ref p) = final_disk_path
+                    && p.exists()
+                {
+                    (
+                        Some(p.clone()),
+                        sparse_allocated_bytes(p),
+                        Some(compute_raw_fingerprint(p)?),
+                    )
+                } else {
+                    (None, 0, None)
+                };
 
+            let base_chunk_digests = chunk_digests.clone();
             let record = ImageRecord {
                 id: image_id,
                 config_digest,
@@ -1116,6 +1323,9 @@ impl RegistryClient {
                 chunk_digests,
                 blob_digests,
                 raw_fingerprint,
+                parent_base_image_id,
+                base_disk_format,
+                base_chunk_digests,
                 created_at: now_rfc3339(),
             };
             db.put_image(record.clone(), Some(tag_ref))?;
@@ -1164,6 +1374,9 @@ impl RegistryClient {
                 chunk_digests: Vec::new(),
                 blob_digests,
                 raw_fingerprint: None,
+                parent_base_image_id: None,
+                base_disk_format: None,
+                base_chunk_digests: Vec::new(),
                 created_at: now_rfc3339(),
             };
             db.put_image(record.clone(), Some(tag_ref))?;
@@ -1569,6 +1782,22 @@ pub fn manifest_accept_headers() -> HeaderMap {
     map
 }
 
+fn copy_dir_recursive_local(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)?;
+        if meta.is_dir() {
+            copy_dir_recursive_local(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
 fn is_transient_status(status: StatusCode) -> bool {
     matches!(
         status,
@@ -1858,6 +2087,266 @@ mod tests {
         assert!(leftovers.is_empty(), "failed download must leave zero .dl.tmp files");
 
         srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn pull_derived_image_reuses_local_parent_with_zero_base_chunk_http_requests() {
+        use std::io::{Seek, SeekFrom};
+        use crate::chunker::{DELTA_QCOW2_CLUSTER_SIZE, PackOptions, sha256_file};
+        use crate::imagedb::{DeltaImportRequest, LocalImportRequest};
+
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/scratch")
+            .join(format!("reg-zero-redl-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let db_build = ImageDb::open(tmp_dir.join("db-build")).unwrap();
+        let csz = DELTA_QCOW2_CLUSTER_SIZE;
+        let base_raw = tmp_dir.join("base.raw");
+        {
+            let mut f = File::create(&base_raw).unwrap();
+            let mut pat = vec![0u8; csz as usize];
+            for idx in 0..16u64 {
+                for (i, b) in pat.iter_mut().enumerate() {
+                    *b = ((idx as usize * 19 + i * 7 + 3) & 0xFF) as u8;
+                }
+                f.write_all(&pat).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        let mod_raw = tmp_dir.join("mod.raw");
+        fs::copy(&base_raw, &mod_raw).unwrap();
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&mod_raw).unwrap();
+            f.seek(SeekFrom::Start(3 * csz)).unwrap();
+            f.write_all(&vec![0xBEu8; csz as usize]).unwrap();
+            f.sync_all().unwrap();
+        }
+        let boot_dir = tmp_dir.join("boot");
+        fs::create_dir_all(&boot_dir).unwrap();
+        fs::write(boot_dir.join("vmlinuz"), b"kernel-test-v1").unwrap();
+
+        // Start a counting in-memory OCI mock registry.
+        type ManifestStore = Arc<Mutex<HashMap<String, (String, Vec<u8>)>>>;
+        let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let manifests: ManifestStore = Arc::new(Mutex::new(HashMap::new()));
+        let blob_get_counts: Arc<Mutex<HashMap<String, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let blobs_srv = blobs.clone();
+        let manifests_srv = manifests.clone();
+        let counts_srv = blob_get_counts.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let blobs = blobs_srv.clone();
+                let manifests = manifests_srv.clone();
+                let counts = counts_srv.clone();
+                tokio::spawn(async move {
+                    let Ok((method, target, _headers, _body)) = read_req(&mut stream).await else {
+                        return;
+                    };
+                    if let Some((_, rest)) = target.split_once("/manifests/") {
+                        let entry = manifests.lock().unwrap().get(rest).cloned();
+                        if let Some((ct, bytes)) = entry {
+                            let dg = sha256_digest(&bytes);
+                            let _ = write_resp(
+                                &mut stream,
+                                200,
+                                "OK",
+                                &[("Content-Type", &ct), ("Docker-Content-Digest", &dg)],
+                                &bytes,
+                            )
+                            .await;
+                        } else {
+                            let _ = write_resp(&mut stream, 404, "Not Found", &[], b"").await;
+                        }
+                    } else if let Some((_, digest)) = target.split_once("/blobs/") {
+                        if method == "GET" {
+                            let mut map = counts.lock().unwrap();
+                            *map.entry(digest.to_string()).or_insert(0) += 1;
+                        }
+                        let payload = blobs.lock().unwrap().get(digest).cloned();
+                        if let Some(bytes) = payload {
+                            let _ = write_resp(&mut stream, 200, "OK", &[], &bytes).await;
+                        } else {
+                            let _ = write_resp(&mut stream, 404, "Not Found", &[], b"").await;
+                        }
+                    } else {
+                        let _ = write_resp(&mut stream, 404, "Not Found", &[], b"").await;
+                    }
+                });
+            }
+        });
+
+        let pack_opts = PackOptions {
+            chunk_size: 2 * 1024 * 1024, // produces 2 chunks for 4 MiB disk
+            zstd_level: 1,
+            threads: 2,
+            skip_zero_chunks: true,
+        };
+        let ref_v0 = ImageRef::parse(&format!("{host}/oskit/app:v0")).unwrap();
+        let rec_v0 = db_build
+            .import_local_raw_image(LocalImportRequest {
+                tag: ref_v0.clone(),
+                config: VmImageConfig::default_for("linux", "amd64"),
+                raw_path: base_raw.clone(),
+                boot_dir: Some(boot_dir),
+                pack_options: pack_opts.clone(),
+                seal_readonly: true,
+            })
+            .unwrap();
+        assert_eq!(rec_v0.chunk_digests.len(), 2);
+
+        let ref_v1 = ImageRef::parse(&format!("{host}/oskit/app:v1")).unwrap();
+        let mut cfg_v1 = rec_v0.config.clone();
+        cfg_v1.runtime.env.push("DERIVED=1".to_string());
+        let rec_v1 = db_build
+            .import_delta_image(DeltaImportRequest {
+                parent_ref_or_id: rec_v0.id.clone(),
+                tag: Some(ref_v1.clone()),
+                config: cfg_v1,
+                modified_disk_path: Some(mod_raw.clone()),
+                boot_dir: None,
+                pack_options: pack_opts,
+                seal_readonly: true,
+            })
+            .unwrap();
+        assert_eq!(rec_v1.manifest.delta_layers().len(), 1);
+        let delta_digest = rec_v1.manifest.delta_layers()[0].digest.clone();
+
+        // Populate mock registry with all blobs and manifests of v0 and v1.
+        for rec in [&rec_v0, &rec_v1] {
+            for d in &rec.blob_digests {
+                if let Ok(bytes) = db_build.read_blob(d) {
+                    blobs.lock().unwrap().insert(d.clone(), bytes);
+                }
+            }
+        }
+        manifests.lock().unwrap().insert(
+            "v0".to_string(),
+            (
+                MEDIA_TYPE_OCI_MANIFEST.to_string(),
+                serde_json::to_vec(&rec_v0.manifest).unwrap(),
+            ),
+        );
+        manifests.lock().unwrap().insert(
+            "v1".to_string(),
+            (
+                MEDIA_TYPE_OCI_MANIFEST.to_string(),
+                serde_json::to_vec(&rec_v1.manifest).unwrap(),
+            ),
+        );
+
+        let client = RegistryClient::new(RegistryConfig::default()).unwrap();
+
+        // 1. Pull v0 into clean db_pull -> downloads base chunks.
+        let db_pull = ImageDb::open(tmp_dir.join("db-pull")).unwrap();
+        let pulled_v0 = client
+            .pull_image(&db_pull, &ref_v0, PullOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(pulled_v0.base_chunk_digests, rec_v0.chunk_digests);
+        for chunk_d in &rec_v0.chunk_digests {
+            assert_eq!(
+                blob_get_counts.lock().unwrap().get(chunk_d).copied().unwrap_or(0),
+                1,
+                "initial pull of v0 must download base chunk {chunk_d} once"
+            );
+        }
+
+        // Clear HTTP GET counters before pulling derived v1!
+        blob_get_counts.lock().unwrap().clear();
+
+        // 2. Pull derived v1 (default Reflink path): MUST issue ZERO HTTP GETs for base chunks!
+        let pulled_v1 = client
+            .pull_image_with_opts(&db_pull, &ref_v1, PullOptions::default(), false)
+            .await
+            .unwrap();
+        for chunk_d in &rec_v0.chunk_digests {
+            assert_eq!(
+                blob_get_counts.lock().unwrap().get(chunk_d).copied().unwrap_or(0),
+                0,
+                "derived pull must NOT re-download base chunk {chunk_d}"
+            );
+        }
+        assert_eq!(
+            blob_get_counts
+                .lock()
+                .unwrap()
+                .get(&delta_digest)
+                .copied()
+                .unwrap_or(0),
+            1,
+            "derived pull must download the compact delta layer once"
+        );
+        assert_eq!(
+            sha256_file(pulled_v1.base_raw_path.as_ref().unwrap()).unwrap(),
+            sha256_file(&mod_raw).unwrap()
+        );
+
+        // 3. Pull derived v1 on simulated non-Reflink host (flatten=false -> base.qcow2 backed by v0)!
+        let db_pull_noreflink = ImageDb::open(tmp_dir.join("db-pull-noreflink")).unwrap();
+        let parent_nr = client
+            .pull(&db_pull_noreflink, &ref_v0, PullOptions::default())
+            .await
+            .unwrap();
+        blob_get_counts.lock().unwrap().clear();
+
+        let pulled_v1_qcow2 = client
+            .pull_with_reflink_control(
+                &db_pull_noreflink,
+                &ref_v1,
+                PullOptions {
+                    flatten: false,
+                    ..PullOptions::default()
+                },
+                false, // simulate ext4/NTFS
+            )
+            .await
+            .unwrap();
+        for chunk_d in &rec_v0.chunk_digests {
+            assert_eq!(
+                blob_get_counts.lock().unwrap().get(chunk_d).copied().unwrap_or(0),
+                0,
+                "no-reflink derived pull must NOT re-download base chunk {chunk_d}"
+            );
+        }
+        assert_eq!(pulled_v1_qcow2.base_disk_format.as_deref(), Some("qcow2"));
+        assert_eq!(
+            pulled_v1_qcow2.parent_base_image_id.as_deref(),
+            Some(parent_nr.id.as_str())
+        );
+        let qcow2_path = db_pull_noreflink
+            .resolved_base_disk_path(&pulled_v1_qcow2)
+            .unwrap();
+        assert!(oskit_store::is_qcow2_file(&qcow2_path).unwrap());
+        let flat_check = tmp_dir.join("pulled-qcow2-flat.raw");
+        oskit_store::convert_qcow2_to_raw(&qcow2_path, &flat_check).unwrap();
+        assert_eq!(sha256_file(&flat_check).unwrap(), sha256_file(&mod_raw).unwrap());
+
+        srv.abort();
+        // Unseal read-only files before cleanup.
+        fn unseal_all(p: &Path) {
+            if let Ok(rd) = fs::read_dir(p) {
+                for e in rd.flatten() {
+                    let ep = e.path();
+                    if ep.is_dir() {
+                        unseal_all(&ep);
+                    } else {
+                        let _ = make_file_writable(&ep);
+                    }
+                }
+            }
+        }
+        unseal_all(&tmp_dir);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1,17 +1,23 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreError, StoreResult};
+use crate::l1_root::DiskFormat;
 
 pub const QCOW2_CLUSTER_BITS: u32 = 18; // 256 KiB
 pub const QCOW2_CLUSTER_SIZE: u64 = 1 << QCOW2_CLUSTER_BITS;
 pub const QCOW2_SUBCLUSTER_SIZE: u64 = QCOW2_CLUSTER_SIZE / 32; // 8 KiB (extended_l2=on)
 pub const QCOW2_CREATE_OPTIONS: &str = "cluster_size=256k,lazy_refcounts=on,extended_l2=on";
+/// Maximum allowed backing depth for instance root overlays (`instance.qcow2 -> base.qcow2 -> base.raw`).
+pub const MAX_ROOT_QCOW2_BACKING_DEPTH: usize = 2;
+/// Hard ceiling when walking qcow2 backing chains during inspection.
+const MAX_INSPECT_BACKING_CHAIN_DEPTH: usize = 16;
 
 const QCOW2_MAGIC: &[u8; 4] = b"QFI\xfb";
 const QCOW2_VERSION_2: u32 = 2;
@@ -39,6 +45,420 @@ pub enum Qcow2CreateMethod {
     NativeRustHeader,
 }
 
+/// Parsed metadata from a `qcow2` v2/v3 file header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Qcow2HeaderInfo {
+    pub version: u32,
+    pub virtual_size: u64,
+    pub cluster_bits: u32,
+    /// Resolved backing file path (absolute if stored as absolute, or resolved relative to the qcow2 parent).
+    pub backing_file: Option<PathBuf>,
+    /// Raw UTF-8 backing path string stored inside the header.
+    pub backing_file_raw: Option<String>,
+    /// Optional backing format from the `0xE2792ACA` header extension (`"raw"`, `"qcow2"`, etc.).
+    pub backing_format: Option<String>,
+}
+
+fn normalize_backing_abs_path(path: &Path) -> PathBuf {
+    let raw_canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = raw_canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            raw_canon
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        raw_canon
+    }
+}
+
+/// Returns `true` when `path` begins with the `qcow2` magic bytes (`QFI\xfb`).
+pub fn is_qcow2_file(path: &Path) -> StoreResult<bool> {
+    let mut f = File::open(path).map_err(|e| StoreError::io_path(path, e))?;
+    let mut magic = [0u8; 4];
+    let n = f
+        .read(&mut magic)
+        .map_err(|e| StoreError::io_path(path, e))?;
+    Ok(n == 4 && &magic == QCOW2_MAGIC)
+}
+
+/// Detects whether `path` is a `qcow2` image or a `raw` disk by checking the `QFI\xfb` magic
+/// header first, and treating a `.qcow2` extension as `Qcow2` so corrupted `.qcow2` files are
+/// caught rather than silently opened as raw disks.
+pub fn detect_disk_format(path: &Path) -> StoreResult<DiskFormat> {
+    if is_qcow2_file(path)? {
+        return Ok(DiskFormat::Qcow2);
+    }
+    let has_qcow2_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("qcow2"));
+    if has_qcow2_ext {
+        return Ok(DiskFormat::Qcow2);
+    }
+    Ok(DiskFormat::Raw)
+}
+
+/// Inspects a `qcow2` v2/v3 header and extracts virtual size, cluster bits, backing file, and
+/// backing format extension without invoking external `qemu-img`.
+pub fn inspect_qcow2_header(path: &Path) -> StoreResult<Qcow2HeaderInfo> {
+    let mut f = File::open(path).map_err(|e| StoreError::io_path(path, e))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| StoreError::io_path(path, e))?
+        .len();
+    if file_len < 72 {
+        return Err(StoreError::Qcow2(
+            "qcow2 header truncated (< 72 bytes)".to_string(),
+        ));
+    }
+
+    let mut hdr = [0u8; 104];
+    let hdr_read = file_len.min(104) as usize;
+    read_exact_at(&mut f, path, 0, &mut hdr[..hdr_read])?;
+    if &hdr[0..4] != QCOW2_MAGIC {
+        return Err(StoreError::Qcow2("invalid qcow2 magic".to_string()));
+    }
+    let version = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+    if version != QCOW2_VERSION_2 && version != QCOW2_VERSION_3 {
+        return Err(StoreError::Qcow2(format!(
+            "unsupported qcow2 version {version}"
+        )));
+    }
+    let header_len = if version == QCOW2_VERSION_3 {
+        if hdr_read < 104 {
+            return Err(StoreError::Qcow2(
+                "qcow2 v3 header truncated (< 104 bytes)".to_string(),
+            ));
+        }
+        let hlen = u32::from_be_bytes(hdr[100..104].try_into().unwrap()) as usize;
+        if hlen < 104 {
+            return Err(StoreError::Qcow2(format!(
+                "invalid qcow2 v3 header_length {hlen}"
+            )));
+        }
+        hlen
+    } else {
+        72usize
+    };
+
+    let backing_offset = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+    let backing_size = u32::from_be_bytes(hdr[16..20].try_into().unwrap()) as usize;
+    let cluster_bits = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
+    if !(QCOW2_MIN_CLUSTER_BITS..=QCOW2_MAX_CLUSTER_BITS).contains(&cluster_bits) {
+        return Err(StoreError::Qcow2(format!(
+            "invalid qcow2 cluster_bits {cluster_bits}"
+        )));
+    }
+    let cluster_size = 1u64 << cluster_bits;
+    let virtual_size = u64::from_be_bytes(hdr[24..32].try_into().unwrap());
+
+    if backing_size > QCOW2_MAX_BACKING_SIZE {
+        return Err(StoreError::Qcow2(format!(
+            "qcow2 backing_file_size {backing_size} exceeds {QCOW2_MAX_BACKING_SIZE}-byte limit"
+        )));
+    }
+
+    let (backing_file, backing_file_raw) = if backing_offset != 0 && backing_size > 0 {
+        if backing_offset
+            .checked_add(backing_size as u64)
+            .is_none_or(|end| end > file_len)
+        {
+            return Err(StoreError::Qcow2(
+                "qcow2 backing file name exceeds file bounds".to_string(),
+            ));
+        }
+        let mut bpath_bytes = vec![0u8; backing_size];
+        read_exact_at(&mut f, path, backing_offset, &mut bpath_bytes)?;
+        if bpath_bytes.contains(&0) {
+            return Err(StoreError::Qcow2(
+                "qcow2 backing path contains NUL byte".to_string(),
+            ));
+        }
+        let raw_str = std::str::from_utf8(&bpath_bytes)
+            .map_err(|e| StoreError::Qcow2(format!("invalid UTF-8 backing path: {e}")))?
+            .to_string();
+        let candidate = Path::new(&raw_str);
+        if !candidate.is_absolute()
+            && candidate
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(StoreError::PathEscape { path: raw_str });
+        }
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            path.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(candidate)
+        };
+        (Some(resolved), Some(raw_str))
+    } else {
+        (None, None)
+    };
+
+    // Parse header extensions within cluster 0 (up to backing_offset if present).
+    let ext_limit = {
+        let mut lim = file_len.min(cluster_size);
+        if backing_offset > header_len as u64 && backing_offset < lim {
+            lim = backing_offset;
+        }
+        lim as usize
+    };
+    let mut backing_format = None;
+    if ext_limit > header_len {
+        let mut ext_buf = vec![0u8; ext_limit - header_len];
+        read_exact_at(&mut f, path, header_len as u64, &mut ext_buf)?;
+        let mut pos = 0usize;
+        while pos + 8 <= ext_buf.len() {
+            let ext_type = u32::from_be_bytes(ext_buf[pos..pos + 4].try_into().unwrap());
+            let ext_len = u32::from_be_bytes(ext_buf[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            if ext_type == 0 {
+                break;
+            }
+            let padded = ext_len.div_ceil(8).saturating_mul(8);
+            if pos.checked_add(padded).is_none_or(|end| end > ext_buf.len()) {
+                break;
+            }
+            if ext_type == QCOW2_EXT_BACKING_FMT
+                && let Ok(fmt) = std::str::from_utf8(&ext_buf[pos..pos + ext_len])
+            {
+                backing_format = Some(fmt.to_string());
+            }
+            pos += padded;
+        }
+    }
+
+    Ok(Qcow2HeaderInfo {
+        version,
+        virtual_size,
+        cluster_bits,
+        backing_file,
+        backing_file_raw,
+        backing_format,
+    })
+}
+
+/// Computes the number of `qcow2` layers in the backing chain starting at `path`.
+///
+/// - A raw file returns `0`.
+/// - A standalone `qcow2` or `qcow2 -> raw` returns `1`.
+/// - A `qcow2 -> qcow2 -> raw` chain returns `2`.
+///
+/// Rejects cycles, missing backing files, and chains deeper than 16.
+pub fn qcow2_backing_depth(path: &Path) -> StoreResult<usize> {
+    let mut visited = HashSet::new();
+    let mut current = path.to_path_buf();
+    let mut depth = 0usize;
+
+    loop {
+        let meta = fs::metadata(&current).map_err(|e| StoreError::io_path(&current, e))?;
+        if !meta.is_file() {
+            return Err(StoreError::Qcow2(format!(
+                "backing path {:?} is not a regular file",
+                current
+            )));
+        }
+        let canon = fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
+        if !visited.insert(canon) {
+            return Err(StoreError::Qcow2(format!(
+                "qcow2 backing chain cycle detected at {:?}",
+                current
+            )));
+        }
+
+        if detect_disk_format(&current)? == DiskFormat::Raw {
+            return Ok(depth);
+        }
+
+        depth += 1;
+        if depth > MAX_INSPECT_BACKING_CHAIN_DEPTH {
+            return Err(StoreError::Qcow2(format!(
+                "qcow2 backing chain depth exceeds limit ({MAX_INSPECT_BACKING_CHAIN_DEPTH})"
+            )));
+        }
+
+        let info = inspect_qcow2_header(&current)?;
+        match info.backing_file {
+            Some(next) => {
+                current = next;
+            }
+            None => return Ok(depth),
+        }
+    }
+}
+
+/// Rewrites the `backing_file` header and `0xE2792ACA` backing-format extension of an existing
+/// `qcow2` v2/v3 image in place (pure Rust, zero `qemu-img` dependency).
+pub fn rewrite_qcow2_backing_file(
+    qcow2_path: &Path,
+    backing_path: &Path,
+    backing_format: DiskFormat,
+) -> StoreResult<()> {
+    let backing_abs = normalize_backing_abs_path(backing_path);
+    let backing_str = backing_abs.to_string_lossy();
+    let backing_bytes = backing_str.as_bytes();
+    if backing_bytes.is_empty() {
+        return Err(StoreError::Qcow2("backing file path is empty".to_string()));
+    }
+    if backing_bytes.len() > QCOW2_MAX_BACKING_SIZE {
+        return Err(StoreError::Qcow2(format!(
+            "backing file path exceeds qcow2 {QCOW2_MAX_BACKING_SIZE}-byte limit"
+        )));
+    }
+
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(qcow2_path)
+        .map_err(|e| StoreError::io_path(qcow2_path, e))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| StoreError::io_path(qcow2_path, e))?
+        .len();
+    if file_len < 72 {
+        return Err(StoreError::Qcow2(
+            "qcow2 header truncated (< 72 bytes)".to_string(),
+        ));
+    }
+
+    let mut fixed = [0u8; 104];
+    let fixed_read = file_len.min(104) as usize;
+    read_exact_at(&mut f, qcow2_path, 0, &mut fixed[..fixed_read])?;
+    if &fixed[0..4] != QCOW2_MAGIC {
+        return Err(StoreError::Qcow2("invalid qcow2 magic".to_string()));
+    }
+    let version = u32::from_be_bytes(fixed[4..8].try_into().unwrap());
+    if version != QCOW2_VERSION_2 && version != QCOW2_VERSION_3 {
+        return Err(StoreError::Qcow2(format!(
+            "unsupported qcow2 version {version}"
+        )));
+    }
+    let header_len = if version == QCOW2_VERSION_3 {
+        if fixed_read < 104 {
+            return Err(StoreError::Qcow2(
+                "qcow2 v3 header truncated (< 104 bytes)".to_string(),
+            ));
+        }
+        let hlen = u32::from_be_bytes(fixed[100..104].try_into().unwrap()) as usize;
+        if hlen < 104 {
+            return Err(StoreError::Qcow2(format!(
+                "invalid qcow2 v3 header_length {hlen}"
+            )));
+        }
+        hlen
+    } else {
+        72usize
+    };
+
+    let old_backing_off = u64::from_be_bytes(fixed[8..16].try_into().unwrap());
+    let cluster_bits = u32::from_be_bytes(fixed[20..24].try_into().unwrap());
+    if !(QCOW2_MIN_CLUSTER_BITS..=QCOW2_MAX_CLUSTER_BITS).contains(&cluster_bits) {
+        return Err(StoreError::Qcow2(format!(
+            "invalid qcow2 cluster_bits {cluster_bits}"
+        )));
+    }
+    let cluster_size = 1usize << cluster_bits;
+    if file_len < cluster_size as u64 {
+        return Err(StoreError::Qcow2(
+            "qcow2 file shorter than first header cluster".to_string(),
+        ));
+    }
+    let l1_offset = u64::from_be_bytes(fixed[40..48].try_into().unwrap());
+    let reftable_offset = u64::from_be_bytes(fixed[48..56].try_into().unwrap());
+    if (l1_offset != 0 && l1_offset < cluster_size as u64)
+        || (reftable_offset != 0 && reftable_offset < cluster_size as u64)
+    {
+        return Err(StoreError::Qcow2(
+            "qcow2 metadata overlaps header cluster 0".to_string(),
+        ));
+    }
+
+    let mut cluster0 = vec![0u8; cluster_size];
+    read_exact_at(&mut f, qcow2_path, 0, &mut cluster0)?;
+
+    // Preserve any existing header extensions other than QCOW2_EXT_BACKING_FMT.
+    let ext_scan_end = if old_backing_off > header_len as u64
+        && old_backing_off < cluster_size as u64
+    {
+        old_backing_off as usize
+    } else {
+        cluster_size
+    };
+    let mut preserved_exts: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut pos = header_len;
+    while pos + 8 <= ext_scan_end {
+        let ext_type = u32::from_be_bytes(cluster0[pos..pos + 4].try_into().unwrap());
+        let ext_len = u32::from_be_bytes(cluster0[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if ext_type == 0 {
+            break;
+        }
+        let padded = ext_len.div_ceil(8).saturating_mul(8);
+        if pos.checked_add(padded).is_none_or(|end| end > ext_scan_end) {
+            break;
+        }
+        if ext_type != QCOW2_EXT_BACKING_FMT {
+            preserved_exts.push((ext_type, cluster0[pos..pos + ext_len].to_vec()));
+        }
+        pos += padded;
+    }
+
+    // Rebuild extension area + backing path inside cluster 0.
+    cluster0[header_len..].fill(0);
+    let mut cursor = header_len;
+    let write_ext = |buf: &mut [u8], cur: &mut usize, ext_type: u32, payload: &[u8]| -> StoreResult<()> {
+        let padded = payload.len().div_ceil(8).saturating_mul(8);
+        let needed = 8 + padded;
+        if *cur + needed + 8 > buf.len() {
+            return Err(StoreError::Qcow2(
+                "qcow2 header extensions overflow first cluster".to_string(),
+            ));
+        }
+        buf[*cur..*cur + 4].copy_from_slice(&ext_type.to_be_bytes());
+        buf[*cur + 4..*cur + 8].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        *cur += 8;
+        buf[*cur..*cur + payload.len()].copy_from_slice(payload);
+        *cur += padded;
+        Ok(())
+    };
+
+    for (ext_type, payload) in &preserved_exts {
+        write_ext(&mut cluster0, &mut cursor, *ext_type, payload)?;
+    }
+    write_ext(
+        &mut cluster0,
+        &mut cursor,
+        QCOW2_EXT_BACKING_FMT,
+        backing_format.as_qemu_str().as_bytes(),
+    )?;
+
+    // 8-byte end-of-extensions marker (zeros already filled).
+    cursor += 8;
+    let backing_offset = cursor as u64;
+    if cursor + backing_bytes.len() > cluster_size {
+        return Err(StoreError::Qcow2(
+            "backing file path exceeds first qcow2 cluster".to_string(),
+        ));
+    }
+    cluster0[cursor..cursor + backing_bytes.len()].copy_from_slice(backing_bytes);
+    cluster0[8..16].copy_from_slice(&backing_offset.to_be_bytes());
+    cluster0[16..20].copy_from_slice(&(backing_bytes.len() as u32).to_be_bytes());
+
+    write_all_at(&mut f, qcow2_path, 0, &cluster0)?;
+    f.sync_all()
+        .map_err(|e| StoreError::io_path(qcow2_path, e))?;
+    Ok(())
+}
+
 /// Locate `qemu-img` via `OSKIT_QEMU_IMG` or `PATH`.
 pub fn find_qemu_img() -> Option<PathBuf> {
     if let Ok(explicit) = env::var("OSKIT_QEMU_IMG") {
@@ -61,34 +481,36 @@ pub fn find_qemu_img() -> Option<PathBuf> {
     None
 }
 
-/// Create a single-layer `qcow2 v3` overlay backed by `base_raw` with:
-/// `cluster_size=256k,lazy_refcounts=on,extended_l2=on`.
-/// Prefers `qemu-img`, falling back to the pure-Rust minimal valid qcow2 v3 writer.
+/// Create a single-layer `qcow2 v3` overlay backed by `base_disk` (`base.raw` or read-only
+/// `base.qcow2`) with `cluster_size=256k,lazy_refcounts=on,extended_l2=on`.
+/// Auto-detects the backing format and prefers `qemu-img`, falling back to the pure-Rust writer.
 pub fn create_qcow2_overlay(
     base_raw: &Path,
+    overlay_path: &Path,
+    virtual_size_bytes: Option<u64>,
+) -> StoreResult<Qcow2CreateMethod> {
+    let backing_format = detect_disk_format(base_raw)?;
+    create_qcow2_overlay_with_format(base_raw, backing_format, overlay_path, virtual_size_bytes)
+}
+
+/// Create a single-layer `qcow2 v3` overlay backed by `backing_path` with an explicit
+/// `backing_format` (`Raw` or `Qcow2`).
+pub fn create_qcow2_overlay_with_format(
+    backing_path: &Path,
+    backing_format: DiskFormat,
     overlay_path: &Path,
     virtual_size_bytes: Option<u64>,
 ) -> StoreResult<Qcow2CreateMethod> {
     if let Some(parent) = overlay_path.parent() {
         fs::create_dir_all(parent).map_err(|e| StoreError::io_path(parent, e))?;
     }
-    let raw_canon = fs::canonicalize(base_raw).unwrap_or_else(|_| base_raw.to_path_buf());
-    #[cfg(windows)]
-    let base_abs = {
-        let s = raw_canon.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            PathBuf::from(format!(r"\\{rest}"))
-        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-            PathBuf::from(rest)
-        } else {
-            raw_canon
-        }
+    let base_abs = normalize_backing_abs_path(backing_path);
+    let base_size = match backing_format {
+        DiskFormat::Raw => fs::metadata(&base_abs)
+            .map_err(|e| StoreError::io_path(&base_abs, e))?
+            .len(),
+        DiskFormat::Qcow2 => inspect_qcow2_header(&base_abs)?.virtual_size,
     };
-    #[cfg(not(windows))]
-    let base_abs = raw_canon;
-    let base_size = fs::metadata(&base_abs)
-        .map_err(|e| StoreError::io_path(&base_abs, e))?
-        .len();
     let target_size = virtual_size_bytes.unwrap_or(base_size);
     if target_size < base_size {
         return Err(StoreError::CannotShrink {
@@ -103,7 +525,7 @@ pub fn create_qcow2_overlay(
             .arg("-f")
             .arg("qcow2")
             .arg("-F")
-            .arg("raw")
+            .arg(backing_format.as_qemu_str())
             .arg("-b")
             .arg(&base_abs)
             .arg("-o")
@@ -126,7 +548,7 @@ pub fn create_qcow2_overlay(
         return Ok(Qcow2CreateMethod::QemuImg);
     }
 
-    create_qcow2_overlay_native(&base_abs, overlay_path, target_size)?;
+    create_qcow2_overlay_native_with_format(&base_abs, backing_format, overlay_path, target_size)?;
     Ok(Qcow2CreateMethod::NativeRustHeader)
 }
 
@@ -137,10 +559,26 @@ pub fn create_qcow2_overlay_native(
     overlay_path: &Path,
     virtual_size_bytes: u64,
 ) -> StoreResult<()> {
+    create_qcow2_overlay_native_with_format(
+        base_raw,
+        DiskFormat::Raw,
+        overlay_path,
+        virtual_size_bytes,
+    )
+}
+
+/// Pure-Rust minimal valid `qcow2 v3` overlay generator supporting both `raw` and `qcow2` backing
+/// formats (`cluster_size=256k,lazy_refcounts=on,extended_l2=on`).
+pub fn create_qcow2_overlay_native_with_format(
+    backing_path: &Path,
+    backing_format: DiskFormat,
+    overlay_path: &Path,
+    virtual_size_bytes: u64,
+) -> StoreResult<()> {
     if let Some(parent) = overlay_path.parent() {
         fs::create_dir_all(parent).map_err(|e| StoreError::io_path(parent, e))?;
     }
-    let backing_str = base_raw.to_string_lossy();
+    let backing_str = backing_path.to_string_lossy();
     let backing_bytes = backing_str.as_bytes();
     if backing_bytes.is_empty() {
         return Err(StoreError::Qcow2("backing file path is empty".to_string()));
@@ -151,8 +589,10 @@ pub fn create_qcow2_overlay_native(
         )));
     }
 
-    // Header (104B) + backing format ext (16B) + end-of-ext marker (8B) = 128B.
-    let backing_offset = 128u64;
+    let fmt_bytes = backing_format.as_qemu_str().as_bytes();
+    let fmt_padded = fmt_bytes.len().div_ceil(8).saturating_mul(8);
+    // Header (104B) + backing format ext (8 + fmt_padded) + end-of-ext marker (8B).
+    let backing_offset = (104 + 8 + fmt_padded + 8) as u64;
     if backing_offset as usize + backing_bytes.len() > QCOW2_CLUSTER_SIZE as usize {
         return Err(StoreError::Qcow2(
             "backing file path exceeds first qcow2 cluster".to_string(),
@@ -208,11 +648,11 @@ pub fn create_qcow2_overlay_native(
     header[96..100].copy_from_slice(&QCOW2_REFCOUNT_ORDER_16BIT.to_be_bytes());
     header[100..104].copy_from_slice(&QCOW2_HEADER_LEN_V3.to_be_bytes());
 
-    // Extension: backing file format = "raw" (padded to 8 bytes).
+    // Extension: backing file format = "raw" or "qcow2" (padded to 8 bytes).
     header[104..108].copy_from_slice(&QCOW2_EXT_BACKING_FMT.to_be_bytes());
-    header[108..112].copy_from_slice(&3u32.to_be_bytes());
-    header[112..115].copy_from_slice(b"raw");
-    // Bytes 115..120 remain zero padding; bytes 120..128 are end-of-extensions (0, 0).
+    header[108..112].copy_from_slice(&(fmt_bytes.len() as u32).to_be_bytes());
+    header[112..112 + fmt_bytes.len()].copy_from_slice(fmt_bytes);
+    // Remaining padding + 8-byte end-of-extensions marker are zero-initialized.
 
     header[backing_offset as usize..backing_offset as usize + backing_bytes.len()]
         .copy_from_slice(backing_bytes);
@@ -410,8 +850,32 @@ fn is_all_zero(buf: &[u8]) -> bool {
 }
 
 /// Pure-Rust sparse qcow2 (v2/v3, standard & `extended_l2=on` 32-subcluster) -> raw flattener
-/// supporting single-layer raw-backed overlays without requiring `qemu-img` on the host.
+/// supporting up to 2-level qcow2 backing chains (`instance.qcow2 -> base.qcow2 -> base.raw`)
+/// without requiring `qemu-img` on the host.
 pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> StoreResult<()> {
+    let mut visited = HashSet::new();
+    convert_qcow2_to_raw_native_inner(overlay_path, output_raw, 0, &mut visited)
+}
+
+fn convert_qcow2_to_raw_native_inner(
+    overlay_path: &Path,
+    output_raw: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+) -> StoreResult<()> {
+    if depth >= MAX_ROOT_QCOW2_BACKING_DEPTH {
+        return Err(StoreError::Qcow2(format!(
+            "qcow2 backing chain depth exceeds native limit ({MAX_ROOT_QCOW2_BACKING_DEPTH})"
+        )));
+    }
+    let canon = fs::canonicalize(overlay_path).unwrap_or_else(|_| overlay_path.to_path_buf());
+    if !visited.insert(canon) {
+        return Err(StoreError::Qcow2(format!(
+            "qcow2 backing chain cycle detected at {:?}",
+            overlay_path
+        )));
+    }
+
     if let Some(parent) = output_raw.parent() {
         fs::create_dir_all(parent).map_err(|e| StoreError::io_path(parent, e))?;
     }
@@ -595,48 +1059,78 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
         None
     };
 
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(output_raw)
-        .map_err(|e| StoreError::io_path(output_raw, e))?;
-    out.set_len(virtual_size)
-        .map_err(|e| StoreError::io_path(output_raw, e))?;
-
-    // 1. Sparse-copy raw backing file up to `min(backing_len, virtual_size)`.
+    // 1. Populate output from backing file (either nested qcow2 up to depth 2, or raw base).
     let mut backing_copied_limit = 0u64;
-    if let Some(backing_path) = validated_backing_path {
+    let mut out = if let Some(backing_path) = validated_backing_path {
         let mut bf = File::open(&backing_path).map_err(|e| StoreError::io_path(&backing_path, e))?;
         let bf_len = bf
             .metadata()
             .map_err(|e| StoreError::io_path(&backing_path, e))?
             .len();
-        if bf_len >= 4 {
+        let backing_is_qcow2 = if bf_len >= 4 {
             let mut magic = [0u8; 4];
             read_exact_at(&mut bf, &backing_path, 0, &mut magic)?;
-            if &magic == QCOW2_MAGIC {
-                return Err(StoreError::Qcow2(
-                    "nested qcow2 backing chain requires qemu-img".to_string(),
-                ));
-            }
             bf.seek(SeekFrom::Start(0))
                 .map_err(|e| StoreError::io_path(&backing_path, e))?;
-        }
-        let copy_limit = bf_len.min(virtual_size);
-        let mut chunk = vec![0u8; (256 * 1024).min(copy_limit.max(1) as usize)];
-        let mut pos = 0u64;
-        while pos < copy_limit {
-            let want = chunk.len().min((copy_limit - pos) as usize);
-            bf.read_exact(&mut chunk[..want])
-                .map_err(|e| StoreError::io_path(&backing_path, e))?;
-            if !is_all_zero(&chunk[..want]) {
-                write_all_at(&mut out, output_raw, pos, &chunk[..want])?;
+            &magic == QCOW2_MAGIC
+        } else {
+            false
+        };
+
+        if backing_is_qcow2 {
+            drop(bf);
+            convert_qcow2_to_raw_native_inner(&backing_path, output_raw, depth + 1, visited)?;
+            let out_f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(output_raw)
+                .map_err(|e| StoreError::io_path(output_raw, e))?;
+            let flat_backing_len = out_f
+                .metadata()
+                .map_err(|e| StoreError::io_path(output_raw, e))?
+                .len();
+            out_f
+                .set_len(virtual_size)
+                .map_err(|e| StoreError::io_path(output_raw, e))?;
+            backing_copied_limit = flat_backing_len.min(virtual_size);
+            out_f
+        } else {
+            let mut out_f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(output_raw)
+                .map_err(|e| StoreError::io_path(output_raw, e))?;
+            out_f
+                .set_len(virtual_size)
+                .map_err(|e| StoreError::io_path(output_raw, e))?;
+            let copy_limit = bf_len.min(virtual_size);
+            let mut chunk = vec![0u8; (256 * 1024).min(copy_limit.max(1) as usize)];
+            let mut pos = 0u64;
+            while pos < copy_limit {
+                let want = chunk.len().min((copy_limit - pos) as usize);
+                bf.read_exact(&mut chunk[..want])
+                    .map_err(|e| StoreError::io_path(&backing_path, e))?;
+                if !is_all_zero(&chunk[..want]) {
+                    write_all_at(&mut out_f, output_raw, pos, &chunk[..want])?;
+                }
+                pos += want as u64;
             }
-            pos += want as u64;
+            backing_copied_limit = copy_limit;
+            out_f
         }
-        backing_copied_limit = copy_limit;
-    }
+    } else {
+        let out_f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(output_raw)
+            .map_err(|e| StoreError::io_path(output_raw, e))?;
+        out_f
+            .set_len(virtual_size)
+            .map_err(|e| StoreError::io_path(output_raw, e))?;
+        out_f
+    };
 
     if l1_size == 0 || virtual_size == 0 {
         out.flush().map_err(|e| StoreError::io_path(output_raw, e))?;

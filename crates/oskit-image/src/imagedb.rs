@@ -13,12 +13,13 @@ use sha2::{Digest, Sha256};
 
 use crate::archive::{ArchiveExportReport, ArchiveImportReport, export_image_tar, import_image_tar};
 use crate::chunker::{
-    DEFAULT_PULL_CONCURRENCY, LocalChunkSource, PackOptions, apply_qcow2_delta_to_raw,
-    clone_raw_cow_or_sparse, copy_sparse_raw, make_file_writable, pack_boot_dir_to_tar_zstd,
+    DEFAULT_PULL_CONCURRENCY, LocalChunkSource, PackOptions, apply_qcow2_delta_in_place,
+    apply_qcow2_delta_to_raw, copy_sparse_raw, make_file_writable, pack_boot_dir_to_tar_zstd,
     pack_delta_qcow2_zstd, pack_sparse_raw_to_chunks, seal_file_readonly, sparse_allocated_bytes,
-    unpack_chunks_to_sparse_raw,
+    try_clone_raw_reflink, unpack_chunks_to_sparse_raw,
 };
 use crate::error::{ImageError, Result};
+use crate::qcow2_delta::materialize_delta_disk_from_parent;
 use crate::reference::{ImageRef, is_loopback_host, normalize_arch, normalize_os, strip_port};
 use crate::spec::{
     MEDIA_TYPE_OCI_MANIFEST, MEDIA_TYPE_VM_DISK_CHUNK, MEDIA_TYPE_VM_DISK_DELTA, OciDescriptor,
@@ -110,6 +111,10 @@ pub struct ImageRecord {
     pub manifest: OciImageManifest,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Path to the locally materialized base disk (`images/<id>/base.raw` when `base_disk_format`
+    /// is `None`/`Some("raw")`, or `images/<id>/base.qcow2` when `base_disk_format` is
+    /// `Some("qcow2")` on non-Reflink filesystems). Keeping the active base disk path here allows
+    /// downstream callers (`RootDiskManager::prepare_root_disk`) to seamlessly accept both formats.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_raw_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,7 +131,70 @@ pub struct ImageRecord {
     pub blob_digests: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_fingerprint: Option<String>,
+    /// When this image's materialized disk is a read-only `base.qcow2` backed by a parent image's
+    /// `base.raw`, stores that parent image's ID so `remove` and `prune` protect the parent base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_base_image_id: Option<String>,
+    /// Local materialized base disk format (`"raw"` or `"qcow2"`; `None` defaults to `"raw"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_disk_format: Option<String>,
+    /// Ordered digest list of base-disk `raw+zstd` chunks forming this image's foundation, used
+    /// when pulling derived images to match an already-local parent `base.raw` with zero re-download.
+    #[serde(default)]
+    pub base_chunk_digests: Vec<String>,
     pub created_at: String,
+}
+
+impl ImageRecord {
+    /// Returns the materialized base disk format (`"raw"` or `"qcow2"`), defaulting legacy records
+    /// with `base_disk_format == None` to `"raw"`.
+    pub fn base_disk_format_or_default(&self) -> &str {
+        self.base_disk_format.as_deref().unwrap_or("raw")
+    }
+
+    /// Returns `true` when this image's locally materialized disk is a backed read-only `base.qcow2`.
+    pub fn is_qcow2_base_disk(&self) -> bool {
+        self.base_disk_format_or_default()
+            .eq_ignore_ascii_case("qcow2")
+    }
+
+    /// Returns the base-disk chunk digests used for parent matching, falling back to
+    /// `chunk_digests` for records persisted prior to `base_chunk_digests`.
+    pub fn effective_base_chunk_digests(&self) -> &[String] {
+        if !self.base_chunk_digests.is_empty() {
+            &self.base_chunk_digests
+        } else {
+            &self.chunk_digests
+        }
+    }
+
+    /// Resolves the materialized base disk path inside `image_dir`, supporting both `base.raw`
+    /// and read-only `base.qcow2`.
+    pub fn resolved_base_disk_path(&self, image_dir: &Path) -> PathBuf {
+        if let Some(ref p) = self.base_raw_path
+            && p.is_file()
+        {
+            return p.clone();
+        }
+        let qcow2 = image_dir.join("base.qcow2");
+        let raw = image_dir.join("base.raw");
+        if self.is_qcow2_base_disk() {
+            if qcow2.is_file() {
+                return qcow2;
+            }
+            if raw.is_file() {
+                return raw;
+            }
+            return qcow2;
+        }
+        if raw.is_file() {
+            return raw;
+        }
+        if qcow2.is_file() {
+            return qcow2;
+        }
+        self.base_raw_path.clone().unwrap_or(raw)
+    }
 }
 
 /// Request parameters for [`ImageDb::import_local_raw_image`].
@@ -283,11 +351,61 @@ impl ImageDb {
         Ok(self.root_dir.join("images").join(hex_part))
     }
 
+    /// Resolves the materialized base disk path (`base.raw` or read-only `base.qcow2`) for `record`.
+    pub fn resolved_base_disk_path(&self, record: &ImageRecord) -> Result<PathBuf> {
+        let dir = self.image_dir(&record.id)?;
+        Ok(record.resolved_base_disk_path(&dir))
+    }
+
+    /// Finds a locally stored VM image whose base-disk chunks match `wanted_base_chunks`, whose
+    /// materialized base disk is a standalone `base.raw` (NOT `base.qcow2`), and whose delta layers
+    /// are a prefix of `wanted_delta_digests`. Prefers the candidate matching the longest delta
+    /// prefix so pulling derived images skips downloading both base chunks and already-applied deltas.
+    pub fn find_matching_base_parent(
+        &self,
+        wanted_base_chunks: &[String],
+        wanted_delta_digests: &[String],
+    ) -> Result<Option<(ImageRecord, usize)>> {
+        if wanted_base_chunks.is_empty() {
+            return Ok(None);
+        }
+        let mut best: Option<(ImageRecord, usize)> = None;
+        for rec in self.list()? {
+            if !rec.manifest.is_oskit_vm() || rec.is_qcow2_base_disk() {
+                continue;
+            }
+            if rec.effective_base_chunk_digests() != wanted_base_chunks {
+                continue;
+            }
+            let Ok(disk_path) = self.resolved_base_disk_path(&rec) else {
+                continue;
+            };
+            if !disk_path.is_file() || oskit_store::is_qcow2_file(&disk_path).unwrap_or(true) {
+                continue;
+            }
+            let rec_deltas: Vec<String> = rec
+                .manifest
+                .delta_layers()
+                .into_iter()
+                .map(|d| d.digest)
+                .collect();
+            if !wanted_delta_digests.starts_with(&rec_deltas) {
+                continue;
+            }
+            let matched = rec_deltas.len();
+            if best.as_ref().is_none_or(|(_, best_len)| matched > *best_len) {
+                best = Some((rec, matched));
+            }
+        }
+        Ok(best)
+    }
+
     /// Registers a local `base.raw` (and optional `boot_dir`) as an OCI chunked OSKit image.
     ///
     /// Packs `base.raw` into sparse `raw+zstd` chunks (skipping all-zero chunks), writes config
-    /// and manifest blobs, stores a read-only sparse copy of `base.raw` under `images/<id>/`,
-    /// and records everything transactionally in `images.db`.
+    /// and manifest blobs, stores a read-only copy of `base.raw` under `images/<id>/` (preferring
+    /// OS-level CoW Reflink cloning and falling back to sparse copy), and records everything
+    /// transactionally in `images.db`.
     pub fn import_local_raw_image(&self, req: LocalImportRequest) -> Result<ImageRecord> {
         let blobs_dir = self.blobs_dir();
         let mut layers = Vec::new();
@@ -326,7 +444,13 @@ impl ImageDb {
 
         let dest_raw = img_dir.join("base.raw");
         if !dest_raw.exists() {
-            copy_sparse_raw(&req.raw_path, &dest_raw, req.seal_readonly)?;
+            if try_clone_raw_reflink(&req.raw_path, &dest_raw)? {
+                if req.seal_readonly {
+                    seal_file_readonly(&dest_raw)?;
+                }
+            } else {
+                copy_sparse_raw(&req.raw_path, &dest_raw, req.seal_readonly)?;
+            }
         } else if req.seal_readonly {
             seal_file_readonly(&dest_raw)?;
         }
@@ -344,6 +468,7 @@ impl ImageDb {
 
         let allocated_size = sparse_allocated_bytes(&dest_raw);
         let raw_fingerprint = compute_raw_fingerprint(&dest_raw)?;
+        let base_chunk_digests = chunk_digests.clone();
 
         let record = ImageRecord {
             id: image_id,
@@ -359,6 +484,9 @@ impl ImageDb {
             chunk_digests,
             blob_digests,
             raw_fingerprint: Some(raw_fingerprint),
+            parent_base_image_id: None,
+            base_disk_format: Some("raw".to_string()),
+            base_chunk_digests,
             created_at: now_rfc3339(),
         };
 
@@ -370,155 +498,259 @@ impl ImageDb {
     /// prior `delta-layer`s while appending at most one compact `qcow2+zstd` delta layer
     /// (`application/vnd.oskit.vm.disk.delta.v1.qcow2+zstd`).
     ///
-    /// - If `req.modified_disk_path` is `None` or has zero `256 KiB` cluster differences compared
-    ///   to the parent's `base.raw`, no empty delta layer is created and only `vm.config.v1+json`
-    ///   is updated.
-    /// - Locally materializes a flattened `0444 base.raw` by CoW-Reflink cloning the parent's
-    ///   `base.raw` and applying changed clusters in place (zero runtime backing-chain overhead).
+    /// Delegates to [`ImageDb::import_delta_image_with_opts`] with `flatten = false`.
     pub fn import_delta_image(&self, req: DeltaImportRequest) -> Result<ImageRecord> {
+        self.import_delta_image_with_opts(req, false)
+    }
+
+    /// Like [`ImageDb::import_delta_image`], with explicit control over non-Reflink flattening:
+    ///
+    /// - On filesystems supporting CoW Reflink (Linux Btrfs/XFS, macOS APFS, Windows ReFS):
+    ///   0ms Reflink-clones the parent `base.raw` and applies the delta in place into `base.raw`.
+    /// - On filesystems without Reflink (ext4 / NTFS):
+    ///   - `flatten == false`: materializes a space-saving read-only (`0444`) `base.qcow2` backed
+    ///     by the parent's `base.raw` (only when the parent itself is `base.raw`; if the parent is
+    ///     already `base.qcow2`, automatically flattens to `base.raw` so backing depth stays `<= 2`).
+    ///   - `flatten == true`: sparse-copies the parent's disk and applies the delta into a
+    ///     standalone flat read-only `base.raw`.
+    pub fn import_delta_image_with_opts(
+        &self,
+        req: DeltaImportRequest,
+        flatten: bool,
+    ) -> Result<ImageRecord> {
+        self.import_delta_image_inner(req, true, flatten)
+    }
+
+    pub(crate) fn import_delta_image_inner(
+        &self,
+        req: DeltaImportRequest,
+        allow_reflink: bool,
+        flatten: bool,
+    ) -> Result<ImageRecord> {
         let parent = self.inspect(&req.parent_ref_or_id)?;
-        let parent_base_raw = match parent.base_raw_path.as_ref().filter(|p| p.is_file()) {
-            Some(p) => p.clone(),
-            None => self.materialize_base_raw(&parent.id, DEFAULT_PULL_CONCURRENCY, true)?,
-        };
-
-        let blobs_dir = self.blobs_dir();
-        let next_seq = parent
-            .manifest
-            .delta_layers()
-            .iter()
-            .map(|d| d.seq)
-            .max()
-            .unwrap_or(0)
-            + 1;
-
-        let maybe_delta = match req.modified_disk_path {
-            Some(ref mod_disk) => pack_delta_qcow2_zstd(
-                &parent_base_raw,
-                mod_disk,
-                &blobs_dir,
-                next_seq,
-                &req.pack_options,
-            )?,
-            None => None,
-        };
-
-        let mut layers: Vec<OciDescriptor> = Vec::new();
-        let mut blob_digests: Vec<String> = Vec::new();
-        let mut chunk_digests: Vec<String> = Vec::new();
-
-        // 1. Boot layer (override if requested, otherwise inherit parent's boot layer).
-        if let Some(ref boot_override) = req.boot_dir {
-            let boot_layer = pack_boot_dir_to_tar_zstd(
-                boot_override,
-                &blobs_dir,
-                req.pack_options.zstd_level,
-                req.pack_options.threads,
-            )?;
-            blob_digests.push(boot_layer.digest.clone());
-            layers.push(boot_layer.to_descriptor());
-        } else if let Some(parent_boot_desc) = parent.manifest.boot_layer() {
-            blob_digests.push(parent_boot_desc.digest.clone());
-            layers.push(parent_boot_desc.clone());
-        }
-
-        // 2. Inherit parent's base-disk chunks and historical delta-layers in order.
-        for layer in &parent.manifest.layers {
-            match layer.media_type.as_str() {
-                MEDIA_TYPE_VM_DISK_CHUNK => {
-                    chunk_digests.push(layer.digest.clone());
-                    blob_digests.push(layer.digest.clone());
-                    layers.push(layer.clone());
-                }
-                MEDIA_TYPE_VM_DISK_DELTA => {
-                    blob_digests.push(layer.digest.clone());
-                    layers.push(layer.clone());
-                }
-                _ => {}
-            }
-        }
-
-        // 3. Append the new delta-layer when disk clusters changed.
-        let disk_virtual_size = if let Some(ref delta) = maybe_delta {
-            blob_digests.push(delta.digest.clone());
-            layers.push(delta.to_descriptor());
-            delta.disk_virtual_size
-        } else {
-            parent.disk_virtual_size
-        };
-
-        let (config_bytes, config_desc) = req.config.to_json_and_descriptor()?;
-        let (config_digest, _, _) = self.write_blob_bytes(&config_bytes)?;
-        blob_digests.push(config_digest.clone());
-
-        let manifest = OciImageManifest::new_vm(config_desc, layers);
-        let manifest_bytes = serde_json::to_vec(&manifest)?;
-        let (image_id, _, _) = self.write_blob_bytes(&manifest_bytes)?;
-        blob_digests.push(image_id.clone());
-
-        let img_dir = self.image_dir(&image_id)?;
-        fs::create_dir_all(&img_dir)?;
-
-        let dest_raw = img_dir.join("base.raw");
-        if !dest_raw.exists() {
-            if let Some(ref delta) = maybe_delta {
-                apply_qcow2_delta_to_raw(
-                    &parent_base_raw,
-                    &delta.blob_path,
-                    &dest_raw,
-                    req.seal_readonly,
-                )?;
+        let parent_disk = {
+            let candidate = self.resolved_base_disk_path(&parent)?;
+            if candidate.is_file() {
+                candidate
             } else {
-                clone_raw_cow_or_sparse(&parent_base_raw, &dest_raw)?;
-                if req.seal_readonly {
-                    seal_file_readonly(&dest_raw)?;
+                self.materialize_base_raw(&parent.id, DEFAULT_PULL_CONCURRENCY, true)?
+            }
+        };
+        let parent_is_qcow2 = parent.is_qcow2_base_disk()
+            || oskit_store::is_qcow2_file(&parent_disk).unwrap_or(false);
+
+        // When the parent's local disk is `base.qcow2`, flatten it to a temporary raw file so
+        // delta diffing compares against the true logical disk AND the derived image flattens to
+        // `base.raw` (strictly keeping backing chain depth <= 2).
+        let mut temp_parent_raw_guard: Option<PathBuf> = None;
+        let parent_base_raw = if parent_is_qcow2 {
+            let tmp_raw = self.staging_dir().join(format!(
+                ".parent-flat-{}-{}.raw.tmp",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(self.staging_dir())?;
+            oskit_store::convert_qcow2_to_raw(&parent_disk, &tmp_raw).map_err(|e| {
+                let _ = fs::remove_file(&tmp_raw);
+                ImageError::InvalidManifest(format!(
+                    "failed flattening parent base.qcow2 '{}': {e}",
+                    parent_disk.display()
+                ))
+            })?;
+            temp_parent_raw_guard = Some(tmp_raw.clone());
+            tmp_raw
+        } else {
+            parent_disk
+        };
+
+        let result = (|| -> Result<ImageRecord> {
+            let blobs_dir = self.blobs_dir();
+            let next_seq = parent
+                .manifest
+                .delta_layers()
+                .iter()
+                .map(|d| d.seq)
+                .max()
+                .unwrap_or(0)
+                + 1;
+
+            let maybe_delta = match req.modified_disk_path {
+                Some(ref mod_disk) => pack_delta_qcow2_zstd(
+                    &parent_base_raw,
+                    mod_disk,
+                    &blobs_dir,
+                    next_seq,
+                    &req.pack_options,
+                )?,
+                None => None,
+            };
+
+            let mut layers: Vec<OciDescriptor> = Vec::new();
+            let mut blob_digests: Vec<String> = Vec::new();
+            let mut chunk_digests: Vec<String> = Vec::new();
+
+            // 1. Boot layer (override if requested, otherwise inherit parent's boot layer).
+            if let Some(ref boot_override) = req.boot_dir {
+                let boot_layer = pack_boot_dir_to_tar_zstd(
+                    boot_override,
+                    &blobs_dir,
+                    req.pack_options.zstd_level,
+                    req.pack_options.threads,
+                )?;
+                blob_digests.push(boot_layer.digest.clone());
+                layers.push(boot_layer.to_descriptor());
+            } else if let Some(parent_boot_desc) = parent.manifest.boot_layer() {
+                blob_digests.push(parent_boot_desc.digest.clone());
+                layers.push(parent_boot_desc.clone());
+            }
+
+            // 2. Inherit parent's base-disk chunks and historical delta-layers in order.
+            for layer in &parent.manifest.layers {
+                match layer.media_type.as_str() {
+                    MEDIA_TYPE_VM_DISK_CHUNK => {
+                        chunk_digests.push(layer.digest.clone());
+                        blob_digests.push(layer.digest.clone());
+                        layers.push(layer.clone());
+                    }
+                    MEDIA_TYPE_VM_DISK_DELTA => {
+                        blob_digests.push(layer.digest.clone());
+                        layers.push(layer.clone());
+                    }
+                    _ => {}
                 }
             }
-        } else if req.seal_readonly {
-            seal_file_readonly(&dest_raw)?;
+
+            // 3. Append the new delta-layer when disk clusters changed.
+            let disk_virtual_size = if let Some(ref delta) = maybe_delta {
+                blob_digests.push(delta.digest.clone());
+                layers.push(delta.to_descriptor());
+                delta.disk_virtual_size
+            } else {
+                parent.disk_virtual_size
+            };
+
+            let (config_bytes, config_desc) = req.config.to_json_and_descriptor()?;
+            let (config_digest, _, _) = self.write_blob_bytes(&config_bytes)?;
+            blob_digests.push(config_digest.clone());
+
+            let manifest = OciImageManifest::new_vm(config_desc, layers);
+            let manifest_bytes = serde_json::to_vec(&manifest)?;
+            let (image_id, _, _) = self.write_blob_bytes(&manifest_bytes)?;
+            blob_digests.push(image_id.clone());
+
+            let img_dir = self.image_dir(&image_id)?;
+            fs::create_dir_all(&img_dir)?;
+
+            // Enforce depth <= 2: if parent is already `base.qcow2`, auto-flatten to `base.raw`.
+            let effective_flatten = flatten || parent_is_qcow2;
+            let (dest_disk, disk_format, parent_base_image_id) = if parent_is_qcow2 {
+                // We already flattened parent into `parent_base_raw` in staging_dir; apply delta
+                // onto a copy/move to `img_dir/base.raw`.
+                let dest_raw = img_dir.join("base.raw");
+                let dest_qcow2 = img_dir.join("base.qcow2");
+                let tmp_out = img_dir.join(format!(
+                    ".flat-child-{}-{}.raw.tmp",
+                    std::process::id(),
+                    uuid::Uuid::new_v4()
+                ));
+                let mat_res = (|| -> Result<()> {
+                    if let Some(ref delta) = maybe_delta {
+                        if !try_clone_raw_reflink(&parent_base_raw, &tmp_out)? {
+                            copy_sparse_raw(&parent_base_raw, &tmp_out, false)?;
+                        }
+                        apply_qcow2_delta_in_place(&tmp_out, &delta.blob_path)?;
+                    } else if !try_clone_raw_reflink(&parent_base_raw, &tmp_out)? {
+                        copy_sparse_raw(&parent_base_raw, &tmp_out, false)?;
+                    }
+                    if req.seal_readonly {
+                        seal_file_readonly(&tmp_out)?;
+                    }
+                    if dest_raw.exists() {
+                        let _ = make_file_writable(&dest_raw);
+                    }
+                    fs::rename(&tmp_out, &dest_raw)?;
+                    if dest_qcow2.exists() {
+                        let _ = make_file_writable(&dest_qcow2);
+                        let _ = fs::remove_file(&dest_qcow2);
+                    }
+                    Ok(())
+                })();
+                if mat_res.is_err() {
+                    let _ = make_file_writable(&tmp_out);
+                    let _ = fs::remove_file(&tmp_out);
+                }
+                mat_res?;
+                (dest_raw, "raw".to_string(), None)
+            } else {
+                let mat = materialize_delta_disk_from_parent(
+                    &parent_base_raw,
+                    maybe_delta.as_ref().map(|d| d.blob_path.as_path()),
+                    &img_dir,
+                    disk_virtual_size,
+                    req.seal_readonly,
+                    effective_flatten,
+                    allow_reflink,
+                )?;
+                let parent_ref = if mat.backed_by_parent {
+                    Some(parent.id.clone())
+                } else {
+                    None
+                };
+                (mat.path, mat.format.to_string(), parent_ref)
+            };
+
+            let boot_src_to_copy = req.boot_dir.as_ref().or(parent.boot_dir.as_ref());
+            let dest_boot = if let Some(boot_src) = boot_src_to_copy.filter(|p| p.is_dir()) {
+                let target = img_dir.join("boot");
+                if boot_src != &target {
+                    copy_dir_recursive(boot_src, &target)?;
+                }
+                Some(target)
+            } else {
+                None
+            };
+
+            fs::write(img_dir.join("config.json"), &config_bytes)?;
+            fs::write(img_dir.join("manifest.json"), &manifest_bytes)?;
+
+            let allocated_size = sparse_allocated_bytes(&dest_disk);
+            let raw_fingerprint = compute_raw_fingerprint(&dest_disk)?;
+            let initial_tags = req
+                .tag
+                .as_ref()
+                .map(|t| vec![t.canonical()])
+                .unwrap_or_default();
+            let base_chunk_digests = chunk_digests.clone();
+
+            let record = ImageRecord {
+                id: image_id,
+                config_digest,
+                config: req.config,
+                manifest,
+                tags: initial_tags,
+                base_raw_path: Some(dest_disk),
+                boot_dir: dest_boot,
+                rootfs_dir: None,
+                disk_virtual_size,
+                allocated_size,
+                chunk_digests,
+                blob_digests,
+                raw_fingerprint: Some(raw_fingerprint),
+                parent_base_image_id,
+                base_disk_format: Some(disk_format),
+                base_chunk_digests,
+                created_at: now_rfc3339(),
+            };
+
+            self.put_image(record.clone(), req.tag.as_ref())?;
+            Ok(record)
+        })();
+
+        if let Some(tmp_raw) = temp_parent_raw_guard {
+            let _ = make_file_writable(&tmp_raw);
+            let _ = fs::remove_file(&tmp_raw);
         }
-
-        let boot_src_to_copy = req.boot_dir.as_ref().or(parent.boot_dir.as_ref());
-        let dest_boot = if let Some(boot_src) = boot_src_to_copy.filter(|p| p.is_dir()) {
-            let target = img_dir.join("boot");
-            if boot_src != &target {
-                copy_dir_recursive(boot_src, &target)?;
-            }
-            Some(target)
-        } else {
-            None
-        };
-
-        fs::write(img_dir.join("config.json"), &config_bytes)?;
-        fs::write(img_dir.join("manifest.json"), &manifest_bytes)?;
-
-        let allocated_size = sparse_allocated_bytes(&dest_raw);
-        let raw_fingerprint = compute_raw_fingerprint(&dest_raw)?;
-        let initial_tags = req
-            .tag
-            .as_ref()
-            .map(|t| vec![t.canonical()])
-            .unwrap_or_default();
-
-        let record = ImageRecord {
-            id: image_id,
-            config_digest,
-            config: req.config,
-            manifest,
-            tags: initial_tags,
-            base_raw_path: Some(dest_raw),
-            boot_dir: dest_boot,
-            rootfs_dir: None,
-            disk_virtual_size,
-            allocated_size,
-            chunk_digests,
-            blob_digests,
-            raw_fingerprint: Some(raw_fingerprint),
-            created_at: now_rfc3339(),
-        };
-
-        self.put_image(record.clone(), req.tag.as_ref())?;
-        Ok(record)
+        result
     }
 
     /// Reconstructs `images/<id>/base.raw` from locally stored chunk and delta blobs.
@@ -532,11 +764,27 @@ impl ImageDb {
         let img_dir = self.image_dir(&record.id)?;
         fs::create_dir_all(&img_dir)?;
         let dest_raw = img_dir.join("base.raw");
+        let existing_qcow2 = img_dir.join("base.qcow2");
         if dest_raw.exists() {
             let _ = make_file_writable(&dest_raw);
         }
         let chunks = record.manifest.disk_chunks()?;
         let deltas = record.manifest.delta_layers();
+
+        let all_blobs_present = chunks.iter().all(|c| self.has_blob(&c.digest))
+            && deltas.iter().all(|d| self.has_blob(&d.digest));
+        if !all_blobs_present && existing_qcow2.is_file() {
+            oskit_store::convert_qcow2_to_raw(&existing_qcow2, &dest_raw).map_err(|e| {
+                ImageError::InvalidManifest(format!(
+                    "failed flattening base.qcow2 '{}': {e}",
+                    existing_qcow2.display()
+                ))
+            })?;
+            if seal_readonly {
+                seal_file_readonly(&dest_raw)?;
+            }
+            return Ok(dest_raw);
+        }
         let mut sources = Vec::with_capacity(chunks.len());
         for c in chunks {
             sources.push(LocalChunkSource {
@@ -789,6 +1037,32 @@ impl ImageDb {
             } else if !removing_by_tag && existing_tags.len() > 1 && !force {
                 return Err(ImageError::ImageInUse(existing_tags.join(", ")));
             } else {
+                // Protect parent base images still referenced by derived child `base.qcow2` images.
+                if !force {
+                    let mut dependent_children = Vec::new();
+                    for item in images.iter().map_err(db_err)? {
+                        let (k, v) = item.map_err(db_err)?;
+                        if k.value() == target_id {
+                            continue;
+                        }
+                        if let Ok(rec) = serde_json::from_str::<ImageRecord>(v.value())
+                            && rec.parent_base_image_id.as_deref() == Some(target_id.as_str())
+                        {
+                            let label = rec
+                                .tags
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| rec.id.clone());
+                            dependent_children.push(label);
+                        }
+                    }
+                    if !dependent_children.is_empty() {
+                        return Err(ImageError::ImageInUse(format!(
+                            "referenced as backing base by child image(s): {}",
+                            dependent_children.join(", ")
+                        )));
+                    }
+                }
                 for t in existing_tags {
                     tags.remove(t.as_str()).map_err(db_err)?;
                     report.untagged.push(t);
@@ -854,16 +1128,31 @@ impl ImageDb {
     /// Like [`ImageDb::prune`], with an explicit age threshold before deleting temporary/staging files.
     pub fn prune_with_tmp_ttl(&self, tmp_ttl: Duration) -> Result<PruneReport> {
         let mut report = PruneReport::default();
-        let all = self.list()?;
-        for rec in all {
-            if rec.tags.is_empty()
-                && let Ok(rem) = self.remove(&rec.id, true) {
+        // Fixed-point untagged prune: never delete a parent image still referenced via
+        // `parent_base_image_id` by any live child image (even if the parent itself is untagged).
+        loop {
+            let all = self.list()?;
+            let referenced_parents: BTreeSet<String> = all
+                .iter()
+                .filter_map(|rec| rec.parent_base_image_id.clone())
+                .collect();
+            let mut removed_any = false;
+            for rec in all {
+                if rec.tags.is_empty()
+                    && !referenced_parents.contains(&rec.id)
+                    && let Ok(rem) = self.remove(&rec.id, false)
+                {
                     if let Some(id) = rem.removed_image_id {
                         report.removed_images.push(id);
+                        removed_any = true;
                     }
                     report.removed_blobs += rem.removed_blobs;
                     report.freed_bytes += rem.freed_bytes;
                 }
+            }
+            if !removed_any {
+                break;
+            }
         }
 
         // Collect live image IDs, image directory hexes, and referenced blob hexes.
@@ -1499,5 +1788,311 @@ mod tests {
         assert!(!inflight_img_dir.exists(), "expired inflight image dir should be removed");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_reflink_delta_image_materializes_readonly_base_qcow2_vs_flatten_and_auto_flattens_grandchild() {
+        use std::io::{Seek, SeekFrom};
+        use crate::chunker::{DELTA_QCOW2_CLUSTER_SIZE, sha256_file};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/scratch")
+            .join(format!("imagedb-noreflink-{}", uuid::Uuid::new_v4().simple()));
+        let db = ImageDb::open(&root).unwrap();
+
+        let csz = DELTA_QCOW2_CLUSTER_SIZE; // 256 KiB
+        let disk_size = 16 * csz; // 4 MiB filled with non-zero pattern
+        let src_parent = root.join("src-parent.raw");
+        {
+            let mut f = File::create(&src_parent).unwrap();
+            let mut pattern = vec![0u8; csz as usize];
+            for idx in 0..16u64 {
+                for (i, b) in pattern.iter_mut().enumerate() {
+                    *b = ((idx as usize * 37 + i * 13 + 5) & 0xFF) as u8;
+                }
+                f.write_all(&pattern).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+
+        let pack_opts = PackOptions {
+            chunk_size: 2 * 1024 * 1024,
+            zstd_level: 1,
+            threads: 2,
+            skip_zero_chunks: true,
+        };
+        let parent_tag = ImageRef::parse("127.0.0.1:5000/oskit/base:v0").unwrap();
+        let parent_rec = db
+            .import_local_raw_image(LocalImportRequest {
+                tag: parent_tag,
+                config: VmImageConfig::default_for("linux", "amd64"),
+                raw_path: src_parent.clone(),
+                boot_dir: None,
+                pack_options: pack_opts.clone(),
+                seal_readonly: true,
+            })
+            .unwrap();
+        assert_eq!(parent_rec.base_disk_format.as_deref(), Some("raw"));
+        assert!(!parent_rec.base_chunk_digests.is_empty());
+        assert_eq!(parent_rec.base_chunk_digests, parent_rec.chunk_digests);
+
+        // Create modified disk changing only cluster 2 (256 KiB out of 4 MiB).
+        let mod_v1 = root.join("mod-v1.raw");
+        fs::copy(&src_parent, &mod_v1).unwrap();
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&mod_v1).unwrap();
+            f.seek(SeekFrom::Start(2 * csz)).unwrap();
+            f.write_all(&vec![0xABu8; csz as usize]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // 1. Simulated no-Reflink with flatten=false -> read-only base.qcow2 backed by parent base.raw.
+        let mut cfg_v1 = parent_rec.config.clone();
+        cfg_v1.runtime.env.push("MODE=qcow2".to_string());
+        let child_qcow2_rec = db
+            .import_delta_image_inner(
+                DeltaImportRequest {
+                    parent_ref_or_id: parent_rec.id.clone(),
+                    tag: Some(ImageRef::parse("127.0.0.1:5000/oskit/app:v1-qcow2").unwrap()),
+                    config: cfg_v1,
+                    modified_disk_path: Some(mod_v1.clone()),
+                    boot_dir: None,
+                    pack_options: pack_opts.clone(),
+                    seal_readonly: true,
+                },
+                false, // simulate ext4/NTFS (no Reflink)
+                false, // default space-saving mode
+            )
+            .unwrap();
+
+        assert_eq!(child_qcow2_rec.base_disk_format.as_deref(), Some("qcow2"));
+        assert_eq!(
+            child_qcow2_rec.parent_base_image_id.as_deref(),
+            Some(parent_rec.id.as_str())
+        );
+        assert_eq!(child_qcow2_rec.base_chunk_digests, parent_rec.base_chunk_digests);
+
+        let qcow2_path = db.resolved_base_disk_path(&child_qcow2_rec).unwrap();
+        assert_eq!(qcow2_path.file_name().and_then(|n| n.to_str()), Some("base.qcow2"));
+        assert!(oskit_store::is_qcow2_file(&qcow2_path).unwrap());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&qcow2_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o444, "base.qcow2 must be sealed read-only 0444");
+        }
+
+        // Verify base.qcow2 physical size is significantly smaller than 4 MiB parent base.raw.
+        let parent_file_size = fs::metadata(parent_rec.base_raw_path.as_ref().unwrap())
+            .unwrap()
+            .len();
+        let child_file_size = fs::metadata(&qcow2_path).unwrap().len();
+        assert!(
+            child_file_size < parent_file_size / 2,
+            "expected base.qcow2 ({child_file_size}) << parent base.raw ({parent_file_size})"
+        );
+
+        // Verify backing header points to parent's base.raw with depth == 1 and flattened content matches 100%.
+        let hdr = oskit_store::inspect_qcow2_header(&qcow2_path).unwrap();
+        assert_eq!(hdr.backing_format.as_deref(), Some("raw"));
+        assert_eq!(
+            fs::canonicalize(hdr.backing_file.unwrap()).unwrap(),
+            fs::canonicalize(parent_rec.base_raw_path.as_ref().unwrap()).unwrap()
+        );
+        assert_eq!(oskit_store::qcow2_backing_depth(&qcow2_path).unwrap(), 1);
+
+        let verified_raw = root.join("verify-v1.raw");
+        oskit_store::convert_qcow2_to_raw(&qcow2_path, &verified_raw).unwrap();
+        assert_eq!(sha256_file(&verified_raw).unwrap(), sha256_file(&mod_v1).unwrap());
+
+        // Derive two isolated instances from read-only base.qcow2 via RootDiskManager (depth <= 2!).
+        let mgr = oskit_store::RootDiskManager::new();
+        let grown = disk_size + 2 * csz;
+        let inst1 = mgr
+            .prepare_root_disk(&oskit_store::RootDiskPrepareOpts {
+                base_raw: qcow2_path.clone(),
+                instance_dir: root.join("inst-1"),
+                target_size_bytes: Some(grown),
+                vcpus: 2,
+                ephemeral: false,
+                strategy: oskit_store::OverlayStrategy::Auto,
+            })
+            .unwrap();
+        let inst2 = mgr
+            .prepare_root_disk(&oskit_store::RootDiskPrepareOpts {
+                base_raw: qcow2_path.clone(),
+                instance_dir: root.join("inst-2"),
+                target_size_bytes: None,
+                vcpus: 2,
+                ephemeral: false,
+                strategy: oskit_store::OverlayStrategy::Auto,
+            })
+            .unwrap();
+        assert_eq!(inst1.format, oskit_store::DiskFormat::Qcow2);
+        assert_eq!(inst1.virtual_size_bytes, grown);
+        assert_eq!(oskit_store::qcow2_backing_depth(&inst1.path).unwrap(), 2);
+        assert_eq!(oskit_store::qcow2_backing_depth(&inst2.path).unwrap(), 2);
+        assert_ne!(inst1.path, inst2.path);
+
+        // 2. Simulated no-Reflink with flatten=true -> standalone flat base.raw!
+        let mut cfg_flat = parent_rec.config.clone();
+        cfg_flat.runtime.env.push("MODE=flatten".to_string());
+        let child_flat_rec = db
+            .import_delta_image_inner(
+                DeltaImportRequest {
+                    parent_ref_or_id: parent_rec.id.clone(),
+                    tag: Some(ImageRef::parse("127.0.0.1:5000/oskit/app:v1-flat").unwrap()),
+                    config: cfg_flat,
+                    modified_disk_path: Some(mod_v1.clone()),
+                    boot_dir: None,
+                    pack_options: pack_opts.clone(),
+                    seal_readonly: true,
+                },
+                false, // simulate no Reflink
+                true,  // --flatten
+            )
+            .unwrap();
+        assert_eq!(child_flat_rec.base_disk_format.as_deref(), Some("raw"));
+        assert_eq!(child_flat_rec.parent_base_image_id, None);
+        let flat_path = db.resolved_base_disk_path(&child_flat_rec).unwrap();
+        assert_eq!(flat_path.file_name().and_then(|n| n.to_str()), Some("base.raw"));
+        assert!(!oskit_store::is_qcow2_file(&flat_path).unwrap());
+        assert_eq!(sha256_file(&flat_path).unwrap(), sha256_file(&mod_v1).unwrap());
+
+        // 3. Grandchild derived from `base.qcow2` parent MUST auto-flatten to `base.raw` (depth <= 2 invariant).
+        let mod_v2 = root.join("mod-v2.raw");
+        fs::copy(&mod_v1, &mod_v2).unwrap();
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&mod_v2).unwrap();
+            f.seek(SeekFrom::Start(5 * csz)).unwrap();
+            f.write_all(&vec![0xCDu8; csz as usize]).unwrap();
+            f.sync_all().unwrap();
+        }
+        let mut cfg_v2 = child_qcow2_rec.config.clone();
+        cfg_v2.runtime.env.push("STEP=2".to_string());
+        let grandchild_rec = db
+            .import_delta_image_inner(
+                DeltaImportRequest {
+                    parent_ref_or_id: child_qcow2_rec.id.clone(),
+                    tag: Some(ImageRef::parse("127.0.0.1:5000/oskit/app:v2").unwrap()),
+                    config: cfg_v2,
+                    modified_disk_path: Some(mod_v2.clone()),
+                    boot_dir: None,
+                    pack_options: pack_opts,
+                    seal_readonly: true,
+                },
+                false, // no Reflink
+                false, // even with flatten=false, parent is qcow2 so grandchild must auto-flatten!
+            )
+            .unwrap();
+        assert_eq!(grandchild_rec.base_disk_format.as_deref(), Some("raw"));
+        assert_eq!(grandchild_rec.parent_base_image_id, None);
+        let gc_path = db.resolved_base_disk_path(&grandchild_rec).unwrap();
+        assert!(!oskit_store::is_qcow2_file(&gc_path).unwrap());
+        assert_eq!(sha256_file(&gc_path).unwrap(), sha256_file(&mod_v2).unwrap());
+
+        let _ = remove_tree_readonly(&root);
+    }
+
+    #[test]
+    fn parent_base_image_protected_from_remove_and_prune_while_child_qcow2_exists() {
+        use std::io::{Seek, SeekFrom};
+        use crate::chunker::DELTA_QCOW2_CLUSTER_SIZE;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/scratch")
+            .join(format!("imagedb-protect-{}", uuid::Uuid::new_v4().simple()));
+        let db = ImageDb::open(&root).unwrap();
+
+        let csz = DELTA_QCOW2_CLUSTER_SIZE;
+        let src_parent = root.join("parent.raw");
+        fs::write(&src_parent, vec![0x42u8; (4 * csz) as usize]).unwrap();
+
+        let pack_opts = PackOptions {
+            chunk_size: 2 * 1024 * 1024,
+            zstd_level: 1,
+            threads: 2,
+            skip_zero_chunks: true,
+        };
+        let parent_tag = ImageRef::parse("127.0.0.1:5000/oskit/parent:v0").unwrap();
+        let parent_rec = db
+            .import_local_raw_image(LocalImportRequest {
+                tag: parent_tag.clone(),
+                config: VmImageConfig::default_for("linux", "amd64"),
+                raw_path: src_parent.clone(),
+                boot_dir: None,
+                pack_options: pack_opts.clone(),
+                seal_readonly: true,
+            })
+            .unwrap();
+
+        let mod_raw = root.join("child.raw");
+        fs::copy(&src_parent, &mod_raw).unwrap();
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&mod_raw).unwrap();
+            f.seek(SeekFrom::Start(csz)).unwrap();
+            f.write_all(&vec![0x99u8; csz as usize]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let child_tag = ImageRef::parse("127.0.0.1:5000/oskit/child:v1").unwrap();
+        let child_rec = db
+            .import_delta_image_inner(
+                DeltaImportRequest {
+                    parent_ref_or_id: parent_rec.id.clone(),
+                    tag: Some(child_tag),
+                    config: parent_rec.config.clone(),
+                    modified_disk_path: Some(mod_raw),
+                    boot_dir: None,
+                    pack_options: pack_opts,
+                    seal_readonly: true,
+                },
+                false, // no Reflink -> creates base.qcow2 referencing parent_rec.id
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            child_rec.parent_base_image_id.as_deref(),
+            Some(parent_rec.id.as_str())
+        );
+
+        // 1. Removing parent without force MUST be rejected with ImageInUse!
+        let err = db.remove(&parent_rec.id, false).unwrap_err();
+        assert!(
+            matches!(err, ImageError::ImageInUse(_)),
+            "expected ImageInUse, got {err:?}"
+        );
+        assert!(parent_rec.base_raw_path.as_ref().unwrap().is_file());
+
+        // 2. Even if parent becomes untagged, prune() MUST NOT delete parent while child is live!
+        {
+            let write_txn = db.db.begin_write().unwrap();
+            {
+                let mut tags = write_txn.open_table(TABLE_TAGS).unwrap();
+                tags.remove(parent_tag.canonical().as_str()).unwrap();
+            }
+            write_txn.commit().unwrap();
+        }
+        assert!(db.inspect(&parent_rec.id).unwrap().tags.is_empty());
+
+        let prune_rep = db.prune().unwrap();
+        assert!(
+            !prune_rep.removed_images.contains(&parent_rec.id),
+            "prune must never delete a parent image still referenced by child base.qcow2"
+        );
+        assert!(db.inspect(&parent_rec.id).is_ok());
+        assert!(parent_rec.base_raw_path.as_ref().unwrap().is_file());
+
+        // 3. Once the child image is removed, the untagged parent CAN now be pruned cleanly.
+        db.remove(&child_rec.id, false).unwrap();
+        let prune_rep2 = db.prune().unwrap();
+        assert!(prune_rep2.removed_images.contains(&parent_rec.id));
+        assert!(matches!(
+            db.inspect(&parent_rec.id),
+            Err(ImageError::ImageNotFound(_))
+        ));
+
+        let _ = remove_tree_readonly(&root);
     }
 }

@@ -73,3 +73,4 @@ OSKit 覆盖 **2 大处理器架构（AMD64 / ARM64）× 3 大操作系统（Lin
 - [05-runnerkit-integration-and-roadmap.md](./05-runnerkit-integration-and-roadmap.md)：RunnerKit v2 守护进程底座重构架构、双层 CI 缓存、实施路线图与异构真机联调验收方案
 - [06-phase2-plan.md](./06-phase2-plan.md)：第二阶段（二期）架构规划——定制 10 MiB Linux 6.18 双架构内核、`linux/arm64` 跨架构与多架构 OCI Index、L3 `/dev/fuse` 宿主目录直挂闭环、跨平台交付包及 RunnerKit v2 多机集群与实时 Web 监控面板
 - [07-three-tier-dispatch-and-universal-macos-arm64.md](./07-three-tier-dispatch-and-universal-macos-arm64.md)：三档自动分流总体架构与跨三大操作系统两大架构（6 宿主）运行 `macos/arm64`（macOS 15 / 26 / 27）完整技术方案与实测结果
+- [08-mobile-os-runtime-plan.md](./08-mobile-os-runtime-plan.md)：移动操作系统运行时架构规划（Android / OpenHarmony / iOS）——许可证隔离与进程外 Provider 契约、独立 `mobile` Linux 6.18 内核与 `Digitalis` 跨架构转译、OpenHarmony 与商业 HarmonyOS 分级路线、iOS 三路取舍及分期真机验收门禁

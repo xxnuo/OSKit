@@ -12,7 +12,8 @@ use std::sync::Mutex;
 
 pub use crate::qcow2_delta::{
     DELTA_QCOW2_CLUSTER_BITS, DELTA_QCOW2_CLUSTER_SIZE, PackedDeltaLayer, apply_delta_qcow2_zstd,
-    apply_qcow2_delta_to_raw, clone_raw_cow_or_sparse, pack_delta_qcow2_zstd,
+    apply_qcow2_delta_in_place, apply_qcow2_delta_to_raw, clone_raw_cow_or_sparse,
+    materialize_delta_qcow2_backed, pack_delta_qcow2_zstd, try_clone_raw_reflink,
 };
 
 use sha2::{Digest, Sha256};

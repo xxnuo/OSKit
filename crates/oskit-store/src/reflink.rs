@@ -746,15 +746,52 @@ fn detect_filesystem(dir: &Path) -> (FilesystemKind, u64) {
 }
 
 #[cfg(windows)]
-fn detect_filesystem(dir: &Path) -> (FilesystemKind, u64) {
+fn windows_volume_root_wide(dir: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumeInformationW};
+    use std::path::Component;
 
-    let mut root: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    let abs = fs::canonicalize(dir).unwrap_or_else(|_| {
+        if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(dir))
+                .unwrap_or_else(|_| dir.to_path_buf())
+        }
+    });
+    let s = abs.to_string_lossy();
+    let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        abs
+    };
+
+    let mut root_path = PathBuf::new();
+    for comp in stripped.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => root_path.push(comp.as_os_str()),
+            _ => break,
+        }
+    }
+    if root_path.as_os_str().is_empty() {
+        root_path = stripped;
+    }
+
+    let mut root: Vec<u16> = root_path.as_os_str().encode_wide().collect();
     if !root.ends_with(&[b'\\' as u16]) {
         root.push(b'\\' as u16);
     }
     root.push(0);
+    root
+}
+
+#[cfg(windows)]
+fn detect_filesystem(dir: &Path) -> (FilesystemKind, u64) {
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumeInformationW};
+
+    let root = windows_volume_root_wide(dir);
 
     let mut fs_name_buf = [0u16; 64];
     let ok = unsafe {
@@ -885,7 +922,14 @@ fn platform_clone_reflink(src: &Path, dst: &Path) -> StoreResult<ReflinkMechanis
     };
 
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-    let (_, cluster_size) = detect_filesystem(parent);
+    let (fs_kind, cluster_size) = detect_filesystem(parent);
+    let cap = windows_probe_reflink(parent, fs_kind, cluster_size)?;
+    if !cap.supported {
+        return Err(StoreError::ReflinkUnsupported {
+            path: dst.to_path_buf(),
+            reason: cap.detail,
+        });
+    }
     let src_file = File::open(src).map_err(|e| StoreError::io_path(src, e))?;
     let logical_size = src_file
         .metadata()
@@ -1065,16 +1109,11 @@ fn windows_probe_reflink(
     fs_kind: FilesystemKind,
     block_size: u64,
 ) -> StoreResult<ReflinkCapability> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 
     const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 
-    let mut root: Vec<u16> = existing.as_os_str().encode_wide().collect();
-    if !root.ends_with(&[b'\\' as u16]) {
-        root.push(b'\\' as u16);
-    }
-    root.push(0);
+    let root = windows_volume_root_wide(existing);
 
     let mut flags = 0u32;
     let ok = unsafe {

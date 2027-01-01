@@ -963,6 +963,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
+ "oskit-store",
  "redb",
  "reqwest",
  "ruzstd",

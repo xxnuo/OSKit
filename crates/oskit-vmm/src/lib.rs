@@ -39,17 +39,17 @@ pub use platform::{
 };
 pub use qmp::{DEFAULT_QMP_RPC_TIMEOUT, QmpClient, QmpError, QmpEvent, QmpStatus, QmpVersion};
 pub use snapshot::{
-    ARM64_PFLASH_SIZE_BYTES, AttachedVolumeSpec, RAM_BIN_FILENAME, RestoreSnapshotRequest,
-    RestoreTimings, RestoredVmBundle, SNAPSHOT_DEVICE_LAYOUT_REV, SNAPSHOT_FORMAT_VERSION,
-    SNAPSHOT_META_FILENAME, SnapshotArtifacts, SnapshotBootRecord, SnapshotError, SnapshotKey,
-    SnapshotManager, SnapshotMetadata, UEFI_VARS_FILENAME, VMSTATE_BIN_FILENAME,
-    VZSTATE_BIN_FILENAME, WarmupSnapshotRequest, ensure_arm64_pflash_code, generate_entropy_seed,
-    root_resize_target_slot, stage_writable_uefi_vars, stage_writable_vmapple_aux,
-    validate_snapshot_dir,
+    ARM64_PFLASH_SIZE_BYTES, AttachedVolumeSpec, FORK_META_FILENAME, LiveForkOpts,
+    LiveForkSnapshot, RAM_BIN_FILENAME, RestoreSnapshotRequest, RestoreTimings, RestoredVmBundle,
+    SNAPSHOT_DEVICE_LAYOUT_REV, SNAPSHOT_FORMAT_VERSION, SNAPSHOT_META_FILENAME, SnapshotArtifacts,
+    SnapshotBootRecord, SnapshotError, SnapshotKey, SnapshotManager, SnapshotMetadata,
+    UEFI_VARS_FILENAME, VMSTATE_BIN_FILENAME, VZSTATE_BIN_FILENAME, WarmupSnapshotRequest,
+    ensure_arm64_pflash_code, generate_entropy_seed, root_resize_target_slot,
+    stage_writable_uefi_vars, stage_writable_vmapple_aux, validate_snapshot_dir,
 };
 pub use vm::{
     BootKind, HostBindMountAttachment, PersistedVmRecord, RunningVm, StaleCleanupReport,
-    TIER2_ROOT_SERIAL, TIER2_TRANSLATOR_GUEST_DIR, Tier2MicroVmConfig, VmManager,
+    StandbyVm, TIER2_ROOT_SERIAL, TIER2_TRANSLATOR_GUEST_DIR, Tier2MicroVmConfig, VmManager,
     VmManagerConfig, VmMetrics, VmSpec, VmState, is_vm_process_alive, read_process_start_token,
 };
 #[cfg(unix)]

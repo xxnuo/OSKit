@@ -365,7 +365,24 @@ fn prepare_image_for_export(
             blob_sources.push((boot_packed.digest, boot_packed.blob_path));
         }
 
-        let packed_disk = pack_sparse_raw_to_chunks(raw_path, stage_dir, &pack_opts)?;
+        let effective_raw = if rec.is_qcow2_base_disk()
+            || oskit_store::is_qcow2_file(raw_path).unwrap_or(false)
+        {
+            let flat = stage_dir.join(format!(
+                ".export-flat-{}.raw",
+                uuid::Uuid::new_v4().simple()
+            ));
+            oskit_store::convert_qcow2_to_raw(raw_path, &flat).map_err(|e| {
+                ImageError::InvalidManifest(format!(
+                    "failed flattening base.qcow2 '{}' for export: {e}",
+                    raw_path.display()
+                ))
+            })?;
+            flat
+        } else {
+            raw_path.clone()
+        };
+        let packed_disk = pack_sparse_raw_to_chunks(&effective_raw, stage_dir, &pack_opts)?;
         for chunk in &packed_disk.chunks {
             layers.push(chunk.to_descriptor(packed_disk.disk_virtual_size));
             blob_sources.push((chunk.digest.clone(), chunk.blob_path.clone()));
@@ -995,6 +1012,7 @@ fn materialize_imported_manifest(
         };
 
         let first_tag = parsed_tags.first();
+        let base_chunk_digests = chunk_digests.clone();
         let record = ImageRecord {
             id: image_id.clone(),
             config_digest,
@@ -1009,6 +1027,9 @@ fn materialize_imported_manifest(
             chunk_digests,
             blob_digests,
             raw_fingerprint,
+            parent_base_image_id: None,
+            base_disk_format: Some("raw".to_string()),
+            base_chunk_digests,
             created_at: now_rfc3339(),
         };
         db.put_image(record, first_tag)?;
@@ -1041,6 +1062,9 @@ fn materialize_imported_manifest(
             chunk_digests: Vec::new(),
             blob_digests,
             raw_fingerprint: None,
+            parent_base_image_id: None,
+            base_disk_format: None,
+            base_chunk_digests: Vec::new(),
             created_at: now_rfc3339(),
         };
         db.put_image(record, first_tag)?;

@@ -223,6 +223,37 @@ impl StorageLayout {
             slots: Box::new(slots),
         }
     }
+
+    /// Builds a 16-slot pre-attached layout seeded with an optional root disk (`slot0`) and
+    /// up to 15 data volumes (`slot1..=15`) so cold-booted `--forkable` VMs match the exact
+    /// device topology required for live fork capture and warm restore.
+    pub fn preattached_with_disks(
+        root: Option<DiskAttachment>,
+        volumes: Vec<DiskAttachment>,
+        default_root_size: u64,
+    ) -> VmmResult<Self> {
+        let max_vols = PREATTACHED_SLOT_COUNT - 1;
+        if volumes.len() > max_vols {
+            return Err(VmmError::InvalidConfig(format!(
+                "preattached forkable layout supports at most {max_vols} data volumes (got {})",
+                volumes.len()
+            )));
+        }
+        let mut slots: [PreattachedSlotSpec; PREATTACHED_SLOT_COUNT] =
+            std::array::from_fn(|_| PreattachedSlotSpec::default());
+        slots[0] = match root {
+            Some(disk) => PreattachedSlotSpec::Disk(disk),
+            None => PreattachedSlotSpec::NullCo {
+                size_bytes: default_root_size.max(4096),
+            },
+        };
+        for (idx, vol) in volumes.into_iter().enumerate() {
+            slots[idx + 1] = PreattachedSlotSpec::Disk(vol);
+        }
+        Ok(Self::PreattachedSlots {
+            slots: Box::new(slots),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -499,6 +530,7 @@ pub struct QemuCommandBuilder {
     cpus: u32,
     memory_mib: u64,
     memory_mode: MemoryBackendMode,
+    mem_merge: bool,
     gic_version: ArmGicVersion,
     storage: StorageLayout,
     cold_disk_bus: ColdDiskBus,
@@ -533,6 +565,7 @@ impl QemuCommandBuilder {
             cpus: cpus.max(1),
             memory_mib: memory_mib.max(64),
             memory_mode: MemoryBackendMode::ColdRam,
+            mem_merge: false,
             gic_version: ArmGicVersion::V3,
             storage: StorageLayout::default(),
             cold_disk_bus: ColdDiskBus::VirtioBlk,
@@ -579,6 +612,11 @@ impl QemuCommandBuilder {
 
     pub fn memory_mode(mut self, mode: MemoryBackendMode) -> Self {
         self.memory_mode = mode;
+        self
+    }
+
+    pub fn mem_merge(mut self, enable: bool) -> Self {
+        self.mem_merge = enable;
         self
     }
 
@@ -1026,6 +1064,13 @@ impl QemuCommandBuilder {
     }
 
     fn append_memory_backend(&self, args: &mut Vec<String>) {
+        let use_ksm = self.mem_merge
+            && matches!(
+                self.plan.host,
+                HostPlatform::LinuxAmd64 | HostPlatform::LinuxArm64
+            );
+        let merge_sfx = if use_ksm { ",merge=on" } else { "" };
+
         args.push("-m".to_string());
         args.push(format!("{}M", self.memory_mib));
 
@@ -1038,7 +1083,7 @@ impl QemuCommandBuilder {
                         HostPlatform::LinuxAmd64 | HostPlatform::LinuxArm64
                     ) {
                         args.push(format!(
-                            "memory-backend-memfd,id=ram0,size={}M,share=on",
+                            "memory-backend-memfd,id=ram0,size={}M,share=on{merge_sfx}",
                             self.memory_mib
                         ));
                     } else if matches!(
@@ -1067,7 +1112,7 @@ impl QemuCommandBuilder {
                     }
                 } else {
                     args.push(format!(
-                        "memory-backend-ram,id=ram0,size={}M",
+                        "memory-backend-ram,id=ram0,size={}M{merge_sfx}",
                         self.memory_mib
                     ));
                 }
@@ -1084,12 +1129,12 @@ impl QemuCommandBuilder {
             } => {
                 if readonly_ram_path.as_os_str().is_empty() {
                     args.push(format!(
-                        "memory-backend-ram,id=ram0,size={}M",
+                        "memory-backend-ram,id=ram0,size={}M{merge_sfx}",
                         self.memory_mib
                     ));
                 } else {
                     args.push(format!(
-                        "memory-backend-file,id=ram0,size={}M,mem-path={},share=off,readonly=on,rom=off",
+                        "memory-backend-file,id=ram0,size={}M,mem-path={},share=off,readonly=on,rom=off{merge_sfx}",
                         self.memory_mib,
                         escape_qemu_path(readonly_ram_path)
                     ));
@@ -1098,7 +1143,11 @@ impl QemuCommandBuilder {
         }
 
         args.push("-machine".to_string());
-        args.push("memory-backend=ram0".to_string());
+        if use_ksm {
+            args.push("memory-backend=ram0,mem-merge=on".to_string());
+        } else {
+            args.push("memory-backend=ram0".to_string());
+        }
     }
 
     fn append_boot_args(&self, args: &mut Vec<String>) {
@@ -1438,5 +1487,69 @@ mod tests {
             other => panic!("expected Tcp, got {other:?}"),
         };
         assert_ne!(p1, p2, "consecutive AutoTcp resolves should rotate probe offsets");
+    }
+
+    #[test]
+    fn ksm_mem_merge_emits_linux_flags_only_when_enabled() {
+        let linux_plan =
+            AccelPlan::resolve(HostPlatform::LinuxAmd64, GuestPlatform::LinuxAmd64).unwrap();
+
+        // Default off: no `mem-merge=on` or `merge=on`.
+        let default_args = QemuCommandBuilder::new(linux_plan.clone(), 2, 512)
+            .build()
+            .unwrap()
+            .join(" ");
+        assert!(!default_args.contains("mem-merge=on"));
+        assert!(!default_args.contains("merge=on"));
+
+        // Enabled on Linux ColdRam.
+        let cold_ksm = QemuCommandBuilder::new(linux_plan.clone(), 2, 512)
+            .mem_merge(true)
+            .build()
+            .unwrap()
+            .join(" ");
+        assert!(cold_ksm.contains("memory-backend-ram,id=ram0,size=512M,merge=on"));
+        assert!(cold_ksm.contains("-machine memory-backend=ram0,mem-merge=on"));
+
+        // Enabled on Linux WarmRestore (memory-backend-file).
+        let warm_ksm = QemuCommandBuilder::new(linux_plan, 2, 512)
+            .mem_merge(true)
+            .memory_mode(MemoryBackendMode::WarmRestore {
+                readonly_ram_path: PathBuf::from("/var/lib/oskit/ram.bin"),
+                incoming: IncomingSource::Defer,
+            })
+            .build()
+            .unwrap()
+            .join(" ");
+        assert!(warm_ksm.contains(
+            "memory-backend-file,id=ram0,size=512M,mem-path=/var/lib/oskit/ram.bin,share=off,readonly=on,rom=off,merge=on"
+        ));
+        assert!(warm_ksm.contains("-machine memory-backend=ram0,mem-merge=on"));
+
+        // Non-Linux host ignores `mem_merge(true)`.
+        let mac_plan =
+            AccelPlan::resolve(HostPlatform::DarwinArm64, GuestPlatform::LinuxAmd64).unwrap();
+        let mac_args = QemuCommandBuilder::new(mac_plan, 2, 512)
+            .mem_merge(true)
+            .build()
+            .unwrap()
+            .join(" ");
+        assert!(!mac_args.contains("mem-merge=on"));
+        assert!(!mac_args.contains("merge=on"));
+    }
+
+    #[test]
+    fn preattached_with_disks_emits_16_slots_for_forkable_cold_boot() {
+        let linux_plan =
+            AccelPlan::resolve(HostPlatform::LinuxAmd64, GuestPlatform::LinuxAmd64).unwrap();
+        let layout = StorageLayout::preattached_with_disks(None, Vec::new(), 64 * 1024 * 1024)
+            .unwrap();
+        let args = QemuCommandBuilder::new(linux_plan, 2, 512)
+            .storage(layout)
+            .build()
+            .unwrap()
+            .join(" ");
+        assert!(args.contains("id=vblk-slot0,drive=slot0"));
+        assert!(args.contains("id=vblk-slot15,drive=slot15"));
     }
 }

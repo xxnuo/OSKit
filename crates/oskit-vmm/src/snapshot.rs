@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use oskit_net::NetBackendAttachment;
 use oskit_proto::{GuestBindMountSpec, InitInstanceRequest, MountSpec, NetConfig, Tier2RootfsSpec};
 use oskit_store::{
-    DiskAttachment, HostFsServer, OverlayStrategy, ROOT_DISK_SERIAL, RootDiskManager,
+    DiskAttachment, DiskFormat, HostFsServer, OverlayStrategy, ROOT_DISK_SERIAL, RootDiskManager,
     RootDiskPrepareOpts, VhostUserFsDescriptor, allocated_bytes, create_sparse_raw,
     punch_zero_holes, seal_readonly_base, unseal_writable,
 };
@@ -136,6 +136,129 @@ pub const VMSTATE_BIN_FILENAME: &str = "vmstate.bin";
 pub const VZSTATE_BIN_FILENAME: &str = "vzstate.vzvmsave";
 pub const UEFI_VARS_FILENAME: &str = "uefi_vars.fd";
 pub const SNAPSHOT_META_FILENAME: &str = "snapshot.meta.json";
+pub const FORK_META_FILENAME: &str = "fork.meta.json";
+
+fn default_fork_sync_timeout() -> Duration {
+    Duration::from_secs(15)
+}
+
+fn default_fork_migrate_timeout() -> Duration {
+    Duration::from_secs(60)
+}
+
+/// Options controlling `VmManager::capture_live_fork_snapshot_with_opts`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveForkOpts {
+    #[serde(default = "default_fork_sync_timeout")]
+    pub sync_timeout: Duration,
+    #[serde(default = "default_fork_migrate_timeout")]
+    pub migrate_timeout: Duration,
+}
+
+impl Default for LiveForkOpts {
+    fn default() -> Self {
+        Self {
+            sync_timeout: default_fork_sync_timeout(),
+            migrate_timeout: default_fork_migrate_timeout(),
+        }
+    }
+}
+
+/// Self-contained live fork snapshot captured from a running `PreattachedSlots` QEMU VM.
+/// Holds the full dirty guest RAM + device state (`vmstate.bin`, `full_vmstate = true`)
+/// alongside an immutable read-only (`0444`) clone of the source VM's root disk at the exact
+/// frozen consistent point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveForkSnapshot {
+    pub dir: PathBuf,
+    pub metadata: SnapshotMetadata,
+    pub root_disk_path: PathBuf,
+    pub root_disk_format: DiskFormat,
+    #[serde(default)]
+    pub base_ram_path: Option<PathBuf>,
+}
+
+impl LiveForkSnapshot {
+    pub fn vmstate_path(&self) -> PathBuf {
+        self.dir.join(VMSTATE_BIN_FILENAME)
+    }
+
+    pub fn uefi_vars_path(&self) -> PathBuf {
+        self.dir.join(UEFI_VARS_FILENAME)
+    }
+
+    pub fn meta_path(&self) -> PathBuf {
+        self.dir.join(FORK_META_FILENAME)
+    }
+
+    pub fn save_metadata(&self) -> VmmResult<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(SnapshotError::Json)?;
+        let meta_path = self.meta_path();
+        let tmp = self.dir.join(format!(
+            ".fork.meta.{}.tmp",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        {
+            let mut f = File::create(&tmp).map_err(|e| VmmError::io_path(&tmp, e))?;
+            f.write_all(&bytes).map_err(|e| VmmError::io_path(&tmp, e))?;
+            f.sync_all().map_err(|e| VmmError::io_path(&tmp, e))?;
+        }
+        fs::rename(&tmp, &meta_path).map_err(|e| VmmError::io_path(&meta_path, e))?;
+        sync_dir_best_effort(&self.dir);
+        Ok(())
+    }
+
+    /// Loads and integrity-verifies a `LiveForkSnapshot` from `fork_dir/fork.meta.json`.
+    pub fn load(fork_dir: &Path) -> VmmResult<Self> {
+        let meta_path = fork_dir.join(FORK_META_FILENAME);
+        let raw = fs::read(&meta_path).map_err(|e| SnapshotError::Invalid {
+            dir: fork_dir.to_path_buf(),
+            reason: format!("missing {FORK_META_FILENAME}: {e}"),
+        })?;
+        let mut snap: Self = serde_json::from_slice(&raw).map_err(|e| SnapshotError::Invalid {
+            dir: fork_dir.to_path_buf(),
+            reason: format!("malformed {FORK_META_FILENAME}: {e}"),
+        })?;
+        snap.dir = fork_dir.to_path_buf();
+        snap.validate()?;
+        Ok(snap)
+    }
+
+    /// Verifies that `vmstate.bin` (including SHA-256 checksum) and `root_disk_path` (when present)
+    /// are intact on disk.
+    pub fn validate(&self) -> VmmResult<()> {
+        let vmstate = self.vmstate_path();
+        let vmstate_meta = fs::metadata(&vmstate).map_err(|e| SnapshotError::Invalid {
+            dir: self.dir.clone(),
+            reason: format!("missing {VMSTATE_BIN_FILENAME}: {e}"),
+        })?;
+        if !vmstate_meta.is_file() || vmstate_meta.len() == 0 {
+            return Err(SnapshotError::Invalid {
+                dir: self.dir.clone(),
+                reason: format!("{VMSTATE_BIN_FILENAME} is empty"),
+            }
+            .into());
+        }
+        verify_state_file_integrity(&self.dir, &vmstate, vmstate_meta.len(), &self.metadata)?;
+        if !self.root_disk_path.as_os_str().is_empty() && !self.root_disk_path.is_file() {
+            return Err(SnapshotError::Invalid {
+                dir: self.dir.clone(),
+                reason: format!("missing fork root disk {}", self.root_disk_path.display()),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Unseals and removes the fork snapshot directory from disk.
+    pub fn cleanup(&self) -> std::io::Result<()> {
+        if self.dir.exists() {
+            unseal_dir_recursive(&self.dir);
+            fs::remove_dir_all(&self.dir)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SnapshotError {
@@ -339,6 +462,7 @@ pub struct RestoreSnapshotRequest {
     pub share_dir: Option<PathBuf>,
     pub instance_dir: PathBuf,
     pub ephemeral: bool,
+    pub mem_merge: bool,
     pub base_raw_disk: Option<PathBuf>,
     pub root_disk_instance_dir: Option<PathBuf>,
     pub root_disk_size_bytes: Option<u64>,
@@ -894,56 +1018,14 @@ impl SnapshotManager {
 
         // Ensure PCI NIC topology matches the baked template NIC (`SNAPSHOT_TEMPLATE_NIC_MAC`, MTU 9000).
         // Keep `dummy_net_guard` alive inside `RestoredVmBundle` / `RunningVm` for the lifetime of the VM.
-        let mut dummy_net_guard = None;
-        let restore_networks: Vec<NetBackendAttachment> = if req.networks.is_empty() {
-            let (dummy, guard) = match bind_dummy_net_stream(&req.instance_dir) {
+        let (restore_networks, dummy_net_guard) =
+            match normalize_template_networks(&req.networks, &req.instance_dir) {
                 Ok(pair) => pair,
                 Err(err) => {
                     rollback_restore_artifacts(root_disk.as_ref());
                     return Err(RestoreFailure::Other(err));
                 }
             };
-            dummy_net_guard = Some(guard);
-            vec![dummy]
-        } else {
-            req.networks
-                .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    if i == 0 {
-                        match n {
-                            NetBackendAttachment::StreamUnix { socket_path, mtu, .. } => {
-                                NetBackendAttachment::StreamUnix {
-                                    socket_path: socket_path.clone(),
-                                    mac: SNAPSHOT_TEMPLATE_NIC_MAC,
-                                    mtu: *mtu,
-                                }
-                            }
-                            NetBackendAttachment::StreamTcp { addr, mtu, .. } => {
-                                NetBackendAttachment::StreamTcp {
-                                    addr: *addr,
-                                    mac: SNAPSHOT_TEMPLATE_NIC_MAC,
-                                    mtu: *mtu,
-                                }
-                            }
-                            NetBackendAttachment::TapVhost {
-                                ifname,
-                                mtu,
-                                queues,
-                                ..
-                            } => NetBackendAttachment::TapVhost {
-                                ifname: ifname.clone(),
-                                mac: SNAPSHOT_TEMPLATE_NIC_MAC,
-                                mtu: *mtu,
-                                queues: *queues,
-                            },
-                        }
-                    } else {
-                        n.clone()
-                    }
-                })
-                .collect()
-        };
 
         // Step 2: Launch QEMU with `share=off,readonly=on,rom=off` (or `memory-backend-ram` for `full_vmstate`) + `-S -incoming defer`.
         let args = match QemuCommandBuilder::new(req.plan.clone(), req.key.cpus, req.key.memory_mib)
@@ -955,6 +1037,7 @@ impl SnapshotManager {
                 },
                 incoming: IncomingSource::Defer,
             })
+            .mem_merge(req.mem_merge)
             .storage(StorageLayout::all_null_slots(meta.root_disk_size_bytes))
             .boot(boot)
             .opencore_esp(effective_oc_esp)
@@ -2115,7 +2198,7 @@ fn prepare_boot_for_run(
     }
 }
 
-fn reconstruct_boot_for_restore(
+pub(crate) fn reconstruct_boot_for_restore(
     arch: crate::platform::Arch,
     record: &SnapshotBootRecord,
     artifacts: &SnapshotArtifacts,
@@ -2186,7 +2269,7 @@ fn reconstruct_boot_for_restore(
     }
 }
 
-fn unseal_dir_recursive(dir: &Path) {
+pub(crate) fn unseal_dir_recursive(dir: &Path) {
     if let Ok(rd) = fs::read_dir(dir) {
         for entry in rd.flatten() {
             let p = entry.path();
@@ -2218,7 +2301,7 @@ pub fn generate_entropy_seed() -> [u8; 32] {
     seed
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2249,7 +2332,9 @@ impl Drop for DummyNetStreamGuard {
     }
 }
 
-fn bind_dummy_net_stream(dir: &Path) -> VmmResult<(NetBackendAttachment, DummyNetStreamGuard)> {
+pub(crate) fn bind_dummy_net_stream(
+    dir: &Path,
+) -> VmmResult<(NetBackendAttachment, DummyNetStreamGuard)> {
     #[cfg(unix)]
     {
         let sock = dir.join("net0-dummy.sock");
@@ -2304,6 +2389,200 @@ fn bind_dummy_net_stream(dir: &Path) -> VmmResult<(NetBackendAttachment, DummyNe
             sock_path: None,
         },
     ))
+}
+
+/// Ensures PCI NIC topology matches the baked template NIC (`SNAPSHOT_TEMPLATE_NIC_MAC`, MTU 9000).
+/// When `networks` is empty, binds a lightweight dummy stream server so `virtio-net-pci` stays
+/// topology-identical for `SharedRam` restores and `--forkable` cold boots.
+pub(crate) fn normalize_template_networks(
+    networks: &[NetBackendAttachment],
+    dir: &Path,
+) -> VmmResult<(Vec<NetBackendAttachment>, Option<DummyNetStreamGuard>)> {
+    if networks.is_empty() {
+        let (dummy, guard) = bind_dummy_net_stream(dir)?;
+        return Ok((vec![dummy], Some(guard)));
+    }
+    let normalized = networks
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            if i == 0 {
+                match n {
+                    NetBackendAttachment::StreamUnix {
+                        socket_path, mtu, ..
+                    } => NetBackendAttachment::StreamUnix {
+                        socket_path: socket_path.clone(),
+                        mac: SNAPSHOT_TEMPLATE_NIC_MAC,
+                        mtu: *mtu,
+                    },
+                    NetBackendAttachment::StreamTcp { addr, mtu, .. } => {
+                        NetBackendAttachment::StreamTcp {
+                            addr: *addr,
+                            mac: SNAPSHOT_TEMPLATE_NIC_MAC,
+                            mtu: *mtu,
+                        }
+                    }
+                    NetBackendAttachment::TapVhost {
+                        ifname,
+                        mtu,
+                        queues,
+                        ..
+                    } => NetBackendAttachment::TapVhost {
+                        ifname: ifname.clone(),
+                        mac: SNAPSHOT_TEMPLATE_NIC_MAC,
+                        mtu: *mtu,
+                        queues: *queues,
+                    },
+                }
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
+    Ok((normalized, None))
+}
+
+/// Binds a standby network stream listener that parks QEMU's `net0` stream while paused, and
+/// transparently bridges it to a real `StreamUnix`/`StreamTcp` `oskit-net` endpoint when the
+/// returned `oneshot::Sender` is triggered during `activate_standby`.
+pub(crate) fn bind_standby_net_stream(
+    dir: &Path,
+) -> VmmResult<(
+    NetBackendAttachment,
+    DummyNetStreamGuard,
+    tokio::sync::oneshot::Sender<NetBackendAttachment>,
+)> {
+    let (relay_tx, relay_rx) = tokio::sync::oneshot::channel::<NetBackendAttachment>();
+
+    #[cfg(unix)]
+    {
+        let sock = dir.join("net0-standby.sock");
+        if sock.as_os_str().len() < 95 {
+            let _ = fs::remove_file(&sock);
+            if let Ok(listener) = tokio::net::UnixListener::bind(&sock) {
+                let task = tokio::spawn(async move {
+                    let Ok((mut qemu_stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let Ok(target) = relay_rx.await else {
+                        // Keep socket open while standby remains unactivated / networkless.
+                        let _hold = qemu_stream;
+                        std::future::pending::<()>().await;
+                        return;
+                    };
+                    bridge_standby_stream(&mut qemu_stream, target).await;
+                });
+                return Ok((
+                    NetBackendAttachment::StreamUnix {
+                        socket_path: sock.clone(),
+                        mac: SNAPSHOT_TEMPLATE_NIC_MAC,
+                        mtu: 9000,
+                    },
+                    DummyNetStreamGuard {
+                        task,
+                        sock_path: Some(sock),
+                    },
+                    relay_tx,
+                ));
+            }
+        }
+    }
+
+    let std_listener = TcpListener::bind("127.0.0.1:0").map_err(|e| VmmError::io_path(dir, e))?;
+    let addr = std_listener
+        .local_addr()
+        .map_err(|e| VmmError::io_path(dir, e))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| VmmError::io_path(dir, e))?;
+    let listener =
+        tokio::net::TcpListener::from_std(std_listener).map_err(|e| VmmError::io_path(dir, e))?;
+    let task = tokio::spawn(async move {
+        let Ok((mut qemu_stream, _)) = listener.accept().await else {
+            return;
+        };
+        let _ = qemu_stream.set_nodelay(true);
+        let Ok(target) = relay_rx.await else {
+            let _hold = qemu_stream;
+            std::future::pending::<()>().await;
+            return;
+        };
+        bridge_standby_stream(&mut qemu_stream, target).await;
+    });
+    Ok((
+        NetBackendAttachment::StreamTcp {
+            addr,
+            mac: SNAPSHOT_TEMPLATE_NIC_MAC,
+            mtu: 9000,
+        },
+        DummyNetStreamGuard {
+            task,
+            sock_path: None,
+        },
+        relay_tx,
+    ))
+}
+
+async fn bridge_standby_stream<S>(qemu_stream: &mut S, target: NetBackendAttachment)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match target {
+        #[cfg(unix)]
+        NetBackendAttachment::StreamUnix { socket_path, .. } => {
+            if let Ok(mut upstream) = tokio::net::UnixStream::connect(&socket_path).await {
+                let _ = tokio::io::copy_bidirectional(qemu_stream, &mut upstream).await;
+            }
+        }
+        #[cfg(not(unix))]
+        NetBackendAttachment::StreamUnix { .. } => {}
+        NetBackendAttachment::StreamTcp { addr, .. } => {
+            if let Ok(mut upstream) = tokio::net::TcpStream::connect(addr).await {
+                let _ = upstream.set_nodelay(true);
+                let _ = tokio::io::copy_bidirectional(qemu_stream, &mut upstream).await;
+            }
+        }
+        NetBackendAttachment::TapVhost { .. } => {
+            warn!("standby net relay cannot transparently bridge TapVhost; keeping stream parked");
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+pub(crate) fn boot_record_from_config(
+    boot: &BootConfig,
+    opencore_esp: Option<&Path>,
+) -> SnapshotBootRecord {
+    match boot {
+        BootConfig::None => SnapshotBootRecord::None,
+        BootConfig::DirectKernel {
+            kernel,
+            initrd,
+            cmdline,
+        } => SnapshotBootRecord::DirectKernel {
+            kernel: kernel.clone(),
+            initrd: initrd.clone(),
+            cmdline: cmdline.clone(),
+        },
+        BootConfig::Uefi { code, vars } => SnapshotBootRecord::Uefi {
+            code: code.clone(),
+            has_vars: !vars.as_os_str().is_empty(),
+            opencore_esp: opencore_esp.map(Path::to_path_buf),
+        },
+        BootConfig::Vmapple {
+            bios,
+            aux,
+            config_bundle,
+            ecid,
+            serial,
+        } => SnapshotBootRecord::Vmapple {
+            bios: bios.clone(),
+            has_aux: !aux.as_os_str().is_empty(),
+            config_bundle: config_bundle.clone(),
+            ecid: *ecid,
+            serial: serial.clone(),
+        },
+    }
 }
 
 #[cfg(test)]

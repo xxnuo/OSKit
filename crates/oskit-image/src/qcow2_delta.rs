@@ -243,63 +243,40 @@ fn zero_range_in_raw(file: &File, offset: u64, len: usize, zero_scratch: &[u8]) 
 }
 
 /// Clones `src_raw` into a writable `dst_raw` using OS-level CoW Reflink (`FICLONE` on Linux,
-/// `clonefile` on macOS) when supported, falling back to `SEEK_DATA` sparse copy.
+/// `clonefile` on macOS, `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows ReFS) when supported,
+/// falling back to sparse hole-preserving copy.
 pub fn clone_raw_cow_or_sparse(src_raw: &Path, dst_raw: &Path) -> Result<bool> {
     if let Some(parent) = dst_raw.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "riscv64",
-            target_arch = "arm"
-        )
-    ))]
-    {
-        use std::os::unix::io::AsRawFd;
-        const FICLONE_IOCTL: u32 = 0x4004_9409;
-        let src = File::open(src_raw)?;
-        let dst = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(dst_raw)?;
-        let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE_IOCTL as _, src.as_raw_fd()) };
-        if rc == 0 {
-            drop(dst);
+    match oskit_store::clone_or_fallback(src_raw, dst_raw) {
+        Ok(outcome) => {
             let _ = make_file_writable(dst_raw);
-            return Ok(true);
+            Ok(outcome.reflink_used)
         }
-        drop(dst);
-        let _ = fs::remove_file(dst_raw);
+        Err(oskit_store::StoreError::Io(e)) => Err(ImageError::Io(e)),
+        Err(oskit_store::StoreError::IoPath { source, .. }) => Err(ImageError::Io(source)),
+        Err(other) => Err(ImageError::Io(io::Error::other(other.to_string()))),
     }
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        if dst_raw.exists() {
+/// Strictly attempts an OS-level CoW Reflink clone (`FICLONE` / `clonefile` / Windows ReFS
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE`). Returns `Ok(true)` if reflink succeeded, `Ok(false)` if
+/// the host filesystem does not support reflink (without copying any data), or `Err` on I/O error.
+pub fn try_clone_raw_reflink(src_raw: &Path, dst_raw: &Path) -> Result<bool> {
+    if let Some(parent) = dst_raw.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    match oskit_store::clone_reflink_only(src_raw, dst_raw) {
+        Ok(_) => {
             let _ = make_file_writable(dst_raw);
-            let _ = fs::remove_file(dst_raw);
+            Ok(true)
         }
-        if let (Ok(c_src), Ok(c_dst)) = (
-            CString::new(src_raw.as_os_str().as_bytes()),
-            CString::new(dst_raw.as_os_str().as_bytes()),
-        ) {
-            let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
-            if rc == 0 {
-                make_file_writable(dst_raw)?;
-                return Ok(true);
-            }
-        }
+        Err(oskit_store::StoreError::ReflinkUnsupported { .. }) => Ok(false),
+        Err(oskit_store::StoreError::Io(e)) => Err(ImageError::Io(e)),
+        Err(oskit_store::StoreError::IoPath { source, .. }) => Err(ImageError::Io(source)),
+        Err(other) => Err(ImageError::Io(io::Error::other(other.to_string()))),
     }
-
-    copy_sparse_raw(src_raw, dst_raw, false)?;
-    Ok(false)
 }
 
 /// Pure-Rust reader for `qcow2` v2/v3 images (standard L2, `extended_l2=on`, deflate/zstd clusters),
@@ -1348,6 +1325,245 @@ where
     })
 }
 
+fn decompress_delta_qcow2_bounded(
+    delta_zstd_path: &Path,
+    dest_qcow2: &Path,
+    max_uncompressed_bytes: u64,
+) -> Result<()> {
+    let input = File::open(delta_zstd_path)?;
+    let decoder = zstd::stream::read::Decoder::new(input)?;
+    let mut bounded = decoder.take(max_uncompressed_bytes.saturating_add(1));
+    let mut out = File::create(dest_qcow2)?;
+    let copied = io::copy(&mut bounded, &mut out)?;
+    if copied > max_uncompressed_bytes {
+        return Err(ImageError::InvalidManifest(format!(
+            "qcow2+zstd delta exceeds maximum decompressed size ({max_uncompressed_bytes} bytes)"
+        )));
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Applies a `qcow2+zstd` delta blob in place onto an already-writable `target_raw` disk image.
+pub fn apply_qcow2_delta_in_place(target_raw: &Path, delta_zstd_path: &Path) -> Result<()> {
+    let parent = target_raw
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let token = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
+    let tmp_qcow2 = parent.join(format!(".delta-inplace-{token}.qcow2"));
+    let outcome = (|| -> Result<()> {
+        decompress_delta_qcow2_bounded(
+            delta_zstd_path,
+            &tmp_qcow2,
+            MAX_DELTA_QCOW2_UNCOMPRESSED_BYTES,
+        )?;
+        let target_file = OpenOptions::new().read(true).write(true).open(target_raw)?;
+        let reader = Qcow2Reader::open_ignore_backing(&tmp_qcow2)?;
+        reader.apply_in_place(&target_file)?;
+        target_file.sync_all()?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp_qcow2);
+    outcome
+}
+
+/// Decompresses a standalone `qcow2+zstd` delta layer into a read-only (`0444`) `base.qcow2`
+/// whose `backing_file` header points directly to `parent_base_raw` (`backing_format = raw`).
+pub fn materialize_delta_qcow2_backed(
+    parent_base_raw: &Path,
+    delta_zstd_path: &Path,
+    output_qcow2: &Path,
+    seal_readonly: bool,
+) -> Result<()> {
+    let parent = output_qcow2
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let token = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
+    let tmp_qcow2 = parent.join(format!(".delta-backed-{token}.qcow2.tmp"));
+
+    let outcome = (|| -> Result<()> {
+        decompress_delta_qcow2_bounded(
+            delta_zstd_path,
+            &tmp_qcow2,
+            MAX_DELTA_QCOW2_UNCOMPRESSED_BYTES,
+        )?;
+        // Validate qcow2 structure before rewriting its backing header.
+        let _ = Qcow2Reader::open_ignore_backing(&tmp_qcow2)?;
+        oskit_store::rewrite_qcow2_backing_file(
+            &tmp_qcow2,
+            parent_base_raw,
+            oskit_store::DiskFormat::Raw,
+        )
+        .map_err(|e| ImageError::InvalidManifest(format!("failed setting qcow2 backing file: {e}")))?;
+
+        if seal_readonly {
+            seal_file_readonly(&tmp_qcow2)?;
+        }
+        if output_qcow2.exists() {
+            let _ = make_file_writable(output_qcow2);
+        }
+        fs::rename(&tmp_qcow2, output_qcow2)?;
+        Ok(())
+    })();
+
+    if outcome.is_err() {
+        let _ = make_file_writable(&tmp_qcow2);
+        let _ = fs::remove_file(&tmp_qcow2);
+    }
+    outcome
+}
+
+/// Outcome of materializing a derived image's local disk from a parent `base.raw`.
+#[derive(Debug, Clone)]
+pub(crate) struct MaterializedDeltaDisk {
+    pub path: PathBuf,
+    pub format: &'static str,
+    pub backed_by_parent: bool,
+}
+
+/// Materializes a derived image's local disk under `img_dir` from a parent read-only `base.raw`:
+/// 1. When `allow_reflink` is `true`, attempts cross-platform 0ms Reflink cloning (`FICLONE` /
+///    `clonefile` / Windows ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE`) into `base.raw` and applies
+///    the optional delta layer in place.
+/// 2. When Reflink is unsupported (e.g. ext4/NTFS):
+///    - `flatten == false`: materializes a space-saving read-only `base.qcow2` whose `backing_file`
+///      points to `parent_base_raw` (`backed_by_parent = true`).
+///    - `flatten == true`: sparse-copies `parent_base_raw` and applies the delta layer into a
+///      standalone flat read-only `base.raw` (`backed_by_parent = false`).
+pub(crate) fn materialize_delta_disk_from_parent(
+    parent_base_raw: &Path,
+    delta_zstd_path: Option<&Path>,
+    img_dir: &Path,
+    virtual_size: u64,
+    seal_readonly: bool,
+    flatten: bool,
+    allow_reflink: bool,
+) -> Result<MaterializedDeltaDisk> {
+    fs::create_dir_all(img_dir)?;
+    let dest_raw = img_dir.join("base.raw");
+    let dest_qcow2 = img_dir.join("base.qcow2");
+    let token = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
+
+    if allow_reflink {
+        let tmp_raw = img_dir.join(format!(".reflink-{token}.raw.tmp"));
+        match try_clone_raw_reflink(parent_base_raw, &tmp_raw) {
+            Ok(true) => {
+                let res = (|| -> Result<()> {
+                    if let Some(delta) = delta_zstd_path {
+                        apply_qcow2_delta_in_place(&tmp_raw, delta)?;
+                    }
+                    if seal_readonly {
+                        seal_file_readonly(&tmp_raw)?;
+                    }
+                    if dest_raw.exists() {
+                        let _ = make_file_writable(&dest_raw);
+                    }
+                    fs::rename(&tmp_raw, &dest_raw)?;
+                    if dest_qcow2.exists() {
+                        let _ = make_file_writable(&dest_qcow2);
+                        let _ = fs::remove_file(&dest_qcow2);
+                    }
+                    Ok(())
+                })();
+                if res.is_err() {
+                    let _ = make_file_writable(&tmp_raw);
+                    let _ = fs::remove_file(&tmp_raw);
+                }
+                res?;
+                return Ok(MaterializedDeltaDisk {
+                    path: dest_raw,
+                    format: "raw",
+                    backed_by_parent: false,
+                });
+            }
+            Ok(false) => {
+                let _ = fs::remove_file(&tmp_raw);
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_raw);
+                return Err(err);
+            }
+        }
+    }
+
+    // No Reflink available (ext4 / NTFS / simulated no-Reflink).
+    if !flatten {
+        if let Some(delta) = delta_zstd_path {
+            materialize_delta_qcow2_backed(parent_base_raw, delta, &dest_qcow2, seal_readonly)?;
+        } else {
+            let tmp_qcow2 = img_dir.join(format!(".empty-backed-{token}.qcow2.tmp"));
+            let res = (|| -> Result<()> {
+                oskit_store::create_qcow2_overlay_with_format(
+                    parent_base_raw,
+                    oskit_store::DiskFormat::Raw,
+                    &tmp_qcow2,
+                    Some(virtual_size),
+                )
+                .map_err(|e| {
+                    ImageError::InvalidManifest(format!("failed creating backed base.qcow2: {e}"))
+                })?;
+                if seal_readonly {
+                    seal_file_readonly(&tmp_qcow2)?;
+                }
+                if dest_qcow2.exists() {
+                    let _ = make_file_writable(&dest_qcow2);
+                }
+                fs::rename(&tmp_qcow2, &dest_qcow2)?;
+                Ok(())
+            })();
+            if res.is_err() {
+                let _ = make_file_writable(&tmp_qcow2);
+                let _ = fs::remove_file(&tmp_qcow2);
+            }
+            res?;
+        }
+        if dest_raw.exists() {
+            let _ = make_file_writable(&dest_raw);
+            let _ = fs::remove_file(&dest_raw);
+        }
+        return Ok(MaterializedDeltaDisk {
+            path: dest_qcow2,
+            format: "qcow2",
+            backed_by_parent: true,
+        });
+    }
+
+    // Explicit `--flatten` on non-Reflink filesystem: sparse copy + apply delta into flat base.raw.
+    let tmp_raw = img_dir.join(format!(".flatten-{token}.raw.tmp"));
+    let res = (|| -> Result<()> {
+        copy_sparse_raw(parent_base_raw, &tmp_raw, false)?;
+        if let Some(delta) = delta_zstd_path {
+            apply_qcow2_delta_in_place(&tmp_raw, delta)?;
+        }
+        if seal_readonly {
+            seal_file_readonly(&tmp_raw)?;
+        }
+        if dest_raw.exists() {
+            let _ = make_file_writable(&dest_raw);
+        }
+        fs::rename(&tmp_raw, &dest_raw)?;
+        if dest_qcow2.exists() {
+            let _ = make_file_writable(&dest_qcow2);
+            let _ = fs::remove_file(&dest_qcow2);
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = make_file_writable(&tmp_raw);
+        let _ = fs::remove_file(&tmp_raw);
+    }
+    res?;
+    Ok(MaterializedDeltaDisk {
+        path: dest_raw,
+        format: "raw",
+        backed_by_parent: false,
+    })
+}
+
 /// Pure-Rust `qcow2+zstd` delta merger: clones `base_raw` via OS CoW Reflink (falling back to
 /// sparse hole-preserving copy), decompresses `delta_zstd_path`, and applies every allocated or
 /// zeroed cluster/subcluster directly onto `output_raw` via positional `pwrite` / hole-punching
@@ -1385,19 +1601,7 @@ fn apply_qcow2_delta_to_raw_with_limit(
     let tmp_raw = parent.join(format!(".merged-{token}.raw.tmp"));
 
     let outcome = (|| -> Result<()> {
-        {
-            let input = File::open(delta_zstd_path)?;
-            let decoder = zstd::stream::read::Decoder::new(input)?;
-            let mut bounded = decoder.take(max_uncompressed_bytes.saturating_add(1));
-            let mut out = File::create(&tmp_qcow2)?;
-            let copied = io::copy(&mut bounded, &mut out)?;
-            if copied > max_uncompressed_bytes {
-                return Err(ImageError::InvalidManifest(format!(
-                    "qcow2+zstd delta exceeds maximum decompressed size ({max_uncompressed_bytes} bytes)"
-                )));
-            }
-            out.flush()?;
-        }
+        decompress_delta_qcow2_bounded(delta_zstd_path, &tmp_qcow2, max_uncompressed_bytes)?;
 
         clone_raw_cow_or_sparse(base_raw, &tmp_raw)?;
         let target_file = OpenOptions::new().read(true).write(true).open(&tmp_raw)?;

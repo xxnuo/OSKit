@@ -616,19 +616,15 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
         .unwrap_or_else(|| format!("\"{alias}\""));
     let mut ok = true;
 
-    // 1. MAC address: fast-skip via Win32 GetAdaptersAddresses when already matching.
+    // 1. MAC address: fast-skip via Win32 GetAdaptersAddresses when already matching,
+    //    or when the NIC holds OSKit's snapshot template MAC (`02:4F:00:00:00:02`) and
+    //    hardware MAC override is not forced (host `oskit-net` dynamically learns guest MACs).
     if let Some(ref mac) = net.mac {
-        let mac_hex: String = mac
-            .chars()
-            .filter(|c| c.is_ascii_hexdigit())
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
-        if mac_hex.len() == 12 {
-            let already_matches = adapter
-                .mac_hex
-                .as_deref()
-                .is_some_and(|cur| cur.eq_ignore_ascii_case(&mac_hex));
-            if !already_matches {
+        let force_hw_mac = super::env_flag_enabled("OSKIT_FORCE_HW_MAC");
+        match super::should_skip_windows_mac_update(adapter.mac_hex.as_deref(), mac, force_hw_mac) {
+            Ok(true) => {}
+            Ok(false) => {
+                let mac_hex = super::normalize_mac_hex(mac).unwrap_or_default();
                 let script = format!(
                     "$name = {name}; $mac = {mac}; \
                      $cur = ((Get-NetAdapter -Name $name -ErrorAction SilentlyContinue).MacAddress -replace '[^0-9A-Fa-f]','').ToUpper(); \
@@ -649,9 +645,10 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
                     ok = false;
                 }
             }
-        } else {
-            warnings.push(format!("invalid MAC address '{mac}'"));
-            ok = false;
+            Err(e) => {
+                warnings.push(e);
+                ok = false;
+            }
         }
     }
 
@@ -896,26 +893,18 @@ fn read_physical_drive_serial(disk_num: u32) -> Option<String> {
     (!serial.is_empty()).then_some(serial)
 }
 
-fn parse_disk_number_hint(s: &str) -> Option<u32> {
-    let lower = s.trim().to_ascii_lowercase();
-    if let Ok(n) = lower.parse::<u32>() {
-        return Some(n);
-    }
-    for prefix in ["\\\\.\\physicaldrive", "physicaldrive", "disk"] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            if let Ok(n) = rest.trim().parse::<u32>() {
-                return Some(n);
-            }
-        }
-    }
-    None
-}
-
 fn resolve_windows_disk_number(spec: &MountSpec) -> Result<u32, String> {
+    if spec.serial.is_none()
+        && let Some(ref dev) = spec.device
+        && let Some(n) = super::parse_windows_disk_number_hint(dev)
+    {
+        return Ok(n);
+    }
     if let Some(ref serial) = spec.serial {
         let want = serial.trim();
         let trunc = if want.len() > 20 { &want[..20] } else { want };
-        for disk_num in 0..32u32 {
+        // Probe hinted slot/device drive numbers first to short-circuit on the first IOCTL.
+        for disk_num in super::preferred_windows_disk_candidates(spec) {
             if let Some(found) = read_physical_drive_serial(disk_num) {
                 if found.eq_ignore_ascii_case(want) || found.eq_ignore_ascii_case(trunc) {
                     return Ok(disk_num);
@@ -935,10 +924,10 @@ fn resolve_windows_disk_number(spec: &MountSpec) -> Result<u32, String> {
             }
         }
     }
-    if let Some(ref dev) = spec.device {
-        if let Some(n) = parse_disk_number_hint(dev) {
-            return Ok(n);
-        }
+    if let Some(ref dev) = spec.device
+        && let Some(n) = super::parse_windows_disk_number_hint(dev)
+    {
+        return Ok(n);
     }
     if let Some(ref label) = spec.label {
         let script = format!(
@@ -2210,7 +2199,7 @@ pub(super) fn impl_maybe_poweroff(reboot: bool, force: bool) {
     }
     let mut cmd = std::process::Command::new("shutdown.exe");
     cmd.arg(if reboot { "/r" } else { "/s" });
-    if force {
+    if force || super::env_flag_enabled("OSKIT_FORCE_SHUTDOWN") {
         cmd.arg("/f");
     }
     cmd.args(["/t", "0"]);

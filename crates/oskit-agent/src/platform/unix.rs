@@ -235,14 +235,33 @@ pub(super) fn impl_init_instance(req: &InitInstanceRequest) -> InitInstanceRespo
         resp.network_configured = configure_network(net, &mut resp.warnings);
     }
 
-    // 5. Online root disk resize (when requested and not overridden by Tier 2 rootfs)
+    // 5. Wait for macOS diskarbitrationd at most once across root resize + all L2 mounts.
+    #[cfg(target_os = "macos")]
+    let need_disk_arb =
+        (req.root_disk_resize && req.tier2_rootfs.is_none()) || !req.mounts.is_empty();
+    #[cfg(target_os = "macos")]
+    if need_disk_arb {
+        wait_macos_diskarbitration_ready(std::time::Duration::from_secs(15));
+    }
+
+    // 6. Online root disk resize (when requested and not overridden by Tier 2 rootfs)
     if req.root_disk_resize && req.tier2_rootfs.is_none() {
         resp.root_disk_resized = resize_root_disk(&mut resp.warnings);
     }
 
-    // 6. Dynamic block device mounts
+    // 7. Dynamic block device mounts
+    #[cfg(target_os = "macos")]
+    let mut macos_disk_cache = if !req.mounts.is_empty() {
+        Some(MacosDiskScanCache::capture())
+    } else {
+        None
+    };
     for m in &req.mounts {
-        match mount_volume(m) {
+        #[cfg(target_os = "macos")]
+        let res = mount_volume_macos(m, macos_disk_cache.as_mut());
+        #[cfg(not(target_os = "macos"))]
+        let res = mount_volume(m);
+        match res {
             Ok(dev) => resp.mounted.push(format!("{dev} -> {}", m.target)),
             Err(e) => resp.warnings.push(format!("mount {} failed: {e}", m.target)),
         }
@@ -814,7 +833,6 @@ fn resize_root_disk(warnings: &mut Vec<String>) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        wait_macos_diskarbitration_ready(std::time::Duration::from_secs(15));
         let diskutil = macos_diskutil_bin();
         let Ok(out) = Command::new(diskutil).args(["info", "/"]).output() else {
             warnings.push("diskutil info / failed to spawn".into());
@@ -1532,21 +1550,43 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
             .iface
             .as_deref()
             .filter(|i| !i.is_empty() && !i.eq_ignore_ascii_case("eth0"))
-            .filter(|i| run_cmd("ifconfig", &[i]).is_ok())
             .map(str::to_string);
-        let Some(iface) = requested_iface.or_else(detect_primary_iface) else {
+        let (iface, current_state) = if let Some(req_if) = requested_iface {
+            if let Some(st) = macos_read_iface_state(&req_if) {
+                (req_if, st)
+            } else if let Some(primary) = detect_primary_iface() {
+                let st = macos_read_iface_state(&primary).unwrap_or_default();
+                (primary, st)
+            } else {
+                warnings.push("no network interface found".into());
+                return false;
+            }
+        } else if let Some(primary) = detect_primary_iface() {
+            let st = macos_read_iface_state(&primary).unwrap_or_default();
+            (primary, st)
+        } else {
             warnings.push("no network interface found".into());
             return false;
         };
+
         let mut ok = true;
         if let Some(ref mac) = net.mac {
-            if run_cmd("ifconfig", &[&iface, "lladdr", mac]).is_err() {
+            let force_hw_mac = super::env_flag_enabled("OSKIT_FORCE_HW_MAC");
+            let skip_mac = super::should_skip_windows_mac_update(
+                current_state.mac_hex.as_deref(),
+                mac,
+                force_hw_mac,
+            )
+            .unwrap_or(false);
+            if !skip_mac && run_cmd("ifconfig", &[&iface, "lladdr", mac]).is_err() {
                 if let Err(e) = run_cmd("ifconfig", &[&iface, "ether", mac]) {
                     warnings.push(format!("runtime MAC update unsupported on {iface}: {e}"));
                 }
             }
         }
-        if let Some(mtu) = net.mtu {
+        if let Some(mtu) = net.mtu
+            && current_state.mtu != Some(mtu)
+        {
             let mut mtu_ok = false;
             for cand in [mtu, 4096, 1500] {
                 let mtu_s = cand.to_string();
@@ -1563,7 +1603,12 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
         if let Some(ref ip_cidr) = net.ip_cidr {
             match cidr_to_ip_and_netmask(ip_cidr) {
                 Ok((ip, mask)) => {
-                    if let Err(e) =
+                    let ip_unchanged = current_state.is_up
+                        && current_state.ipv4.as_deref() == Some(ip.as_str())
+                        && current_state.netmask.as_deref() == Some(mask.as_str());
+                    if ip_unchanged {
+                        applied_ip_mask = Some((ip, mask));
+                    } else if let Err(e) =
                         run_cmd("ifconfig", &[&iface, "inet", &ip, "netmask", &mask, "up"])
                     {
                         warnings.push(e);
@@ -1577,15 +1622,20 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
                     ok = false;
                 }
             }
-        } else if let Err(e) = run_cmd("ifconfig", &[&iface, "up"]) {
+        } else if !current_state.is_up
+            && let Err(e) = run_cmd("ifconfig", &[&iface, "up"])
+        {
             warnings.push(e);
             ok = false;
         }
         if let Some(ref gw) = net.gateway {
-            let _ = run_cmd("route", &["-n", "delete", "default"]);
-            if let Err(e) = run_cmd("route", &["-n", "add", "default", gw]) {
-                warnings.push(e);
-                ok = false;
+            let current_gw = macos_read_default_gateway();
+            if current_gw.as_deref() != Some(gw.as_str()) {
+                let _ = run_cmd("route", &["-n", "delete", "default"]);
+                if let Err(e) = run_cmd("route", &["-n", "add", "default", gw]) {
+                    warnings.push(e);
+                    ok = false;
+                }
             }
         }
         if !net.dns.is_empty() {
@@ -1594,24 +1644,29 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
                 .iter()
                 .map(|d| format!("nameserver {d}\n"))
                 .collect();
-            if fs::symlink_metadata("/etc/resolv.conf")
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                let _ = fs::remove_file("/etc/resolv.conf");
-            }
-            if let Err(e) = fs::write("/etc/resolv.conf", content) {
-                warnings.push(format!("write /etc/resolv.conf failed: {e}"));
-                ok = false;
-            }
-            if let Some(service) = macos_network_service_for_iface(&iface) {
-                let mut args: Vec<&str> = Vec::with_capacity(2 + net.dns.len());
-                args.push("-setdnsservers");
-                args.push(&service);
-                for d in &net.dns {
-                    args.push(d.as_str());
+            let resolv_unchanged = fs::read_to_string("/etc/resolv.conf")
+                .map(|existing| existing == content)
+                .unwrap_or(false);
+            if !resolv_unchanged {
+                if fs::symlink_metadata("/etc/resolv.conf")
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    let _ = fs::remove_file("/etc/resolv.conf");
                 }
-                let _ = run_cmd("networksetup", &args);
+                if let Err(e) = fs::write("/etc/resolv.conf", content) {
+                    warnings.push(format!("write /etc/resolv.conf failed: {e}"));
+                    ok = false;
+                }
+                if let Some(service) = macos_network_service_for_iface(&iface) {
+                    let mut args: Vec<&str> = Vec::with_capacity(2 + net.dns.len());
+                    args.push("-setdnsservers");
+                    args.push(&service);
+                    for d in &net.dns {
+                        args.push(d.as_str());
+                    }
+                    let _ = run_cmd("networksetup", &args);
+                }
             }
         }
         macos_sync_scutil_network(
@@ -1665,7 +1720,7 @@ fn wait_macos_primary_iface(timeout: std::time::Duration) -> Option<String> {
         if std::time::Instant::now() >= deadline {
             return None;
         }
-        thread::sleep(std::time::Duration::from_millis(100));
+        thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -1683,8 +1738,31 @@ fn wait_macos_diskarbitration_ready(timeout: std::time::Duration) {
         if std::time::Instant::now() >= deadline {
             break;
         }
-        thread::sleep(std::time::Duration::from_millis(150));
+        thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_read_iface_state(iface: &str) -> Option<super::MacosIfaceState> {
+    let out = Command::new("/sbin/ifconfig").arg(iface).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(super::parse_macos_ifconfig_state(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_read_default_gateway() -> Option<String> {
+    let out = Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    super::parse_macos_default_gateway(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(target_os = "macos")]
@@ -1702,34 +1780,38 @@ fn ensure_host_oskit_internal_in_etc_hosts(host_alias_ip: &str) {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_primary_scutil_service_id() -> String {
+fn macos_primary_scutil_service_id() -> &'static str {
     use std::io::Write as _;
     use std::process::Stdio;
+    use std::sync::OnceLock;
 
-    if let Ok(mut child) = Command::new("/usr/sbin/scutil")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(b"list Setup:/Network/Service/[^/]+/IPv4\nquit\n");
-        }
-        if let Ok(out) = child.wait_with_output() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if let Some(idx) = line.find("Setup:/Network/Service/") {
-                    let rest = &line[idx + "Setup:/Network/Service/".len()..];
-                    if let Some((svc, _)) = rest.split_once('/')
-                        && !svc.trim().is_empty()
-                    {
-                        return svc.trim().to_string();
+    static CACHED_SVC_ID: OnceLock<String> = OnceLock::new();
+    CACHED_SVC_ID.get_or_init(|| {
+        if let Ok(mut child) = Command::new("/usr/sbin/scutil")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"list Setup:/Network/Service/[^/]+/IPv4\nquit\n");
+            }
+            if let Ok(out) = child.wait_with_output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some(idx) = line.find("Setup:/Network/Service/") {
+                        let rest = &line[idx + "Setup:/Network/Service/".len()..];
+                        if let Some((svc, _)) = rest.split_once('/')
+                            && !svc.trim().is_empty()
+                        {
+                            return svc.trim().to_string();
+                        }
                     }
                 }
             }
         }
-    }
-    "oskit-primary".to_string()
+        "oskit-primary".to_string()
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1743,40 +1825,11 @@ fn macos_sync_scutil_network(
     use std::io::Write as _;
     use std::process::Stdio;
 
-    if ip.is_none() && gateway.is_none() && dns.is_empty() {
+    let svc_id = macos_primary_scutil_service_id();
+    let script = super::build_macos_scutil_batch_script(iface, svc_id, ip, mask, gateway, dns);
+    if script.is_empty() {
         return;
     }
-    let svc_id = macos_primary_scutil_service_id();
-    let mut script = String::with_capacity(512);
-    script.push_str("d.init\n");
-    script.push_str(&format!("d.add PrimaryInterface {iface}\n"));
-    script.push_str(&format!("d.add PrimaryService {svc_id}\n"));
-    if let Some(gw) = gateway {
-        script.push_str(&format!("d.add Router {gw}\n"));
-    }
-    script.push_str("set State:/Network/Global/IPv4\n");
-
-    if let Some(addr) = ip {
-        script.push_str("d.init\n");
-        script.push_str(&format!("d.add Addresses * {addr}\n"));
-        script.push_str(&format!("d.add InterfaceName {iface}\n"));
-        if let Some(m) = mask {
-            script.push_str(&format!("d.add SubnetMasks * {m}\n"));
-        }
-        if let Some(gw) = gateway {
-            script.push_str(&format!("d.add Router {gw}\n"));
-        }
-        script.push_str(&format!("set State:/Network/Service/{svc_id}/IPv4\n"));
-    }
-
-    if !dns.is_empty() {
-        let joined = dns.join(" ");
-        script.push_str("d.init\n");
-        script.push_str(&format!("d.add ServerAddresses * {joined}\n"));
-        script.push_str(&format!("set State:/Network/Service/{svc_id}/DNS\n"));
-        script.push_str("set State:/Network/Global/DNS\n");
-    }
-    script.push_str("quit\n");
 
     if let Ok(mut child) = Command::new("/usr/sbin/scutil")
         .stdin(Stdio::piped())
@@ -2380,7 +2433,7 @@ fn macos_wait_mountable_slice(whole_disk: &str) -> String {
         if attempt == 15 {
             macos_reprobe_raw_disk(whole_disk, false);
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     macos_find_mountable_slice(whole_disk)
 }
@@ -2409,30 +2462,101 @@ fn contains_serial_boundary(haystack: &str, needle: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_find_disk_by_serial(serial: &str) -> Option<String> {
-    let want = serial.trim();
-    if want.is_empty() {
-        return None;
+struct MacosDiskScanCache {
+    plist_entries: Vec<super::MacosDiskEntry>,
+    ioreg_iomedia: Option<String>,
+    ioreg_blkdev: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosDiskScanCache {
+    fn capture() -> Self {
+        let plist_entries = Command::new(macos_diskutil_bin())
+            .args(["list", "-plist"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| super::parse_macos_diskutil_plist(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+        Self {
+            plist_entries,
+            ioreg_iomedia: None,
+            ioreg_blkdev: None,
+        }
     }
+
+    fn refresh(&mut self) {
+        *self = Self::capture();
+    }
+
+    fn find_by_serial(&mut self, serial: &str) -> Option<String> {
+        let want = serial.trim();
+        if want.is_empty() {
+            return None;
+        }
+        if self.ioreg_iomedia.is_none() {
+            self.ioreg_iomedia = Command::new("/usr/sbin/ioreg")
+                .args(["-lw0", "-r", "-c", "IOMedia"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        }
+        if let Some(ref text) = self.ioreg_iomedia
+            && let Some(found) = parse_macos_iomedia_serial(text, want)
+        {
+            return Some(found);
+        }
+        if self.ioreg_blkdev.is_none() {
+            self.ioreg_blkdev = Command::new("/usr/sbin/ioreg")
+                .args(["-lw0", "-c", "IOBlockStorageDevice"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        }
+        if let Some(ref text) = self.ioreg_blkdev
+            && let Some(found) = parse_macos_ioblkdev_serial(text, want)
+        {
+            return Some(found);
+        }
+        None
+    }
+
+    fn resolve(&mut self, spec: &MountSpec) -> Option<String> {
+        if let Some(ref dev) = spec.device {
+            return Some(dev.clone());
+        }
+        if let Some(ref serial) = spec.serial
+            && let Some(dev) = self.find_by_serial(serial)
+        {
+            return Some(dev);
+        }
+        if let Some(dev) = super::resolve_macos_disk_from_plist(&self.plist_entries, spec) {
+            return Some(dev);
+        }
+        if let Some(ref label) = spec.label
+            && let Some(dev) = macos_find_disk_by_label(label)
+        {
+            return Some(dev);
+        }
+        macos_find_unmounted_external_disk()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn parse_macos_iomedia_serial(text: &str, want: &str) -> Option<String> {
     let trunc = if want.len() > 20 { &want[..20] } else { want };
-    let out = Command::new("/usr/sbin/ioreg")
-        .args(["-lw0", "-r", "-c", "IOMedia"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
     let mut cur_matched = false;
     let mut cur_whole = false;
     let mut cur_bsd: Option<String> = None;
     let flush = |matched: bool, whole: bool, bsd: &Option<String>| -> Option<String> {
-        if matched && whole {
-            if let Some(ref dev) = *bsd {
-                if dev.starts_with("disk") && !dev[4..].contains('s') {
-                    return Some(format!("/dev/{dev}"));
-                }
-            }
+        if matched && whole
+            && let Some(ref dev) = *bsd
+            && dev.starts_with("disk")
+            && !dev[4..].contains('s')
+        {
+            return Some(format!("/dev/{dev}"));
         }
         None
     };
@@ -2461,17 +2585,12 @@ fn macos_find_disk_by_serial(serial: &str) -> Option<String> {
             }
         }
     }
-    if let Some(found) = flush(cur_matched, cur_whole, &cur_bsd) {
-        return Some(found);
-    }
-    let out_blk = Command::new("/usr/sbin/ioreg")
-        .args(["-lw0", "-c", "IOBlockStorageDevice"])
-        .output()
-        .ok()?;
-    if !out_blk.status.success() {
-        return None;
-    }
-    let blk_text = String::from_utf8_lossy(&out_blk.stdout);
+    flush(cur_matched, cur_whole, &cur_bsd)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_macos_ioblkdev_serial(blk_text: &str, want: &str) -> Option<String> {
+    let trunc = if want.len() > 20 { &want[..20] } else { want };
     let mut in_matched_dev = false;
     for line in blk_text.lines() {
         let t = line.trim();
@@ -2496,24 +2615,6 @@ fn macos_find_disk_by_serial(serial: &str) -> Option<String> {
         }
     }
     None
-}
-
-#[cfg(target_os = "macos")]
-fn resolve_macos_disk(spec: &MountSpec) -> Option<String> {
-    if let Some(ref dev) = spec.device {
-        return Some(dev.clone());
-    }
-    if let Some(ref serial) = spec.serial {
-        if let Some(dev) = macos_find_disk_by_serial(serial) {
-            return Some(dev);
-        }
-    }
-    if let Some(ref label) = spec.label {
-        if let Some(dev) = macos_find_disk_by_label(label) {
-            return Some(dev);
-        }
-    }
-    macos_find_unmounted_external_disk()
 }
 
 #[cfg(target_os = "linux")]
@@ -2548,6 +2649,93 @@ fn resolve_mount_device(spec: &MountSpec) -> Option<String> {
     None
 }
 
+#[cfg(target_os = "macos")]
+fn mount_volume_macos(
+    spec: &MountSpec,
+    cache: Option<&mut MacosDiskScanCache>,
+) -> Result<String, String> {
+    let diskutil = macos_diskutil_bin();
+    let mut local_cache;
+    let active_cache = match cache {
+        Some(c) => c,
+        None => {
+            local_cache = MacosDiskScanCache::capture();
+            &mut local_cache
+        }
+    };
+    let dev = (0..50)
+        .find_map(|i| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                active_cache.refresh();
+            }
+            active_cache.resolve(spec)
+        })
+        .ok_or_else(|| "could not resolve macOS block device".to_string())?;
+    macos_reprobe_raw_disk(&dev, spec.read_only);
+    macos_ensure_synthetic_root_dir(&spec.target);
+    fs::create_dir_all(&spec.target)
+        .map_err(|e| format!("mkdir {} failed: {e}", spec.target))?;
+
+    if !spec.read_only && macos_disk_is_blank(&dev) {
+        let label = spec
+            .label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("OSKIT_DATA");
+        let fs_kind = match spec
+            .fs_type
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("exfat") | Some("vfat") | Some("fat32") => "ExFAT",
+            _ => "APFS",
+        };
+        if fs_kind == "APFS" {
+            if run_cmd(diskutil, &["eraseDisk", "APFS", label, "GPT", &dev]).is_err() {
+                run_cmd(diskutil, &["apfs", "create", &dev, label])?;
+            }
+        } else if run_cmd(diskutil, &["eraseDisk", fs_kind, label, "GPT", &dev]).is_err() {
+            run_cmd(diskutil, &["eraseDisk", fs_kind, label, "MBRFormat", &dev])?;
+        }
+    }
+
+    let target_dev = if is_macos_whole_disk_name(&dev) {
+        macos_wait_mountable_slice(&dev)
+    } else {
+        dev.clone()
+    };
+    let mount_point = fs::canonicalize(&spec.target)
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or_else(|| spec.target.clone());
+    let _ = run_cmd(diskutil, &["unmount", "force", &target_dev]);
+    let _ = Command::new("/sbin/umount").args(["-f", &target_dev]).status();
+    let mut args = vec!["mount"];
+    if spec.read_only {
+        args.push("readOnly");
+    }
+    args.push("-mountPoint");
+    args.push(&mount_point);
+    args.push(&target_dev);
+    if run_cmd(diskutil, &args).is_err() {
+        let mut mnt_args = Vec::new();
+        if spec.read_only {
+            mnt_args.extend(["-o", "rdonly"]);
+        }
+        mnt_args.extend([target_dev.as_str(), mount_point.as_str()]);
+        run_cmd("/sbin/mount_apfs", &mnt_args)?;
+    }
+    if let Ok(mut list) = MACOS_L2_MOUNTS.lock()
+        && !list.iter().any(|p| p == &mount_point)
+    {
+        list.push(mount_point);
+    }
+    Ok(target_dev)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn mount_volume(spec: &MountSpec) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
@@ -2566,76 +2754,7 @@ fn mount_volume(spec: &MountSpec) -> Result<String, String> {
         }
         try_linux_mount(&dev, spec).map(|()| dev)
     }
-    #[cfg(target_os = "macos")]
-    {
-        wait_macos_diskarbitration_ready(std::time::Duration::from_secs(15));
-        let diskutil = macos_diskutil_bin();
-        let dev = (0..50)
-            .find_map(|i| {
-                if i > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                resolve_macos_disk(spec)
-            })
-            .ok_or_else(|| "could not resolve macOS block device".to_string())?;
-        macos_reprobe_raw_disk(&dev, spec.read_only);
-        macos_ensure_synthetic_root_dir(&spec.target);
-        fs::create_dir_all(&spec.target)
-            .map_err(|e| format!("mkdir {} failed: {e}", spec.target))?;
-
-        if !spec.read_only && macos_disk_is_blank(&dev) {
-            let label = spec
-                .label
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("OSKIT_DATA");
-            let fs_kind = match spec.fs_type.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
-                Some("exfat") | Some("vfat") | Some("fat32") => "ExFAT",
-                _ => "APFS",
-            };
-            if fs_kind == "APFS" {
-                if run_cmd(diskutil, &["eraseDisk", "APFS", label, "GPT", &dev]).is_err() {
-                    run_cmd(diskutil, &["apfs", "create", &dev, label])?;
-                }
-            } else if run_cmd(diskutil, &["eraseDisk", fs_kind, label, "GPT", &dev]).is_err() {
-                run_cmd(diskutil, &["eraseDisk", fs_kind, label, "MBRFormat", &dev])?;
-            }
-        }
-
-        let target_dev = if is_macos_whole_disk_name(&dev) {
-            macos_wait_mountable_slice(&dev)
-        } else {
-            dev.clone()
-        };
-        let mount_point = fs::canonicalize(&spec.target)
-            .ok()
-            .and_then(|p| p.into_os_string().into_string().ok())
-            .unwrap_or_else(|| spec.target.clone());
-        let _ = run_cmd(diskutil, &["unmount", "force", &target_dev]);
-        let _ = Command::new("/sbin/umount").args(["-f", &target_dev]).status();
-        let mut args = vec!["mount"];
-        if spec.read_only {
-            args.push("readOnly");
-        }
-        args.push("-mountPoint");
-        args.push(&mount_point);
-        args.push(&target_dev);
-        if run_cmd(diskutil, &args).is_err() {
-            let mut mnt_args = Vec::new();
-            if spec.read_only {
-                mnt_args.extend(["-o", "rdonly"]);
-            }
-            mnt_args.extend([target_dev.as_str(), mount_point.as_str()]);
-            run_cmd("/sbin/mount_apfs", &mnt_args)?;
-        }
-        if let Ok(mut list) = MACOS_L2_MOUNTS.lock()
-            && !list.iter().any(|p| p == &mount_point)
-        {
-            list.push(mount_point);
-        }
-        Ok(target_dev)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = spec;
         Err("block mount unsupported on this unix platform".into())

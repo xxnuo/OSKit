@@ -30,10 +30,11 @@ pub use chunker::{
     DEFAULT_CHUNK_SIZE, DEFAULT_PULL_CONCURRENCY, DELTA_QCOW2_CLUSTER_BITS,
     DELTA_QCOW2_CLUSTER_SIZE, LocalChunkSource, PackOptions, PackedBootLayer, PackedChunk,
     PackedDeltaLayer, PackedDisk, SparseWriteStats, SparseWriter, StreamChunkWriter,
-    apply_delta_qcow2_zstd, apply_qcow2_delta_to_raw, clone_raw_cow_or_sparse, copy_sparse_raw,
-    decompress_zstd_chunk_to_sparse, is_all_zero, pack_boot_dir_to_tar_zstd,
-    pack_delta_qcow2_zstd, pack_sparse_raw_to_chunks, seal_file_readonly, sha256_file,
-    sparse_allocated_bytes, unpack_boot_tar_zstd, unpack_chunks_to_sparse_raw,
+    apply_delta_qcow2_zstd, apply_qcow2_delta_in_place, apply_qcow2_delta_to_raw,
+    clone_raw_cow_or_sparse, copy_sparse_raw, decompress_zstd_chunk_to_sparse, is_all_zero,
+    materialize_delta_qcow2_backed, pack_boot_dir_to_tar_zstd, pack_delta_qcow2_zstd,
+    pack_sparse_raw_to_chunks, seal_file_readonly, sha256_file, sparse_allocated_bytes,
+    try_clone_raw_reflink, unpack_boot_tar_zstd, unpack_chunks_to_sparse_raw,
 };
 pub use error::{ImageError, Result};
 pub use fat_seed::{

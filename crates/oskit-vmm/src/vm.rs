@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 use oskit_net::NetBackendAttachment;
 use oskit_proto::{GuestBindMountSpec, InitInstanceRequest, MountSpec, NetConfig, Tier2RootfsSpec};
 use oskit_store::{
-    BindMountSpec, BindMountTransport, DiskAttachment, HostFsServer, OverlayStrategy,
+    BindMountSpec, BindMountTransport, DiskAttachment, DiskCacheConfig, DiskCachePolicy,
+    DiskFormat, HostFsServer, OverlayStrategy, ROOT_DISK_SERIAL, ROOT_IOTHREAD_ID,
     RootDiskManager, RootDiskPrepareOpts, VhostUserFsDaemon, VhostUserFsDescriptor,
-    allocated_bytes, create_sparse_raw, unseal_writable,
+    allocated_bytes, clone_or_fallback, create_sparse_raw, is_block_device, resolve_num_queues,
+    seal_readonly_base, unseal_writable,
 };
 use serde::{Deserialize, Serialize};
 use tokio::process::Child;
@@ -18,9 +20,9 @@ use tracing::{debug, info, warn};
 
 use crate::agent_client::AgentClient;
 use crate::args::{
-    AgentSerialEndpoint, AgentTransportKind, BootConfig, ColdDiskBus, MemoryBackendMode, NicModel,
-    PREATTACHED_SLOT_COUNT, QemuCommandBuilder, QmpEndpoint, SerialConsole, StorageLayout,
-    VncConfig,
+    AgentSerialEndpoint, AgentTransportKind, BootConfig, ColdDiskBus, IncomingSource,
+    MemoryBackendMode, NicModel, PREATTACHED_SLOT_COUNT, QemuCommandBuilder, QmpEndpoint,
+    SerialConsole, StorageLayout, VncConfig, slot_init_node_name, slot_serial,
 };
 use crate::binary::{HostCapabilitiesReport, QemuRuntimePaths, probe_host_capabilities};
 use crate::error::{VmmError, VmmResult};
@@ -29,15 +31,18 @@ use crate::platform::{
 };
 use crate::qmp::QmpClient;
 use crate::snapshot::{
-    AttachedVolumeSpec, DummyNetStreamGuard, ProcessJobGuard, RestoreFailure,
-    RestoreSnapshotRequest, RestoreTimings, SNAPSHOT_FORMAT_VERSION, SnapshotKey, SnapshotManager,
-    SnapshotMetadata, UEFI_VARS_FILENAME, VZSTATE_BIN_FILENAME, WarmupSnapshotRequest,
-    allocate_agent_serial_endpoint, allocate_qmp_endpoint, atomic_replace_snapshot_dir,
+    AttachedVolumeSpec, DummyNetStreamGuard, LiveForkOpts, LiveForkSnapshot, ProcessJobGuard,
+    RestoreFailure, RestoreSnapshotRequest, RestoreTimings, SNAPSHOT_FORMAT_VERSION,
+    SnapshotArtifacts, SnapshotBootRecord, SnapshotError, SnapshotKey, SnapshotManager,
+    SnapshotMetadata, UEFI_VARS_FILENAME, VMSTATE_BIN_FILENAME, VZSTATE_BIN_FILENAME,
+    WarmupSnapshotRequest, allocate_agent_serial_endpoint, allocate_qmp_endpoint,
+    atomic_replace_snapshot_dir, bind_standby_net_stream, boot_record_from_config,
     cleanup_short_instance_sockets, compute_file_sha256, connect_agent_with_child_check,
     connect_qmp_with_child_check, ensure_arm64_pflash_code, format_failure_logs,
-    generate_entropy_seed, now_unix_nanos, resolve_effective_agent_channel, spawn_qemu_process,
+    generate_entropy_seed, normalize_template_networks, now_unix_nanos, now_unix_secs,
+    reconstruct_boot_for_restore, resolve_effective_agent_channel, spawn_qemu_process,
     stage_writable_uefi_vars, stage_writable_vmapple_aux, sync_dir_best_effort, sync_file_data,
-    write_synced_metadata,
+    unseal_dir_recursive, write_synced_metadata,
 };
 use crate::vz_macos::{AppleVzConfig, AppleVzMacDriver, VmmBackendKind};
 
@@ -114,6 +119,8 @@ pub struct VmSpec {
     pub tier2_microvm: Option<Tier2MicroVmConfig>,
     pub cpus: u32,
     pub memory_mib: u64,
+    pub mem_merge: bool,
+    pub forkable: bool,
     pub ephemeral: bool,
     pub base_raw_disk: Option<PathBuf>,
     pub root_disk_size_bytes: Option<u64>,
@@ -163,6 +170,8 @@ impl VmSpec {
             tier2_microvm: None,
             cpus: GuestPlatform::default_cpus(host_cpus),
             memory_mib: guest.default_memory_mib(),
+            mem_merge: false,
+            forkable: false,
             ephemeral: false,
             base_raw_disk: None,
             root_disk_size_bytes: None,
@@ -768,6 +777,7 @@ impl VmManager {
                 share_dir: self.runtime.share_dir.clone(),
                 instance_dir: instance_dir.clone(),
                 ephemeral: spec.ephemeral || is_tier2,
+                mem_merge: spec.mem_merge,
                 base_raw_disk: restore_base_raw,
                 root_disk_instance_dir: restore_root_dir,
                 root_disk_size_bytes: restore_root_size,
@@ -845,11 +855,28 @@ impl VmManager {
             return Err(err);
         }
 
+        let boot_record = bundle.snapshot_meta.boot_record.clone();
+        let uefi_vars_path = match &boot_record {
+            SnapshotBootRecord::Uefi { .. } => {
+                let p = instance_dir.join(UEFI_VARS_FILENAME);
+                p.is_file().then_some(p)
+            }
+            SnapshotBootRecord::Vmapple { .. } => {
+                let p = instance_dir.join("vmapple_aux.img");
+                p.is_file().then_some(p)
+            }
+            _ => None,
+        };
+        let slot0_node = effective_root_disk
+            .as_ref()
+            .map(|_| "inst-root".to_string());
+
         Ok(RunningVm {
             vm_id: spec.vm_id,
             plan,
             cpus: spec.cpus,
             memory_mib: spec.memory_mib,
+            mem_merge: spec.mem_merge,
             ephemeral: spec.ephemeral,
             instance_dir,
             root_disk: effective_root_disk,
@@ -870,6 +897,12 @@ impl VmManager {
                 vhost_daemons: Vec::new(),
                 dummy_net_guard: bundle.dummy_net_guard,
                 process_job: bundle.process_job,
+                preattached_slots: true,
+                slot0_node,
+                slot0_reattach_seq: 0,
+                boot_record,
+                uefi_vars_path,
+                image_id: spec.image_id,
             })),
             cleaned: false,
         })
@@ -1097,12 +1130,82 @@ impl VmManager {
             None => None,
         };
 
-        let args = match QemuCommandBuilder::new(plan.clone(), spec.cpus, spec.memory_mib)
-            .memory_mode(MemoryBackendMode::ColdRam)
-            .storage(StorageLayout::Direct {
+        let use_preattached = spec.forkable;
+        if use_preattached
+            && (resolved_vnc.is_some()
+                || !vhost_user_fs.is_empty()
+                || spec.cold_disk_bus != ColdDiskBus::VirtioBlk
+                || spec.nic_model != NicModel::VirtioNet
+                || spec.agent_transport != AgentTransportKind::VirtioSerial)
+        {
+            for d in vhost_daemons.drain(..) {
+                d.shutdown();
+                drop(d);
+            }
+            cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+            return Err(VmmError::InvalidConfig(
+                "forkable=true requires headless VirtIO topology (no VNC, no vhost-user-fs, VirtioBlk/VirtioNet/VirtioSerial)"
+                    .to_string(),
+            ));
+        }
+
+        let boot_record = boot_record_from_config(&boot, spec.opencore_esp.as_deref());
+        let uefi_vars_path = match &boot {
+            BootConfig::Uefi { vars, .. } if vars.is_file() => Some(vars.clone()),
+            BootConfig::Vmapple { aux, .. } if aux.is_file() => Some(aux.clone()),
+            _ => None,
+        };
+
+        let slot0_node = if use_preattached && qemu_boot_root.is_some() {
+            Some(slot_init_node_name(0))
+        } else {
+            None
+        };
+
+        let storage_layout = if use_preattached {
+            let default_root_sz = spec.root_disk_size_bytes.unwrap_or(64 * 1024 * 1024);
+            match StorageLayout::preattached_with_disks(
+                qemu_boot_root,
+                direct_vols,
+                default_root_sz,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    for d in vhost_daemons.drain(..) {
+                        d.shutdown();
+                        drop(d);
+                    }
+                    cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                    return Err(e);
+                }
+            }
+        } else {
+            StorageLayout::Direct {
                 root: qemu_boot_root,
                 volumes: direct_vols,
-            })
+            }
+        };
+
+        let (effective_networks, dummy_net_guard) = if use_preattached {
+            match normalize_template_networks(&spec.networks, &instance_dir) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    for d in vhost_daemons.drain(..) {
+                        d.shutdown();
+                        drop(d);
+                    }
+                    cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                    return Err(e);
+                }
+            }
+        } else {
+            (spec.networks.clone(), None)
+        };
+
+        let args = match QemuCommandBuilder::new(plan.clone(), spec.cpus, spec.memory_mib)
+            .memory_mode(MemoryBackendMode::ColdRam)
+            .mem_merge(spec.mem_merge)
+            .storage(storage_layout)
             .cold_disk_bus(spec.cold_disk_bus)
             .boot(boot)
             .opencore_esp(spec.opencore_esp.clone())
@@ -1111,7 +1214,7 @@ impl VmManager {
             .agent_serial(agent_ep.clone())
             .agent_transport(effective_agent_transport)
             .vsock_cid(effective_vsock_cid)
-            .networks(spec.networks.clone())
+            .networks(effective_networks)
             .nic_model(spec.nic_model)
             .vhost_user_fs(vhost_user_fs)
             .serial_console(SerialConsole::File(serial_log.clone()))
@@ -1124,6 +1227,7 @@ impl VmManager {
         {
             Ok(a) => a,
             Err(e) => {
+                drop(dummy_net_guard);
                 for d in vhost_daemons.drain(..) {
                     d.shutdown();
                     drop(d);
@@ -1136,6 +1240,7 @@ impl VmManager {
         let (mut child, process_job) = match spawn_qemu_process(&qemu_bin, &args, &stderr_log) {
             Ok(pair) => pair,
             Err(e) => {
+                drop(dummy_net_guard);
                 for d in vhost_daemons.drain(..) {
                     d.shutdown();
                     drop(d);
@@ -1156,6 +1261,7 @@ impl VmManager {
             let _ = child.kill().await;
             let _ = child.wait().await;
             drop(process_job);
+            drop(dummy_net_guard);
             for d in vhost_daemons.drain(..) {
                 d.shutdown();
                 drop(d);
@@ -1197,9 +1303,14 @@ impl VmManager {
                 let mut mounts: Vec<MountSpec> = spec
                     .volumes
                     .iter()
-                    .filter_map(|v| {
+                    .enumerate()
+                    .filter_map(|(idx, v)| {
                         let mut m = v.mount.clone()?;
-                        if m.serial.is_none()
+                        if use_preattached {
+                            if m.serial.is_none() {
+                                m.serial = Some(slot_serial(idx + 1));
+                            }
+                        } else if m.serial.is_none()
                             && m.device.is_none()
                             && !v.attachment.serial.is_empty()
                         {
@@ -1241,6 +1352,7 @@ impl VmManager {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 drop(process_job);
+                drop(dummy_net_guard);
                 for d in vhost_daemons.drain(..) {
                     d.shutdown();
                     drop(d);
@@ -1267,6 +1379,7 @@ impl VmManager {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 drop(process_job);
+                drop(dummy_net_guard);
                 for d in vhost_daemons.drain(..) {
                     d.shutdown();
                     drop(d);
@@ -1287,6 +1400,7 @@ impl VmManager {
             plan,
             cpus: spec.cpus,
             memory_mib: spec.memory_mib,
+            mem_merge: spec.mem_merge,
             ephemeral: spec.ephemeral,
             instance_dir,
             root_disk,
@@ -1305,8 +1419,14 @@ impl VmManager {
                 serial_log,
                 stderr_log,
                 vhost_daemons,
-                dummy_net_guard: None,
+                dummy_net_guard,
                 process_job,
+                preattached_slots: use_preattached,
+                slot0_node,
+                slot0_reattach_seq: 0,
+                boot_record,
+                uefi_vars_path,
+                image_id: spec.image_id,
             })),
             cleaned: false,
         })
@@ -1617,6 +1737,7 @@ impl VmManager {
             plan,
             cpus: spec.cpus,
             memory_mib: spec.memory_mib,
+            mem_merge: spec.mem_merge,
             ephemeral: spec.ephemeral,
             instance_dir,
             root_disk,
@@ -1766,6 +1887,7 @@ impl VmManager {
             plan,
             cpus: spec.cpus,
             memory_mib: spec.memory_mib,
+            mem_merge: spec.mem_merge,
             ephemeral: spec.ephemeral,
             instance_dir,
             root_disk,
@@ -1860,6 +1982,1297 @@ impl VmManager {
             other => Ok(other.clone()),
         }
     }
+
+    /// Captures a consistent live-fork snapshot (`vmstate.bin` with full dirty guest RAM +
+    /// read-only cloned root disk + optional `uefi_vars.fd`) from a running `PreattachedSlots`
+    /// QEMU VM, then immediately resumes the source VM with zero destruction.
+    pub async fn capture_live_fork_snapshot(
+        &self,
+        vm: &mut RunningVm,
+        fork_dir: &Path,
+    ) -> VmmResult<LiveForkSnapshot> {
+        self.capture_live_fork_snapshot_with_opts(vm, fork_dir, &LiveForkOpts::default())
+            .await
+    }
+
+    /// Like [`Self::capture_live_fork_snapshot`], with custom timeouts via [`LiveForkOpts`].
+    pub async fn capture_live_fork_snapshot_with_opts(
+        &self,
+        vm: &mut RunningVm,
+        fork_dir: &Path,
+        opts: &LiveForkOpts,
+    ) -> VmmResult<LiveForkSnapshot> {
+        if vm.state == VmState::Stopped {
+            return Err(VmmError::InvalidConfig(
+                "cannot capture live fork snapshot from a stopped VM".to_string(),
+            ));
+        }
+
+        let (
+            qmp,
+            agent_opt,
+            cur_slot0_node,
+            next_reattach_seq,
+            boot_record,
+            uefi_vars_src,
+            image_id,
+        ) = match &vm.inner {
+            RunningBackend::Qemu(q) => {
+                if !q.preattached_slots {
+                    return Err(VmmError::InvalidConfig(format!(
+                        "source VM '{}' was not booted with PreattachedSlots topology; \
+                         boot from a warm snapshot or enable `forkable = true` (`--forkable`) to allow live fork",
+                        vm.vm_id
+                    )));
+                }
+                let qmp = q
+                    .qmp
+                    .as_ref()
+                    .ok_or_else(|| VmmError::Backend("source VM QMP is disconnected".to_string()))?
+                    .clone();
+                (
+                    qmp,
+                    q.agent.clone(),
+                    q.slot0_node.clone(),
+                    q.slot0_reattach_seq,
+                    q.boot_record.clone(),
+                    q.uefi_vars_path.clone(),
+                    q.image_id.clone(),
+                )
+            }
+            RunningBackend::AppleVz { .. } => {
+                return Err(VmmError::InvalidConfig(
+                    "capture_live_fork_snapshot currently requires a QEMU PreattachedSlots VM"
+                        .to_string(),
+                ));
+            }
+        };
+
+        let was_paused = vm.state == VmState::Paused;
+        if !was_paused
+            && let Some(ref agent) = agent_opt
+        {
+            match tokio::time::timeout(opts.sync_timeout, agent.sync_fs()).await {
+                Ok(Ok(resp)) => {
+                    debug!(vm_id = %vm.vm_id, synced = resp.synced, "live fork source OP_SYNC_FS done");
+                }
+                Ok(Err(err)) => {
+                    warn!(vm_id = %vm.vm_id, error = %err, "live fork source OP_SYNC_FS failed; proceeding cautiously");
+                }
+                Err(_) => {
+                    return Err(VmmError::Timeout(format!(
+                        "source VM '{}' OP_SYNC_FS timed out after {:?}",
+                        vm.vm_id, opts.sync_timeout
+                    )));
+                }
+            }
+        }
+
+        fs::create_dir_all(fork_dir).map_err(|e| VmmError::io_path(fork_dir, e))?;
+        let fork_dir_canon = crate::qmp::strip_win32_verbatim_prefix(
+            fs::canonicalize(fork_dir).unwrap_or_else(|_| fork_dir.to_path_buf()),
+        );
+        let vmstate_path = fork_dir_canon.join(VMSTATE_BIN_FILENAME);
+        let uefi_vars_dst = fork_dir_canon.join(UEFI_VARS_FILENAME);
+
+        let root_disk_clone = vm.root_disk.clone();
+        let (fork_root_path, fork_root_format, root_disk_size_bytes) = match &root_disk_clone {
+            Some(disk) => {
+                let name = match disk.format {
+                    DiskFormat::Raw => "fork-root.raw",
+                    DiskFormat::Qcow2 => "fork-root.qcow2",
+                };
+                (
+                    fork_dir_canon.join(name),
+                    disk.format,
+                    disk.virtual_size_bytes,
+                )
+            }
+            None => (PathBuf::new(), DiskFormat::Raw, 64 * 1024 * 1024),
+        };
+
+        // RAII guard ensures `qmp.cont()` is dispatched even if this future is cancelled mid-freeze.
+        struct PauseResumeGuard {
+            qmp: Arc<QmpClient>,
+            need_resume: bool,
+        }
+        impl Drop for PauseResumeGuard {
+            fn drop(&mut self) {
+                if self.need_resume
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    let qmp = Arc::clone(&self.qmp);
+                    handle.spawn(async move {
+                        let _ = qmp.cont().await;
+                    });
+                }
+            }
+        }
+
+        if !was_paused {
+            qmp.stop().await?;
+            vm.state = VmState::Paused;
+        }
+        let mut resume_guard = PauseResumeGuard {
+            qmp: Arc::clone(&qmp),
+            need_resume: !was_paused,
+        };
+
+        let mut slot0_detached = false;
+        let next_slot0_node = format!("fork-src-root-{next_reattach_seq}");
+
+        let freeze_res: VmmResult<()> = async {
+            // 1. Temporarily detach `slot0` to `slot0-null` while vCPUs are frozen so QEMU flushes
+            //    and closes all block/qcow2 caches cleanly before cloning the root disk.
+            if let Some(ref disk) = root_disk_clone {
+                qmp.detach_slot_to_null(0, cur_slot0_node.as_deref())
+                    .await?;
+                slot0_detached = true;
+
+                let src_disk_path = disk.path.clone();
+                let dst_disk_path = fork_root_path.clone();
+                tokio::task::spawn_blocking(move || -> VmmResult<()> {
+                    let _ = unseal_writable(&dst_disk_path);
+                    let _ = fs::remove_file(&dst_disk_path);
+                    clone_or_fallback(&src_disk_path, &dst_disk_path)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| VmmError::Backend(format!("fork root disk clone task failed: {e}")))??;
+            }
+
+            // 2. Copy UEFI vars / vmapple aux image while frozen if present.
+            if let Some(ref vars_src) = uefi_vars_src
+                && vars_src.is_file()
+            {
+                let _ = unseal_writable(&uefi_vars_dst);
+                fs::copy(vars_src, &uefi_vars_dst)
+                    .map_err(|e| VmmError::io_path(&uefi_vars_dst, e))?;
+            }
+
+            // 3. Disable `x-ignore-shared` to export complete live dirty guest RAM + device state.
+            qmp.set_migration_capabilities(&[("x-ignore-shared", false), ("events", true)])
+                .await?;
+            let _ = qmp
+                .execute(
+                    "migrate-set-parameters",
+                    Some(serde_json::json!({ "max-bandwidth": 107_374_182_400u64 })),
+                )
+                .await;
+            qmp.migrate_to_file_with_timeout(&vmstate_path, opts.migrate_timeout)
+                .await?;
+
+            // 4. Seamlessly re-attach the source VM's root disk to `slot0` before resuming.
+            if let Some(ref disk) = root_disk_clone {
+                qmp.attach_disk_to_slot(0, disk, &next_slot0_node).await?;
+                slot0_detached = false;
+            }
+            Ok(())
+        }
+        .await;
+
+        // Always restore `slot0` if an error occurred while detached, then unconditionally resume
+        // the source VM so it is never left stuck in `paused`.
+        if slot0_detached
+            && let Some(ref disk) = root_disk_clone
+        {
+            if let Err(reattach_err) = qmp.attach_disk_to_slot(0, disk, &next_slot0_node).await {
+                warn!(
+                    vm_id = %vm.vm_id,
+                    error = %reattach_err,
+                    "failed re-attaching source VM slot0 after live fork error"
+                );
+            } else if let RunningBackend::Qemu(ref mut q) = vm.inner {
+                q.slot0_node = Some(next_slot0_node.clone());
+                q.slot0_reattach_seq = next_reattach_seq.saturating_add(1);
+            }
+        } else if root_disk_clone.is_some()
+            && freeze_res.is_ok()
+            && let RunningBackend::Qemu(ref mut q) = vm.inner
+        {
+            q.slot0_node = Some(next_slot0_node.clone());
+            q.slot0_reattach_seq = next_reattach_seq.saturating_add(1);
+        }
+
+        let cont_res = if !was_paused {
+            let r = qmp.cont().await;
+            if r.is_ok() {
+                vm.state = VmState::Running;
+            }
+            resume_guard.need_resume = false;
+            r
+        } else {
+            Ok(())
+        };
+
+        if let Err(err) = freeze_res {
+            unseal_dir_recursive(&fork_dir_canon);
+            let _ = fs::remove_dir_all(&fork_dir_canon);
+            return Err(err);
+        }
+        cont_res?;
+
+        // Post-resume finalization (outside the vCPU freeze window): fsync, seal root disk 0444,
+        // compute vmstate SHA-256, and atomically write `fork.meta.json`.
+        let vmstate_bytes = fs::metadata(&vmstate_path)
+            .map_err(|e| VmmError::io_path(&vmstate_path, e))?
+            .len();
+        if vmstate_bytes == 0 {
+            return Err(SnapshotError::Invalid {
+                dir: fork_dir_canon,
+                reason: "live fork vmstate.bin is empty after migrate".to_string(),
+            }
+            .into());
+        }
+
+        let vmstate_for_hash = vmstate_path.clone();
+        let root_for_seal = fork_root_path.clone();
+        let uefi_for_sync = uefi_vars_dst.clone();
+        let vmstate_sha256 = tokio::task::spawn_blocking(move || -> VmmResult<String> {
+            sync_file_data(&vmstate_for_hash)?;
+            if !root_for_seal.as_os_str().is_empty() && root_for_seal.is_file() {
+                sync_file_data(&root_for_seal)?;
+                seal_readonly_base(&root_for_seal)?;
+            }
+            if uefi_for_sync.is_file() {
+                sync_file_data(&uefi_for_sync)?;
+            }
+            compute_file_sha256(&vmstate_for_hash)
+                .map_err(|e| VmmError::io_path(&vmstate_for_hash, e))
+        })
+        .await
+        .map_err(|e| VmmError::Backend(format!("live fork finalize task failed: {e}")))??;
+
+        let qemu_version = self
+            .runtime
+            .binary_for(vm.plan.effective_guest.arch())
+            .ok()
+            .and_then(|b| b.version.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let key = SnapshotKey::new(
+            image_id,
+            vm.plan.effective_guest,
+            vm.cpus,
+            vm.memory_mib,
+            qemu_version,
+        );
+        let metadata = SnapshotMetadata {
+            fingerprint: key.fingerprint(),
+            key,
+            host_platform: vm.plan.host,
+            accel_backend: vm.plan.backend.label().to_string(),
+            root_disk_size_bytes,
+            ram_bytes: vm.memory_mib.saturating_mul(1024 * 1024),
+            ram_allocated_bytes: 0,
+            ram_punched_zero_bytes: 0,
+            vmstate_bytes,
+            boot_record,
+            full_vmstate: true,
+            created_at_unix: now_unix_secs(),
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            vmstate_sha256: Some(vmstate_sha256),
+            vmstate_size: Some(vmstate_bytes),
+        };
+
+        let snapshot = LiveForkSnapshot {
+            dir: fork_dir_canon,
+            metadata,
+            root_disk_path: fork_root_path,
+            root_disk_format: fork_root_format,
+            base_ram_path: None,
+        };
+        snapshot.save_metadata()?;
+        info!(
+            source_vm = %vm.vm_id,
+            fork_dir = %snapshot.dir.display(),
+            vmstate_mib = vmstate_bytes / (1024 * 1024),
+            "captured LiveForkSnapshot and resumed source VM"
+        );
+        Ok(snapshot)
+    }
+
+    /// Boots an independent child VM from a captured [`LiveForkSnapshot`]:
+    /// clones a private writable root disk from `fork.root_disk_path`, loads full dirty RAM +
+    /// device state via QEMU `-incoming defer`, attaches the child root disk & optional L2 volumes
+    /// via `blockdev-reopen`, resumes vCPUs, and runs `OP_INIT_INSTANCE` with fresh identity
+    /// (hostname, IP, 32B entropy seed, env, UTC clock).
+    pub async fn boot_from_fork_snapshot(
+        &self,
+        fork: &LiveForkSnapshot,
+        spec: &VmSpec,
+        instance_dir: &Path,
+        net_endpoint: Option<NetBackendAttachment>,
+    ) -> VmmResult<RunningVm> {
+        let max_vols = PREATTACHED_SLOT_COUNT - 1;
+        if spec.volumes.len() > max_vols {
+            return Err(SnapshotError::TooManyVolumes {
+                count: spec.volumes.len(),
+                max: max_vols,
+            }
+            .into());
+        }
+        fork.validate()?;
+
+        let t0 = Instant::now();
+        let plan = self.resolve_plan_for_spec(spec)?;
+        if plan.uses_apple_vz() {
+            return Err(VmmError::InvalidConfig(
+                "boot_from_fork_snapshot currently requires QEMU backend".to_string(),
+            ));
+        }
+        let qemu_bin = self
+            .runtime
+            .binary_for(plan.effective_guest.arch())?
+            .path
+            .clone();
+
+        fs::create_dir_all(instance_dir).map_err(|e| VmmError::io_path(instance_dir, e))?;
+        let instance_dir = crate::qmp::strip_win32_verbatim_prefix(
+            fs::canonicalize(instance_dir).unwrap_or_else(|_| instance_dir.to_path_buf()),
+        );
+
+        let t_clone = Instant::now();
+        let root_disk = if !fork.root_disk_path.as_os_str().is_empty() {
+            Some(self.clone_fork_child_root_disk(fork, spec, &instance_dir)?)
+        } else {
+            None
+        };
+        let disk_clone_ms = t_clone.elapsed().as_millis() as u64;
+
+        let artifacts = SnapshotArtifacts::from_dir(&fork.dir);
+        let (boot, recorded_oc_esp) = match reconstruct_boot_for_restore(
+            fork.metadata.key.guest_platform.arch(),
+            &fork.metadata.boot_record,
+            &artifacts,
+            self.runtime.share_dir.as_deref(),
+            &instance_dir,
+        ) {
+            Ok(ok) => ok,
+            Err(err) => {
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(err);
+            }
+        };
+        let effective_oc_esp = spec.opencore_esp.clone().or(recorded_oc_esp);
+
+        let qmp_ep = match allocate_qmp_endpoint(&instance_dir) {
+            Ok(ep) => ep,
+            Err(err) => {
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(err);
+            }
+        };
+        let agent_ep = match allocate_agent_serial_endpoint(&instance_dir) {
+            Ok(ep) => ep,
+            Err(err) => {
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(err);
+            }
+        };
+        let (vsock_cid, agent_transport) = resolve_effective_agent_channel(
+            &plan,
+            spec.vsock_cid,
+            AgentTransportKind::VirtioSerial,
+        );
+        let serial_log = instance_dir.join("serial.log");
+        let stderr_log = instance_dir.join("stderr.log");
+
+        let requested_nets: Vec<NetBackendAttachment> = match net_endpoint {
+            Some(ep) => {
+                let mut v = vec![ep];
+                if spec.networks.len() > 1 {
+                    v.extend(spec.networks.iter().skip(1).cloned());
+                }
+                v
+            }
+            None => spec.networks.clone(),
+        };
+        let (restore_networks, dummy_net_guard) =
+            match normalize_template_networks(&requested_nets, &instance_dir) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                    return Err(err);
+                }
+            };
+
+        let (fs_servers, vhost_user_fs) = split_bind_mounts(&spec.bind_mounts);
+        let guest_binds = guest_bind_mounts(&spec.bind_mounts);
+
+        let cpus = fork.metadata.key.cpus;
+        let memory_mib = fork.metadata.key.memory_mib;
+        let args = match QemuCommandBuilder::new(plan.clone(), cpus, memory_mib)
+            .memory_mode(MemoryBackendMode::WarmRestore {
+                readonly_ram_path: PathBuf::new(),
+                incoming: IncomingSource::Defer,
+            })
+            .mem_merge(spec.mem_merge)
+            .storage(StorageLayout::all_null_slots(
+                fork.metadata.root_disk_size_bytes,
+            ))
+            .boot(boot)
+            .opencore_esp(effective_oc_esp)
+            .rootstock_store_path(spec.rootstock_store_path.clone())
+            .qmp(qmp_ep.clone())
+            .agent_serial(agent_ep.clone())
+            .agent_transport(agent_transport)
+            .vsock_cid(vsock_cid)
+            .networks(restore_networks)
+            .vhost_user_fs(vhost_user_fs)
+            .serial_console(SerialConsole::File(serial_log.clone()))
+            .share_dir(self.runtime.share_dir.clone())
+            .build()
+        {
+            Ok(a) => a,
+            Err(err) => {
+                drop(dummy_net_guard);
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(err);
+            }
+        };
+
+        let (mut child, process_job) = match spawn_qemu_process(&qemu_bin, &args, &stderr_log) {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(dummy_net_guard);
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(err);
+            }
+        };
+
+        struct ForkRestoreOutcome {
+            qmp: Arc<QmpClient>,
+            agent: Option<Arc<AgentClient>>,
+            vmstate_load_ms: u64,
+            blockdev_reopen_ms: u64,
+            agent_init_ms: u64,
+        }
+
+        let restore_res: VmmResult<ForkRestoreOutcome> =
+            async {
+                let t_load = Instant::now();
+                let qmp = Arc::new(
+                    connect_qmp_with_child_check(
+                        &qmp_ep,
+                        spec.qmp_timeout,
+                        &mut child,
+                        &stderr_log,
+                        &serial_log,
+                    )
+                    .await?,
+                );
+                qmp.set_migration_capabilities(&[("x-ignore-shared", false), ("events", true)])
+                    .await?;
+                qmp.migrate_incoming_file_with_timeout(
+                    &fork.vmstate_path(),
+                    spec.qmp_timeout.max(Duration::from_secs(60)),
+                )
+                .await?;
+                let vmstate_load_ms = t_load.elapsed().as_millis() as u64;
+
+                let t_reopen = Instant::now();
+                if let Some(ref root) = root_disk {
+                    qmp.attach_disk_to_slot(0, root, "inst-root").await?;
+                }
+                for (idx, vol) in spec.volumes.iter().enumerate() {
+                    qmp.attach_disk_to_slot(idx + 1, &vol.attachment, &format!("inst-vol{idx}"))
+                        .await?;
+                }
+                let blockdev_reopen_ms = t_reopen.elapsed().as_millis() as u64;
+
+                let (pre_unix, pre_tcp) =
+                    preconnect_agent_stream(spec.wait_for_agent, vsock_cid, &agent_ep).await;
+
+                qmp.cont().await?;
+
+                let effective_resize = should_request_root_resize(spec);
+                if effective_resize
+                    && let Some(ref root) = root_disk
+                    && root.virtual_size_bytes > 0
+                {
+                    let _ = qmp.notify_slot_resize(0, root.virtual_size_bytes).await;
+                }
+                for (idx, vol) in spec.volumes.iter().enumerate() {
+                    if vol.attachment.virtual_size_bytes > 0 {
+                        let _ = qmp
+                            .notify_slot_resize(idx + 1, vol.attachment.virtual_size_bytes)
+                            .await;
+                    }
+                }
+                if effective_resize || !spec.volumes.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+
+                let t_agent = Instant::now();
+                let agent = if spec.wait_for_agent {
+                    let client = finish_agent_connect_and_init(
+                        spec,
+                        &plan,
+                        &agent_ep,
+                        vsock_cid,
+                        fs_servers,
+                        guest_binds,
+                        &spec.volumes,
+                        effective_resize,
+                        pre_unix,
+                        pre_tcp,
+                        &mut child,
+                        &stderr_log,
+                        &serial_log,
+                    )
+                    .await?;
+                    Some(client)
+                } else {
+                    None
+                };
+                let agent_init_ms = t_agent.elapsed().as_millis() as u64;
+
+                Ok(ForkRestoreOutcome {
+                    qmp,
+                    agent,
+                    vmstate_load_ms,
+                    blockdev_reopen_ms,
+                    agent_init_ms,
+                })
+            }
+            .await;
+
+        let ForkRestoreOutcome {
+            qmp,
+            agent,
+            vmstate_load_ms,
+            blockdev_reopen_ms,
+            agent_init_ms,
+        } = match restore_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                drop(process_job);
+                drop(dummy_net_guard);
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(err);
+            }
+        };
+
+        if let Some(pid) = child.id()
+            && let Err(err) = write_persisted_state(
+                &instance_dir,
+                &spec.vm_id,
+                pid,
+                spec.ephemeral,
+                root_disk.as_ref().map(|d| d.path.clone()),
+            )
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(process_job);
+            drop(dummy_net_guard);
+            cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+            return Err(err);
+        }
+
+        let total_ms = t0.elapsed().as_millis() as u64;
+        let boot_record = fork.metadata.boot_record.clone();
+        let uefi_vars_path = match &boot_record {
+            SnapshotBootRecord::Uefi { .. } => {
+                let p = instance_dir.join(UEFI_VARS_FILENAME);
+                p.is_file().then_some(p)
+            }
+            SnapshotBootRecord::Vmapple { .. } => {
+                let p = instance_dir.join("vmapple_aux.img");
+                p.is_file().then_some(p)
+            }
+            _ => None,
+        };
+        let slot0_node = root_disk.as_ref().map(|_| "inst-root".to_string());
+
+        Ok(RunningVm {
+            vm_id: spec.vm_id.clone(),
+            plan,
+            cpus,
+            memory_mib,
+            mem_merge: spec.mem_merge,
+            ephemeral: spec.ephemeral,
+            instance_dir,
+            root_disk,
+            boot_kind: BootKind::WarmSnapshot,
+            boot_duration_ms: total_ms,
+            restore_timings: Some(RestoreTimings {
+                total_restore_ms: total_ms,
+                disk_clone_ms,
+                vmstate_load_ms,
+                blockdev_reopen_ms,
+                agent_init_ms,
+            }),
+            started_at: Instant::now(),
+            state: VmState::Running,
+            vnc_endpoint: None,
+            inner: RunningBackend::Qemu(Box::new(QemuRunningState {
+                child: Some(child),
+                qmp: Some(qmp),
+                qmp_endpoint: qmp_ep,
+                agent,
+                agent_endpoint: agent_ep,
+                serial_log,
+                stderr_log,
+                vhost_daemons: Vec::new(),
+                dummy_net_guard,
+                process_job,
+                preattached_slots: true,
+                slot0_node,
+                slot0_reattach_seq: 0,
+                boot_record,
+                uefi_vars_path,
+                image_id: spec.image_id.clone(),
+            })),
+            cleaned: false,
+        })
+    }
+
+    fn clone_fork_child_root_disk(
+        &self,
+        fork: &LiveForkSnapshot,
+        spec: &VmSpec,
+        instance_dir: &Path,
+    ) -> VmmResult<DiskAttachment> {
+        let target_sz = spec
+            .root_disk_size_bytes
+            .unwrap_or(fork.metadata.root_disk_size_bytes);
+        match fork.root_disk_format {
+            DiskFormat::Raw => {
+                let mut att = self.root_disk_mgr.prepare_root_disk(&RootDiskPrepareOpts {
+                    base_raw: fork.root_disk_path.clone(),
+                    instance_dir: instance_dir.to_path_buf(),
+                    target_size_bytes: Some(target_sz),
+                    vcpus: fork.metadata.key.cpus,
+                    ephemeral: spec.ephemeral,
+                    strategy: spec.overlay_strategy,
+                })?;
+                att.serial = ROOT_DISK_SERIAL.to_string();
+                Ok(att)
+            }
+            DiskFormat::Qcow2 => {
+                let dst = instance_dir.join("instance.qcow2");
+                let _ = unseal_writable(&dst);
+                let _ = fs::remove_file(&dst);
+                let outcome = clone_or_fallback(&fork.root_disk_path, &dst)?;
+                unseal_writable(&dst)?;
+                if target_sz > fork.metadata.root_disk_size_bytes {
+                    RootDiskManager::resize_root_disk(&dst, DiskFormat::Qcow2, target_sz)?;
+                }
+                let cache_policy = if spec.ephemeral {
+                    DiskCachePolicy::EphemeralUnsafe
+                } else {
+                    DiskCachePolicy::Persistent
+                };
+                let cache_config = DiskCacheConfig::for_target(is_block_device(&dst), cache_policy);
+                Ok(DiskAttachment {
+                    path: dst,
+                    format: DiskFormat::Qcow2,
+                    backing_path: None,
+                    virtual_size_bytes: target_sz,
+                    iothread_id: ROOT_IOTHREAD_ID.to_string(),
+                    num_queues: resolve_num_queues(fork.metadata.key.cpus),
+                    queue_size: oskit_store::DEFAULT_QUEUE_SIZE,
+                    aio: cache_config.aio,
+                    cache_policy,
+                    cache_config,
+                    readonly: false,
+                    serial: ROOT_DISK_SERIAL.to_string(),
+                    write_cache: true,
+                    reflink_used: outcome.reflink_used,
+                })
+            }
+        }
+    }
+
+    /// Pre-warms a QEMU VM from an existing `SharedRam` snapshot and parks it in the `paused`
+    /// state after `migrate-incoming` completes (all 16 slots still on `null-co`, dummy standby
+    /// network stream parked, vCPUs not yet resumed). Call [`Self::activate_standby`] to swap in
+    /// the real instance disk/volumes/network and resume in milliseconds.
+    pub async fn boot_standby_paused(
+        &self,
+        spec: &VmSpec,
+        standby_dir: &Path,
+    ) -> VmmResult<StandbyVm> {
+        let plan = self.resolve_plan_for_spec(spec)?;
+        if plan.uses_apple_vz() {
+            return Err(VmmError::InvalidConfig(
+                "boot_standby_paused currently requires QEMU backend".to_string(),
+            ));
+        }
+        let key = self.snapshot_key_for(spec)?;
+        let (artifacts, meta) = match self.snapshots.inspect_snapshot(&key)? {
+            Some(pair) => pair,
+            None => {
+                return Err(SnapshotError::NotFound {
+                    fingerprint: key.fingerprint(),
+                }
+                .into());
+            }
+        };
+        let qemu_bin = self
+            .runtime
+            .binary_for(plan.effective_guest.arch())?
+            .path
+            .clone();
+
+        fs::create_dir_all(standby_dir).map_err(|e| VmmError::io_path(standby_dir, e))?;
+        let standby_dir = crate::qmp::strip_win32_verbatim_prefix(
+            fs::canonicalize(standby_dir).unwrap_or_else(|_| standby_dir.to_path_buf()),
+        );
+
+        let (boot, recorded_oc_esp) = reconstruct_boot_for_restore(
+            meta.key.guest_platform.arch(),
+            &meta.boot_record,
+            &artifacts,
+            self.runtime.share_dir.as_deref(),
+            &standby_dir,
+        )?;
+        let effective_oc_esp = spec.opencore_esp.clone().or(recorded_oc_esp);
+
+        let qmp_ep = allocate_qmp_endpoint(&standby_dir)?;
+        let agent_ep = allocate_agent_serial_endpoint(&standby_dir)?;
+        let (vsock_cid, agent_transport) = resolve_effective_agent_channel(
+            &plan,
+            spec.vsock_cid,
+            AgentTransportKind::VirtioSerial,
+        );
+        let serial_log = standby_dir.join("serial.log");
+        let stderr_log = standby_dir.join("stderr.log");
+
+        let (standby_net, dummy_net_guard, net_relay_tx) = bind_standby_net_stream(&standby_dir)?;
+
+        let args = QemuCommandBuilder::new(plan.clone(), key.cpus, key.memory_mib)
+            .memory_mode(MemoryBackendMode::WarmRestore {
+                readonly_ram_path: if meta.full_vmstate {
+                    PathBuf::new()
+                } else {
+                    artifacts.ram_bin.clone()
+                },
+                incoming: IncomingSource::Defer,
+            })
+            .mem_merge(spec.mem_merge)
+            .storage(StorageLayout::all_null_slots(meta.root_disk_size_bytes))
+            .boot(boot)
+            .opencore_esp(effective_oc_esp)
+            .rootstock_store_path(spec.rootstock_store_path.clone())
+            .qmp(qmp_ep.clone())
+            .agent_serial(agent_ep.clone())
+            .agent_transport(agent_transport)
+            .vsock_cid(vsock_cid)
+            .networks(vec![standby_net])
+            .serial_console(SerialConsole::File(serial_log.clone()))
+            .share_dir(self.runtime.share_dir.clone())
+            .build()?;
+
+        let (mut child, process_job) = spawn_qemu_process(&qemu_bin, &args, &stderr_log)?;
+
+        let load_res: VmmResult<(Arc<QmpClient>, u64)> = async {
+            let t_load = Instant::now();
+            let qmp = Arc::new(
+                connect_qmp_with_child_check(
+                    &qmp_ep,
+                    spec.qmp_timeout,
+                    &mut child,
+                    &stderr_log,
+                    &serial_log,
+                )
+                .await?,
+            );
+            if meta.full_vmstate {
+                qmp.set_migration_capabilities(&[("events", true)]).await?;
+            } else {
+                qmp.set_migration_capabilities(&[("x-ignore-shared", true), ("events", true)])
+                    .await?;
+            }
+            qmp.migrate_incoming_file_with_timeout(&artifacts.vmstate_bin, spec.qmp_timeout)
+                .await?;
+            Ok((qmp, t_load.elapsed().as_millis() as u64))
+        }
+        .await;
+
+        let (qmp, vmstate_load_ms) = match load_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                drop(process_job);
+                drop(dummy_net_guard);
+                cleanup_short_instance_sockets(&standby_dir);
+                let _ = fs::remove_dir_all(&standby_dir);
+                return Err(err);
+            }
+        };
+
+        Ok(StandbyVm {
+            standby_dir,
+            plan,
+            cpus: key.cpus,
+            memory_mib: key.memory_mib,
+            mem_merge: spec.mem_merge,
+            image_id: spec.image_id.clone(),
+            snapshot_meta: meta,
+            vsock_cid,
+            child: Some(child),
+            qmp: Some(qmp),
+            qmp_endpoint: qmp_ep,
+            agent_endpoint: agent_ep,
+            serial_log,
+            stderr_log,
+            dummy_net_guard: Some(dummy_net_guard),
+            net_relay_tx: Some(net_relay_tx),
+            process_job,
+            vmstate_load_ms,
+            created_at: Instant::now(),
+            activated: false,
+        })
+    }
+
+    /// Activates a paused [`StandbyVm`] in milliseconds: connects `net_endpoint` (if any),
+    /// hot-swaps the real instance root disk (`slot0`) and optional data volumes (`slot1..=N`)
+    /// via QMP `blockdev-reopen`, resumes vCPUs (`qmp.cont()`), and runs `OP_INIT_INSTANCE`.
+    pub async fn activate_standby(
+        &self,
+        mut standby: StandbyVm,
+        spec: &VmSpec,
+        root_disk: impl Into<Option<DiskAttachment>>,
+        data_volumes: Vec<AttachedVolumeSpec>,
+        net_endpoint: Option<NetBackendAttachment>,
+    ) -> VmmResult<RunningVm> {
+        let max_vols = PREATTACHED_SLOT_COUNT - 1;
+        if data_volumes.len() > max_vols {
+            return Err(SnapshotError::TooManyVolumes {
+                count: data_volumes.len(),
+                max: max_vols,
+            }
+            .into());
+        }
+
+        let t0 = Instant::now();
+        let root_disk: Option<DiskAttachment> = root_disk.into();
+        standby.activated = true;
+
+        let standby_dir = standby.standby_dir.clone();
+        let plan = standby.plan.clone();
+        let cpus = standby.cpus;
+        let memory_mib = standby.memory_mib;
+        let mem_merge = standby.mem_merge;
+        let snapshot_meta = standby.snapshot_meta.clone();
+        let vsock_cid = standby.vsock_cid;
+        let qmp_ep = standby.qmp_endpoint.clone();
+        let agent_ep = standby.agent_endpoint.clone();
+        let serial_log = standby.serial_log.clone();
+        let stderr_log = standby.stderr_log.clone();
+        let image_id = standby.image_id.clone();
+        let vmstate_load_ms = standby.vmstate_load_ms;
+
+        let mut child = standby
+            .child
+            .take()
+            .ok_or_else(|| VmmError::Backend("StandbyVm has no live QEMU process".to_string()))?;
+        let qmp = standby
+            .qmp
+            .take()
+            .ok_or_else(|| VmmError::Backend("StandbyVm QMP is disconnected".to_string()))?;
+        let dummy_net_guard = standby.dummy_net_guard.take();
+        let net_relay_tx = standby.net_relay_tx.take();
+        let process_job = standby.process_job.take();
+
+        if let Some(ep) = net_endpoint
+            && let Some(tx) = net_relay_tx
+        {
+            let _ = tx.send(ep);
+        }
+
+        let (fs_servers, _vhost_user_fs) = split_bind_mounts(&spec.bind_mounts);
+        let guest_binds = guest_bind_mounts(&spec.bind_mounts);
+
+        let activate_res: VmmResult<(Option<Arc<AgentClient>>, u64, u64)> = async {
+            let t_reopen = Instant::now();
+            if let Some(ref root) = root_disk {
+                qmp.attach_disk_to_slot(0, root, "inst-root").await?;
+            }
+            for (idx, vol) in data_volumes.iter().enumerate() {
+                qmp.attach_disk_to_slot(idx + 1, &vol.attachment, &format!("inst-vol{idx}"))
+                    .await?;
+            }
+            let blockdev_reopen_ms = t_reopen.elapsed().as_millis() as u64;
+
+            let (pre_unix, pre_tcp) =
+                preconnect_agent_stream(spec.wait_for_agent, vsock_cid, &agent_ep).await;
+
+            qmp.cont().await?;
+
+            let effective_resize = should_request_root_resize(spec);
+            if effective_resize
+                && let Some(ref root) = root_disk
+                && root.virtual_size_bytes > 0
+            {
+                let _ = qmp.notify_slot_resize(0, root.virtual_size_bytes).await;
+            }
+            for (idx, vol) in data_volumes.iter().enumerate() {
+                if vol.attachment.virtual_size_bytes > 0 {
+                    let _ = qmp
+                        .notify_slot_resize(idx + 1, vol.attachment.virtual_size_bytes)
+                        .await;
+                }
+            }
+            if effective_resize || !data_volumes.is_empty() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            let t_agent = Instant::now();
+            let agent = if spec.wait_for_agent {
+                let client = finish_agent_connect_and_init(
+                    spec,
+                    &plan,
+                    &agent_ep,
+                    vsock_cid,
+                    fs_servers,
+                    guest_binds,
+                    &data_volumes,
+                    effective_resize,
+                    pre_unix,
+                    pre_tcp,
+                    &mut child,
+                    &stderr_log,
+                    &serial_log,
+                )
+                .await?;
+                Some(client)
+            } else {
+                None
+            };
+            let agent_init_ms = t_agent.elapsed().as_millis() as u64;
+
+            Ok((agent, blockdev_reopen_ms, agent_init_ms))
+        }
+        .await;
+
+        let (agent, blockdev_reopen_ms, agent_init_ms) = match activate_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                drop(process_job);
+                drop(dummy_net_guard);
+                cleanup_instance_files(&standby_dir, true, root_disk.as_ref());
+                return Err(err);
+            }
+        };
+
+        if let Some(pid) = child.id()
+            && let Err(err) = write_persisted_state(
+                &standby_dir,
+                &spec.vm_id,
+                pid,
+                spec.ephemeral,
+                root_disk.as_ref().map(|d| d.path.clone()),
+            )
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(process_job);
+            drop(dummy_net_guard);
+            cleanup_instance_files(&standby_dir, spec.ephemeral, root_disk.as_ref());
+            return Err(err);
+        }
+
+        let activate_ms = t0.elapsed().as_millis() as u64;
+        let boot_record = snapshot_meta.boot_record.clone();
+        let uefi_vars_path = match &boot_record {
+            SnapshotBootRecord::Uefi { .. } => {
+                let p = standby_dir.join(UEFI_VARS_FILENAME);
+                p.is_file().then_some(p)
+            }
+            SnapshotBootRecord::Vmapple { .. } => {
+                let p = standby_dir.join("vmapple_aux.img");
+                p.is_file().then_some(p)
+            }
+            _ => None,
+        };
+        let slot0_node = root_disk.as_ref().map(|_| "inst-root".to_string());
+
+        Ok(RunningVm {
+            vm_id: spec.vm_id.clone(),
+            plan,
+            cpus,
+            memory_mib,
+            mem_merge,
+            ephemeral: spec.ephemeral,
+            instance_dir: standby_dir,
+            root_disk,
+            boot_kind: BootKind::WarmSnapshot,
+            boot_duration_ms: activate_ms,
+            restore_timings: Some(RestoreTimings {
+                total_restore_ms: activate_ms,
+                disk_clone_ms: 0,
+                vmstate_load_ms,
+                blockdev_reopen_ms,
+                agent_init_ms,
+            }),
+            started_at: Instant::now(),
+            state: VmState::Running,
+            vnc_endpoint: None,
+            inner: RunningBackend::Qemu(Box::new(QemuRunningState {
+                child: Some(child),
+                qmp: Some(qmp),
+                qmp_endpoint: qmp_ep,
+                agent,
+                agent_endpoint: agent_ep,
+                serial_log,
+                stderr_log,
+                vhost_daemons: Vec::new(),
+                dummy_net_guard,
+                process_job,
+                preattached_slots: true,
+                slot0_node,
+                slot0_reattach_seq: 0,
+                boot_record,
+                uefi_vars_path,
+                image_id,
+            })),
+            cleaned: false,
+        })
+    }
+}
+
+/// Pre-warmed QEMU VM restored from a `SharedRam` snapshot and parked in the `paused` state,
+/// ready for sub-second disk/network hot-swap and activation via [`VmManager::activate_standby`].
+pub struct StandbyVm {
+    standby_dir: PathBuf,
+    plan: AccelPlan,
+    cpus: u32,
+    memory_mib: u64,
+    mem_merge: bool,
+    image_id: String,
+    snapshot_meta: SnapshotMetadata,
+    vsock_cid: Option<u32>,
+    child: Option<Child>,
+    qmp: Option<Arc<QmpClient>>,
+    qmp_endpoint: QmpEndpoint,
+    agent_endpoint: AgentSerialEndpoint,
+    serial_log: PathBuf,
+    stderr_log: PathBuf,
+    dummy_net_guard: Option<DummyNetStreamGuard>,
+    net_relay_tx: Option<tokio::sync::oneshot::Sender<NetBackendAttachment>>,
+    process_job: Option<ProcessJobGuard>,
+    vmstate_load_ms: u64,
+    created_at: Instant,
+    activated: bool,
+}
+
+impl std::fmt::Debug for StandbyVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandbyVm")
+            .field("standby_dir", &self.standby_dir)
+            .field("image_id", &self.image_id)
+            .field("cpus", &self.cpus)
+            .field("memory_mib", &self.memory_mib)
+            .field("pid", &self.pid())
+            .finish()
+    }
+}
+
+impl StandbyVm {
+    pub fn standby_dir(&self) -> &Path {
+        &self.standby_dir
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().and_then(Child::id)
+    }
+
+    pub fn cpus(&self) -> u32 {
+        self.cpus
+    }
+
+    pub fn memory_mib(&self) -> u64 {
+        self.memory_mib
+    }
+
+    pub fn snapshot_meta(&self) -> &SnapshotMetadata {
+        &self.snapshot_meta
+    }
+
+    pub fn vmstate_load_ms(&self) -> u64 {
+        self.vmstate_load_ms
+    }
+
+    pub fn idle_duration(&self) -> Duration {
+        self.created_at.elapsed()
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    pub async fn kill(&mut self) -> VmmResult<()> {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        self.qmp.take();
+        self.net_relay_tx.take();
+        self.dummy_net_guard.take();
+        self.process_job.take();
+        cleanup_short_instance_sockets(&self.standby_dir);
+        let _ = fs::remove_dir_all(&self.standby_dir);
+        Ok(())
+    }
+}
+
+impl Drop for StandbyVm {
+    fn drop(&mut self) {
+        if self.activated {
+            return;
+        }
+        if let Some(ref mut child) = self.child
+            && let Ok(None) = child.try_wait()
+        {
+            let _ = child.start_kill();
+            for _ in 0..20 {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
+        self.qmp.take();
+        self.net_relay_tx.take();
+        self.dummy_net_guard.take();
+        self.process_job.take();
+        cleanup_short_instance_sockets(&self.standby_dir);
+        let _ = fs::remove_dir_all(&self.standby_dir);
+    }
+}
+
+#[cfg(unix)]
+type PreconnectedUnix = Option<tokio::net::UnixStream>;
+#[cfg(not(unix))]
+type PreconnectedUnix = Option<()>;
+
+async fn preconnect_agent_stream(
+    wait_for_agent: bool,
+    vsock_cid: Option<u32>,
+    agent_ep: &AgentSerialEndpoint,
+) -> (PreconnectedUnix, Option<tokio::net::TcpStream>) {
+    if !wait_for_agent || vsock_cid.is_some() {
+        return (None, None);
+    }
+    #[cfg(unix)]
+    let pre_unix = if let AgentSerialEndpoint::UnixSocket(ref path) = *agent_ep {
+        tokio::net::UnixStream::connect(path).await.ok()
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let pre_unix = None;
+
+    let pre_tcp = if let AgentSerialEndpoint::Tcp(addr) = *agent_ep {
+        let s = tokio::net::TcpStream::connect(addr).await.ok();
+        if let Some(ref tcp) = s {
+            let _ = tcp.set_nodelay(true);
+        }
+        s
+    } else {
+        None
+    };
+    (pre_unix, pre_tcp)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_agent_connect_and_init(
+    spec: &VmSpec,
+    plan: &AccelPlan,
+    agent_ep: &AgentSerialEndpoint,
+    vsock_cid: Option<u32>,
+    fs_servers: HashMap<u32, Arc<HostFsServer>>,
+    bind_mounts: Vec<GuestBindMountSpec>,
+    volumes: &[AttachedVolumeSpec],
+    root_disk_resize: bool,
+    pre_unix: PreconnectedUnix,
+    pre_tcp: Option<tokio::net::TcpStream>,
+    child: &mut Child,
+    stderr_log: &Path,
+    serial_log: &Path,
+) -> VmmResult<Arc<AgentClient>> {
+    #[cfg(unix)]
+    let client = if let Some(stream) = pre_unix {
+        let (rd, wr) = stream.into_split();
+        Arc::new(AgentClient::from_io(rd, wr, fs_servers, spec.agent_timeout).await?)
+    } else if let Some(stream) = pre_tcp {
+        let (rd, wr) = stream.into_split();
+        Arc::new(AgentClient::from_io(rd, wr, fs_servers, spec.agent_timeout).await?)
+    } else {
+        Arc::new(
+            connect_agent_with_child_check(
+                agent_ep,
+                vsock_cid,
+                crate::snapshot::default_vsock_port_for_guest(plan.effective_guest),
+                fs_servers,
+                spec.agent_timeout,
+                child,
+                stderr_log,
+                serial_log,
+            )
+            .await?,
+        )
+    };
+    #[cfg(not(unix))]
+    let client = {
+        let _ = pre_unix;
+        if let Some(stream) = pre_tcp {
+            let (rd, wr) = stream.into_split();
+            Arc::new(AgentClient::from_io(rd, wr, fs_servers, spec.agent_timeout).await?)
+        } else {
+            Arc::new(
+                connect_agent_with_child_check(
+                    agent_ep,
+                    vsock_cid,
+                    crate::snapshot::default_vsock_port_for_guest(plan.effective_guest),
+                    fs_servers,
+                    spec.agent_timeout,
+                    child,
+                    stderr_log,
+                    serial_log,
+                )
+                .await?,
+            )
+        }
+    };
+
+    let mut mounts = Vec::new();
+    for (idx, vol) in volumes.iter().enumerate() {
+        if let Some(mut m) = vol.mount.clone() {
+            if m.serial.is_none() {
+                m.serial = Some(slot_serial(idx + 1));
+            }
+            mounts.push(m);
+        }
+    }
+
+    let init_req = InitInstanceRequest {
+        entropy_seed: generate_entropy_seed(),
+        hostname: spec.hostname.clone().or_else(|| Some(spec.vm_id.clone())),
+        network: spec.guest_net_config.clone(),
+        mounts,
+        bind_mounts,
+        env: spec.env.clone(),
+        unix_time_ns: Some(now_unix_nanos()),
+        root_disk_resize,
+        tier2_rootfs: None,
+    };
+    let init_resp = client.init_instance(&init_req).await?;
+    if !init_resp.warnings.is_empty() {
+        warn!(vm_id = %spec.vm_id, warnings = ?init_resp.warnings, "OP_INIT_INSTANCE warnings");
+    }
+    Ok(client)
 }
 
 struct QemuRunningState {
@@ -1873,6 +3286,12 @@ struct QemuRunningState {
     vhost_daemons: Vec<VhostUserFsDaemon>,
     dummy_net_guard: Option<DummyNetStreamGuard>,
     process_job: Option<ProcessJobGuard>,
+    preattached_slots: bool,
+    slot0_node: Option<String>,
+    slot0_reattach_seq: u64,
+    boot_record: SnapshotBootRecord,
+    uefi_vars_path: Option<PathBuf>,
+    image_id: String,
 }
 
 enum RunningBackend {
@@ -1889,6 +3308,7 @@ pub struct RunningVm {
     plan: AccelPlan,
     cpus: u32,
     memory_mib: u64,
+    mem_merge: bool,
     ephemeral: bool,
     instance_dir: PathBuf,
     root_disk: Option<DiskAttachment>,
@@ -1936,6 +3356,20 @@ impl RunningVm {
 
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral
+    }
+
+    pub fn mem_merge_enabled(&self) -> bool {
+        self.mem_merge
+    }
+
+    /// Returns `true` if this VM runs under QEMU `PreattachedSlots` topology and can be
+    /// live-forked via [`VmManager::capture_live_fork_snapshot`].
+    pub fn is_forkable(&self) -> bool {
+        matches!(&self.inner, RunningBackend::Qemu(q) if q.preattached_slots)
+    }
+
+    pub fn root_disk(&self) -> Option<&DiskAttachment> {
+        self.root_disk.as_ref()
     }
 
     pub fn state(&self) -> VmState {
@@ -2037,7 +3471,9 @@ impl RunningVm {
                 let half = (grace_timeout / 2).max(Duration::from_millis(200));
                 let has_agent = q.agent.is_some();
                 if let Some(ref agent) = q.agent {
-                    let _ = agent.shutdown(false).await;
+                    // For ephemeral VMs (e.g. CI jobs), pass `force = true` so Windows guests run
+                    // `shutdown.exe /s /f /t 0` immediately instead of stalling on interactive apps.
+                    let _ = agent.shutdown(self.ephemeral).await;
                     if wait_child_bounded(&mut q.child, half).await {
                         self.state = VmState::Stopped;
                         self.cleanup_on_exit();
@@ -2072,7 +3508,7 @@ impl RunningVm {
             }
             RunningBackend::AppleVz { driver, agent } => {
                 if let Some(a) = agent {
-                    let _ = a.shutdown(false).await;
+                    let _ = a.shutdown(self.ephemeral).await;
                 }
                 driver.stop().await?;
             }
@@ -2179,13 +3615,16 @@ impl RunningVm {
 
     /// Advises the Linux kernel (`pidfd_open` + `process_madvise(MADV_COLD)`) to reclaim cold
     /// dirty pages of an idle long-running QEMU VM without evicting active working sets.
+    ///
+    /// When `mem_merge` (KSM) is enabled on this VM, skips aggressive `MADV_COLD` to avoid
+    /// triggering swap thrashing on KSM-merged pages under memory pressure.
     pub fn advise_idle_memory(&self) -> std::io::Result<usize> {
         #[cfg(target_os = "linux")]
         {
             let Some(pid) = self.pid() else {
                 return Ok(0);
             };
-            advise_linux_qemu_cold(pid)
+            advise_linux_qemu_cold(pid, self.mem_merge)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -2602,7 +4041,10 @@ fn probe_process_rss_bytes(pid: u32) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn advise_linux_qemu_cold(pid: u32) -> std::io::Result<usize> {
+fn advise_linux_qemu_cold(pid: u32, mem_merge: bool) -> std::io::Result<usize> {
+    if mem_merge {
+        return Ok(0);
+    }
     const MADV_COLD: libc::c_int = 20;
     let maps = match fs::read_to_string(format!("/proc/{pid}/maps")) {
         Ok(m) => m,
@@ -2821,6 +4263,7 @@ mod tests {
             plan,
             cpus: 1,
             memory_mib: 64,
+            mem_merge: false,
             ephemeral: true,
             instance_dir: dir.clone(),
             root_disk: None,
@@ -2841,6 +4284,12 @@ mod tests {
                 vhost_daemons: Vec::new(),
                 dummy_net_guard: None,
                 process_job,
+                preattached_slots: false,
+                slot0_node: None,
+                slot0_reattach_seq: 0,
+                boot_record: SnapshotBootRecord::None,
+                uefi_vars_path: None,
+                image_id: "test".to_string(),
             })),
             cleaned: false,
         };
@@ -2857,5 +4306,54 @@ mod tests {
         let pd_idx = cmds.iter().position(|c| c == "system_powerdown").unwrap();
         let quit_idx = cmds.iter().position(|c| c == "quit").unwrap();
         assert!(pd_idx < quit_idx, "system_powerdown must precede quit: {cmds:?}");
+    }
+
+    #[test]
+    fn vm_spec_defaults_and_ksm_cold_advise_guard() {
+        let spec = VmSpec::new("vm-1", "oskit/linux:latest", GuestPlatform::LinuxAmd64);
+        assert!(!spec.mem_merge, "mem_merge must default to false");
+        assert!(!spec.forkable, "forkable must default to false");
+
+        #[cfg(target_os = "linux")]
+        {
+            let advised = advise_linux_qemu_cold(std::process::id(), true).unwrap();
+            assert_eq!(
+                advised, 0,
+                "advise_linux_qemu_cold must skip MADV_COLD when mem_merge is enabled"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn forkable_cold_boot_rejects_incompatible_vnc_topology() {
+        let dir = test_tmp_dir("vm-forkable-vnc");
+        let fake_bin = dir.join("fake-qemu-x86_64");
+        fs::write(&fake_bin, b"").unwrap();
+        let mut rt = QemuRuntimePaths::discover_with_options(None, None, None, None, false);
+        rt.qemu_x86_64 = Some(crate::binary::ResolvedQemuBinary {
+            path: fake_bin,
+            source: crate::binary::QemuBinarySource::EnvRuntimeDir,
+            version: Some("11.2.0".to_string()),
+            is_customized: true,
+        });
+        let mgr = VmManager::new(VmManagerConfig {
+            state_root: dir.join("state"),
+            runtime_override: Some(rt),
+            host_override: Some(HostPlatform::LinuxAmd64),
+        })
+        .unwrap();
+
+        let mut spec = VmSpec::new("fork-vnc", "oskit/linux:latest", GuestPlatform::LinuxAmd64);
+        spec.forkable = true;
+        spec.vnc = Some(VncConfig::AutoTcp {
+            host: "127.0.0.1".to_string(),
+        });
+        let err = mgr.boot_cold(spec).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("forkable=true"),
+            "expected clear forkable topology error, got: {msg}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
