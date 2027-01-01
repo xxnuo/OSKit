@@ -1,10 +1,10 @@
 //! Automated base-image bootstrap workspace planners for Windows (`amd64` / `arm64`),
 //! macOS `amd64` (QEMU `q35` + OpenCore), and macOS `arm64` (`AppleVzMacDriver`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use futures_util::StreamExt;
@@ -26,8 +26,8 @@ use crate::macrecovery::{
 };
 use crate::reference::{ImageRef, normalize_arch};
 use crate::spec::{
-    BootMode, MEDIA_TYPE_OCI_LAYER_GZIP, MEDIA_TYPE_OCI_LAYER_TAR, MEDIA_TYPE_OCI_LAYER_ZSTD,
-    VmDefaultsConfig, VmImageConfig, apply_container_layer_to_dir, ensure_components_confined,
+    BootMode, LimitedTarReader, MEDIA_TYPE_OCI_LAYER_GZIP, MEDIA_TYPE_OCI_LAYER_TAR,
+    MEDIA_TYPE_OCI_LAYER_ZSTD, VmDefaultsConfig, VmImageConfig, ensure_components_confined,
     sanitize_archive_path, validate_symlink_target,
 };
 
@@ -2056,7 +2056,7 @@ pub fn bootstrap_android_image(db: &ImageDb, opts: &AndroidBootstrapOpts) -> Res
     fs::create_dir_all(&staging_rootfs)?;
     let staging_root = fs::canonicalize(&staging_rootfs)?;
 
-    stage_mobile_rootfs(
+    let mut deferred_symlinks = stage_mobile_rootfs(
         &staging_root,
         opts.rootfs_dir.as_deref(),
         opts.rootfs_tar.as_deref(),
@@ -2067,12 +2067,20 @@ pub fn bootstrap_android_image(db: &ImageDb, opts: &AndroidBootstrapOpts) -> Res
         &staging_root,
         "oskit/android-entry.sh",
         &generate_android_entry_script(),
+        &mut deferred_symlinks,
     )?;
 
     if let Some(ref nb_dir) = opts.native_bridge_dir {
         let overlay_dst = ensure_confined_dir(&staging_root, "oskit/android-overlay/nativebridge")?;
-        copy_tree_confined(nb_dir, &overlay_dst)?;
+        copy_tree_confined_deferred(
+            nb_dir,
+            &overlay_dst,
+            Path::new("oskit/android-overlay/nativebridge"),
+            &mut deferred_symlinks,
+        )?;
     }
+
+    materialize_deferred_symlinks(&staging_root, &deferred_symlinks)?;
 
     let raw_path = work_dir.join("base.raw");
     build_sparse_ext4_root_disk(&staging_root, &raw_path, disk_size_bytes, "oskit-android")?;
@@ -2156,7 +2164,7 @@ pub fn bootstrap_openharmony_image(
     fs::create_dir_all(&staging_rootfs)?;
     let staging_root = fs::canonicalize(&staging_rootfs)?;
 
-    stage_mobile_rootfs(
+    let mut deferred_symlinks = stage_mobile_rootfs(
         &staging_root,
         opts.rootfs_dir.as_deref(),
         opts.rootfs_tar.as_deref(),
@@ -2167,7 +2175,10 @@ pub fn bootstrap_openharmony_image(
         &staging_root,
         "oskit/ohos-entry.sh",
         &generate_openharmony_entry_script(),
+        &mut deferred_symlinks,
     )?;
+
+    materialize_deferred_symlinks(&staging_root, &deferred_symlinks)?;
 
     let raw_path = work_dir.join("base.raw");
     build_sparse_ext4_root_disk(&staging_root, &raw_path, disk_size_bytes, "oskit-ohos")?;
@@ -2280,25 +2291,298 @@ fn detect_tar_media_type(tar_path: &Path) -> Result<&'static str> {
     }
 }
 
+const MAX_MOBILE_ROOTFS_UNPACK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 fn stage_mobile_rootfs(
     staging_root: &Path,
     rootfs_dir: Option<&Path>,
     rootfs_tar: Option<&Path>,
     agent_binary: &Path,
-) -> Result<()> {
+) -> Result<BTreeMap<PathBuf, PathBuf>> {
+    let mut deferred_symlinks: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     if let Some(tar_path) = rootfs_tar {
         let media_type = detect_tar_media_type(tar_path)?;
-        apply_container_layer_to_dir(tar_path, media_type, staging_root)?;
+        extract_mobile_rootfs_tar_deferred(
+            tar_path,
+            media_type,
+            staging_root,
+            &mut deferred_symlinks,
+        )?;
     }
     if let Some(dir_path) = rootfs_dir {
-        copy_tree_confined(dir_path, staging_root)?;
+        copy_tree_confined_deferred(dir_path, staging_root, Path::new(""), &mut deferred_symlinks)?;
     }
 
     for base_dir in ["sbin", "oskit", "dev", "proc", "sys", "tmp", "run", "data"] {
+        let rel = sanitize_archive_path(Path::new(base_dir))?;
+        deferred_symlinks.remove(&rel);
         let _ = ensure_confined_dir(staging_root, base_dir)?;
     }
 
+    deferred_symlinks.remove(Path::new("sbin/oskit-agent"));
     inject_agent_binary(staging_root, agent_binary)?;
+    Ok(deferred_symlinks)
+}
+
+/// Validates a guest rootfs symlink target (supporting guest-internal absolute targets such as
+/// `etc -> /system/etc` or `bin/sh -> /bin/busybox` common in AOSP / Redroid / OpenHarmony)
+/// while rejecting any traversal escaping the guest root `/` or Windows prefixes.
+///
+/// Safety relies on two-phase staging: regular files and directories are unpacked first without
+/// creating symlinks in `staging_root`, and validated symlinks are materialized only right before
+/// `mkfs.ext4 -d` so host writes can never follow a guest-absolute symlink onto the host FS.
+fn validate_guest_rootfs_symlink_target(entry_rel: &Path, target: &Path) -> Result<()> {
+    if target.as_os_str().is_empty() {
+        return Err(ImageError::UnsafeArchivePath(format!(
+            "{} -> <empty>",
+            entry_rel.display()
+        )));
+    }
+    if target.to_string_lossy().contains('\0') {
+        return Err(ImageError::UnsafeArchivePath(format!(
+            "{} -> {}",
+            entry_rel.display(),
+            target.display()
+        )));
+    }
+    if target
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_)))
+    {
+        return Err(ImageError::UnsafeArchivePath(format!(
+            "{} -> {}",
+            entry_rel.display(),
+            target.display()
+        )));
+    }
+    if target.is_absolute() {
+        let mut depth: isize = 0;
+        for comp in target.components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(_) => depth += 1,
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err(ImageError::UnsafeArchivePath(format!(
+                            "{} -> {}",
+                            entry_rel.display(),
+                            target.display()
+                        )));
+                    }
+                }
+                Component::Prefix(_) => {
+                    return Err(ImageError::UnsafeArchivePath(format!(
+                        "{} -> {}",
+                        entry_rel.display(),
+                        target.display()
+                    )));
+                }
+            }
+        }
+        return Ok(());
+    }
+    validate_symlink_target(entry_rel, target)
+}
+
+fn ensure_no_deferred_symlink_ancestor(
+    rel: &Path,
+    deferred_symlinks: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<()> {
+    let mut cur = PathBuf::new();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(part) = comp {
+                cur.push(part);
+                if deferred_symlinks.contains_key(&cur) {
+                    return Err(ImageError::UnsafeArchivePath(rel.display().to_string()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_mobile_rootfs_tar_deferred(
+    layer_path: &Path,
+    media_type: &str,
+    dest_root: &Path,
+    deferred_symlinks: &mut BTreeMap<PathBuf, PathBuf>,
+) -> Result<()> {
+    let file = File::open(layer_path)?;
+    match media_type {
+        MEDIA_TYPE_OCI_LAYER_ZSTD => {
+            let dec = zstd::stream::read::Decoder::new(file)?;
+            extract_mobile_tar_reader_deferred(dec, dest_root, deferred_symlinks)
+        }
+        MEDIA_TYPE_OCI_LAYER_GZIP => {
+            let dec = flate2::read::GzDecoder::new(file);
+            extract_mobile_tar_reader_deferred(dec, dest_root, deferred_symlinks)
+        }
+        MEDIA_TYPE_OCI_LAYER_TAR => {
+            extract_mobile_tar_reader_deferred(file, dest_root, deferred_symlinks)
+        }
+        other => Err(ImageError::UnsupportedMediaType(other.to_string())),
+    }
+}
+
+fn extract_mobile_tar_reader_deferred<R: Read>(
+    reader: R,
+    dest_root: &Path,
+    deferred_symlinks: &mut BTreeMap<PathBuf, PathBuf>,
+) -> Result<()> {
+    let mut limited = LimitedTarReader::new(reader, MAX_MOBILE_ROOTFS_UNPACK_BYTES);
+    let mut archive = tar::Archive::new(&mut limited);
+    archive.set_preserve_permissions(true);
+
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let raw_path = entry.path()?.into_owned();
+        let rel = sanitize_archive_path(&raw_path)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        ensure_components_confined(dest_root, parent)?;
+        ensure_no_deferred_symlink_ancestor(&rel, deferred_symlinks)?;
+
+        if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
+            if name == ".wh..wh..opq" {
+                let target_dir = dest_root.join(parent);
+                if let Ok(meta) = fs::symlink_metadata(&target_dir)
+                    && meta.is_dir()
+                {
+                    for child in fs::read_dir(&target_dir)? {
+                        let p = child?.path();
+                        if fs::symlink_metadata(&p)
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false)
+                        {
+                            let _ = fs::remove_dir_all(&p);
+                        } else {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+                deferred_symlinks.retain(|k, _| k.parent() != Some(parent));
+                continue;
+            }
+            if let Some(victim) = name.strip_prefix(".wh.") {
+                if victim.is_empty()
+                    || victim == "."
+                    || victim == ".."
+                    || victim.contains('/')
+                    || victim.contains('\\')
+                {
+                    return Err(ImageError::UnsafeArchivePath(raw_path.display().to_string()));
+                }
+                let victim_rel = parent.join(victim);
+                deferred_symlinks.remove(&victim_rel);
+                let victim_path = dest_root.join(&victim_rel);
+                if let Ok(meta) = fs::symlink_metadata(&victim_path) {
+                    if meta.is_dir() {
+                        let _ = fs::remove_dir_all(&victim_path);
+                    } else {
+                        let _ = fs::remove_file(&victim_path);
+                    }
+                }
+                continue;
+            }
+        }
+
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() {
+            let link_name = entry
+                .link_name()?
+                .ok_or_else(|| ImageError::UnsafeArchivePath(rel.display().to_string()))?
+                .into_owned();
+            validate_guest_rootfs_symlink_target(&rel, &link_name)?;
+            let target = dest_root.join(&rel);
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir_all(&target);
+                } else {
+                    let _ = fs::remove_file(&target);
+                }
+            }
+            deferred_symlinks.insert(rel, link_name);
+            continue;
+        }
+        if entry_type.is_hard_link() {
+            let link_name = entry
+                .link_name()?
+                .ok_or_else(|| ImageError::UnsafeArchivePath(rel.display().to_string()))?;
+            let clean_link = sanitize_archive_path(&link_name)?;
+            if clean_link.as_os_str().is_empty()
+                || deferred_symlinks.contains_key(&clean_link)
+            {
+                return Err(ImageError::UnsafeArchivePath(link_name.display().to_string()));
+            }
+            ensure_components_confined(dest_root, &clean_link)?;
+            let dst = dest_root.join(&rel);
+            if let Some(p) = dst.parent() {
+                fs::create_dir_all(p)?;
+            }
+            deferred_symlinks.remove(&rel);
+            if fs::symlink_metadata(&dst).is_ok() {
+                let _ = fs::remove_file(&dst);
+            }
+            fs::hard_link(dest_root.join(&clean_link), &dst)?;
+            continue;
+        }
+        if entry_type.is_dir() || entry_type.is_file() {
+            deferred_symlinks.remove(&rel);
+            let dst = dest_root.join(&rel);
+            if let Some(p) = dst.parent() {
+                fs::create_dir_all(p)?;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&dst)
+                && meta.file_type().is_symlink()
+            {
+                fs::remove_file(&dst)?;
+            }
+            entry.unpack(&dst)?;
+        }
+    }
+    if limited.exceeded {
+        return Err(ImageError::InvalidManifest(format!(
+            "tar archive exceeds maximum unpacked size ({MAX_MOBILE_ROOTFS_UNPACK_BYTES} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+fn materialize_deferred_symlinks(
+    staging_root: &Path,
+    deferred_symlinks: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<()> {
+    for (rel, link_target) in deferred_symlinks {
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        ensure_components_confined(staging_root, parent_rel)?;
+        let dst_path = staging_root.join(rel);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&dst_path) {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(&dst_path);
+            } else {
+                let _ = fs::remove_file(&dst_path);
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(link_target, &dst_path)?;
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(ImageError::UnsafeArchivePath(format!(
+                "symlinks are unsupported on this host: {} -> {}",
+                rel.display(),
+                link_target.display()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -2339,15 +2623,23 @@ fn inject_agent_binary(rootfs_root: &Path, agent_binary: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_entry_script(rootfs_root: &Path, rel_path: &str, default_content: &str) -> Result<()> {
+fn ensure_entry_script(
+    rootfs_root: &Path,
+    rel_path: &str,
+    default_content: &str,
+    deferred_symlinks: &mut BTreeMap<PathBuf, PathBuf>,
+) -> Result<()> {
     let rel = sanitize_archive_path(Path::new(rel_path))?;
     ensure_components_confined(rootfs_root, &rel)?;
+    if deferred_symlinks.contains_key(&rel) {
+        return Ok(());
+    }
     let dst = rootfs_root.join(&rel);
     match fs::symlink_metadata(&dst) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 let link_target = fs::read_link(&dst)?;
-                validate_symlink_target(&rel, &link_target)?;
+                validate_guest_rootfs_symlink_target(&rel, &link_target)?;
             }
             return Ok(());
         }
@@ -2375,13 +2667,30 @@ fn set_executable_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn copy_tree_confined(src_root: &Path, dst_root: &Path) -> Result<()> {
+fn copy_tree_confined_deferred(
+    src_root: &Path,
+    dst_root: &Path,
+    prefix_under_staging: &Path,
+    deferred_symlinks: &mut BTreeMap<PathBuf, PathBuf>,
+) -> Result<()> {
     fs::create_dir_all(dst_root)?;
     let canonical_dst = fs::canonicalize(dst_root)?;
-    copy_tree_confined_inner(src_root, src_root, &canonical_dst)
+    copy_tree_confined_deferred_inner(
+        src_root,
+        src_root,
+        &canonical_dst,
+        prefix_under_staging,
+        deferred_symlinks,
+    )
 }
 
-fn copy_tree_confined_inner(src_base: &Path, cur_src: &Path, dst_root: &Path) -> Result<()> {
+fn copy_tree_confined_deferred_inner(
+    src_base: &Path,
+    cur_src: &Path,
+    dst_root: &Path,
+    prefix_under_staging: &Path,
+    deferred_symlinks: &mut BTreeMap<PathBuf, PathBuf>,
+) -> Result<()> {
     for entry_res in fs::read_dir(cur_src)? {
         let entry = entry_res?;
         let src_path = entry.path();
@@ -2392,41 +2701,38 @@ fn copy_tree_confined_inner(src_base: &Path, cur_src: &Path, dst_root: &Path) ->
         if rel.as_os_str().is_empty() {
             continue;
         }
+        let full_rel = if prefix_under_staging.as_os_str().is_empty() {
+            rel.clone()
+        } else {
+            prefix_under_staging.join(&rel)
+        };
         let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
         ensure_components_confined(dst_root, parent_rel)?;
+        ensure_no_deferred_symlink_ancestor(&full_rel, deferred_symlinks)?;
 
         let meta = fs::symlink_metadata(&src_path)?;
         let dst_path = dst_root.join(&rel);
         if meta.file_type().is_symlink() {
             let link_target = fs::read_link(&src_path)?;
-            validate_symlink_target(&rel, &link_target)?;
-            if let Some(parent) = dst_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if fs::symlink_metadata(&dst_path).is_ok() {
-                let _ = fs::remove_file(&dst_path);
-            }
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&link_target, &dst_path)?;
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(ImageError::UnsafeArchivePath(format!(
-                    "symlinks are unsupported on this host: {} -> {}",
-                    rel.display(),
-                    link_target.display()
-                )));
-            }
+            validate_guest_rootfs_symlink_target(&full_rel, &link_target)?;
+            deferred_symlinks.insert(full_rel, link_target);
         } else if meta.is_dir() {
+            deferred_symlinks.remove(&full_rel);
             if let Ok(existing) = fs::symlink_metadata(&dst_path)
                 && existing.file_type().is_symlink()
             {
                 return Err(ImageError::UnsafeArchivePath(rel.display().to_string()));
             }
             fs::create_dir_all(&dst_path)?;
-            copy_tree_confined_inner(src_base, &src_path, dst_root)?;
+            copy_tree_confined_deferred_inner(
+                src_base,
+                &src_path,
+                dst_root,
+                prefix_under_staging,
+                deferred_symlinks,
+            )?;
         } else if meta.is_file() {
+            deferred_symlinks.remove(&full_rel);
             if let Some(parent) = dst_path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -2911,19 +3217,65 @@ mod tests {
             Err(ImageError::ContextPathNotFound(_))
         ));
 
-        // 4. Escaping symlink inside rootfs_dir must be rejected.
+        // 4. Escaping symlinks (relative `..` or absolute `/..` escaping guest `/`) must be rejected,
+        // while guest-internal absolute symlinks (e.g. `etc -> /system/etc`, `bin/sh -> /bin/busybox`
+        // common in AOSP / Redroid / OpenHarmony) are safely preserved in ext4 without following on host.
         #[cfg(unix)]
         {
-            let evil_rootfs = dir.join("evil-rootfs");
-            std::fs::create_dir_all(&evil_rootfs).unwrap();
-            std::os::unix::fs::symlink("/etc/passwd", evil_rootfs.join("escape")).unwrap();
-            let mut evil_opts = AndroidBootstrapOpts::new("amd64", "oskit/android:evil", &agent);
-            evil_opts.rootfs_dir = Some(evil_rootfs);
+            let evil_rel_rootfs = dir.join("evil-rel-rootfs");
+            std::fs::create_dir_all(&evil_rel_rootfs).unwrap();
+            std::os::unix::fs::symlink("../../../etc/passwd", evil_rel_rootfs.join("escape"))
+                .unwrap();
+            let mut evil_opts = AndroidBootstrapOpts::new("amd64", "oskit/android:evil-rel", &agent);
+            evil_opts.rootfs_dir = Some(evil_rel_rootfs);
             evil_opts.disk_size_bytes = 32 * 1024 * 1024;
             assert!(matches!(
                 bootstrap_android_image(&db, &evil_opts),
                 Err(ImageError::UnsafeArchivePath(_))
             ));
+
+            let evil_abs_rootfs = dir.join("evil-abs-rootfs");
+            std::fs::create_dir_all(&evil_abs_rootfs).unwrap();
+            std::os::unix::fs::symlink("/../../etc/passwd", evil_abs_rootfs.join("escape"))
+                .unwrap();
+            let mut evil_abs_opts =
+                AndroidBootstrapOpts::new("amd64", "oskit/android:evil-abs", &agent);
+            evil_abs_opts.rootfs_dir = Some(evil_abs_rootfs);
+            evil_abs_opts.disk_size_bytes = 32 * 1024 * 1024;
+            assert!(matches!(
+                bootstrap_android_image(&db, &evil_abs_opts),
+                Err(ImageError::UnsafeArchivePath(_))
+            ));
+
+            // Valid guest-internal absolute symlinks (common in AOSP / Redroid / OpenHarmony).
+            let aosp_rootfs = dir.join("aosp-abs-symlinks");
+            std::fs::create_dir_all(aosp_rootfs.join("system/etc")).unwrap();
+            std::fs::create_dir_all(aosp_rootfs.join("bin")).unwrap();
+            std::fs::write(aosp_rootfs.join("system/etc/hosts"), b"127.0.0.1 localhost\n")
+                .unwrap();
+            std::fs::write(aosp_rootfs.join("bin/busybox"), b"#!/bin/sh\n").unwrap();
+            std::os::unix::fs::symlink("/system/etc", aosp_rootfs.join("etc")).unwrap();
+            std::os::unix::fs::symlink("/bin/busybox", aosp_rootfs.join("bin/sh")).unwrap();
+
+            let mut aosp_opts =
+                AndroidBootstrapOpts::new("amd64", "oskit/android:abs-symlink", &agent);
+            aosp_opts.rootfs_dir = Some(aosp_rootfs);
+            aosp_opts.disk_size_bytes = 32 * 1024 * 1024;
+            let rec = bootstrap_android_image(&db, &aosp_opts).expect("guest absolute symlinks ok");
+            let base_raw = db.resolved_base_disk_path(&rec).unwrap();
+            if let Ok(out) = std::process::Command::new("debugfs")
+                .arg("-R")
+                .arg("stat /etc")
+                .arg(&base_raw)
+                .output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    text.contains("/system/etc"),
+                    "expected /etc symlink to point to /system/etc, got: {text}"
+                );
+            }
         }
 
         let _ = std::fs::remove_dir_all(&dir);
