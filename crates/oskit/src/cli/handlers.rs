@@ -18,7 +18,9 @@ use serde_json::{Value, json};
 
 use crate::cli::autostart::connect_or_autostart;
 use crate::cli::term::pump_interactive_stream;
-use crate::cli::{AttachArgs, BuildArgs, CommitArgs, ExecArgs, ImagesArgs, LogsArgs, PsArgs, RunArgs};
+use crate::cli::{
+    AttachArgs, BuildArgs, CommitArgs, ExecArgs, ImagesArgs, LogsArgs, PsArgs, RunArgs, StatsArgs,
+};
 use crate::paths::OskitPaths;
 
 pub async fn cmd_run(
@@ -294,12 +296,15 @@ pub async fn cmd_logs(
 ) -> Result<i32> {
     let client = connect_or_autostart(paths, host_override).await?;
     let mut stream = client
-        .container_logs(
+        .container_logs_with_opts(
             &args.container,
             args.follow,
             true,
             true,
             args.tail.as_deref(),
+            args.since.as_deref(),
+            args.until.as_deref(),
+            args.timestamps,
         )
         .await?;
 
@@ -413,6 +418,125 @@ pub async fn cmd_wait(
     for c in containers {
         let resp = client.wait_container(c).await?;
         println!("{}", resp.status_code);
+    }
+    Ok(0)
+}
+
+pub async fn cmd_rename(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    container: &str,
+    new_name: &str,
+) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
+    client.rename_container(container, new_name).await?;
+    Ok(0)
+}
+
+pub async fn cmd_stats(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    args: StatsArgs,
+) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
+    let target_ids: Vec<String> = if args.containers.is_empty() {
+        client
+            .list_containers(false, None)
+            .await?
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
+    } else {
+        args.containers.clone()
+    };
+
+    let json_mode = is_json_format(args.format.as_deref());
+    let format_mib = |b: u64| format!("{:.1}MiB", (b as f64) / (1024.0 * 1024.0));
+    let print_table = |rows: &[oskit_client::ContainerStats]| {
+        println!(
+            "{:<14} {:<20} {:<10} {:<22} {:<8}",
+            "CONTAINER ID", "NAME", "CPU %", "MEM USAGE / LIMIT", "PIDS"
+        );
+        for st in rows {
+            let short_id = &st.id[..st.id.len().min(12)];
+            let name = truncate_cell(st.name.trim_start_matches('/'), 18);
+            let cpu_delta = st
+                .cpu_stats
+                .cpu_usage
+                .total_usage
+                .saturating_sub(st.precpu_stats.cpu_usage.total_usage);
+            let sys_delta = st
+                .cpu_stats
+                .system_cpu_usage
+                .saturating_sub(st.precpu_stats.system_cpu_usage);
+            let cpu_pct = if sys_delta > 0 && st.cpu_stats.online_cpus > 0 {
+                (cpu_delta as f64 / sys_delta as f64) * (st.cpu_stats.online_cpus as f64) * 100.0
+            } else {
+                0.0
+            };
+            let mem_str = format!(
+                "{} / {}",
+                format_mib(st.memory_stats.usage),
+                format_mib(st.memory_stats.limit)
+            );
+            let pids = st.pids_stats.current.unwrap_or(0);
+            println!(
+                "{:<14} {:<20} {:<10} {:<22} {:<8}",
+                short_id,
+                name,
+                format!("{cpu_pct:.2}%"),
+                mem_str,
+                pids
+            );
+        }
+    };
+
+    if args.no_stream {
+        let mut snapshots = Vec::with_capacity(target_ids.len());
+        for cid in &target_ids {
+            snapshots.push(client.container_stats(cid).await?);
+        }
+        if json_mode {
+            for st in &snapshots {
+                println!("{}", serde_json::to_string(st)?);
+            }
+        } else {
+            print_table(&snapshots);
+        }
+        return Ok(0);
+    }
+
+    if target_ids.len() == 1 {
+        let mut stream = client.container_stats_stream(&target_ids[0]).await?;
+        while let Some(item) = stream.next().await {
+            let st = item?;
+            if json_mode {
+                println!("{}", serde_json::to_string(&st)?);
+            } else {
+                print_table(&[st]);
+            }
+        }
+        return Ok(0);
+    }
+
+    loop {
+        let mut snapshots = Vec::with_capacity(target_ids.len());
+        for cid in &target_ids {
+            if let Ok(st) = client.container_stats(cid).await {
+                snapshots.push(st);
+            }
+        }
+        if json_mode {
+            for st in &snapshots {
+                println!("{}", serde_json::to_string(st)?);
+            }
+        } else {
+            print_table(&snapshots);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = tokio::signal::ctrl_c() => break,
+        }
     }
     Ok(0)
 }

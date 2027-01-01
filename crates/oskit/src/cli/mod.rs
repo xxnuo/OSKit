@@ -99,6 +99,13 @@ pub enum Commands {
         #[arg(required = true)]
         containers: Vec<String>,
     },
+    /// Rename a VM/container.
+    Rename {
+        container: String,
+        new_name: String,
+    },
+    /// Display a live stream of VM/container resource usage statistics.
+    Stats(StatsArgs),
     /// Return low-level JSON information on OSKit/Docker objects.
     Inspect {
         #[arg(required = true)]
@@ -346,7 +353,23 @@ pub struct LogsArgs {
     pub follow: bool,
     #[arg(long)]
     pub tail: Option<String>,
+    #[arg(long)]
+    pub since: Option<String>,
+    #[arg(long)]
+    pub until: Option<String>,
+    #[arg(short = 't', long = "timestamps")]
+    pub timestamps: bool,
     pub container: String,
+}
+
+#[derive(Debug, Args)]
+pub struct StatsArgs {
+    /// Disable streaming stats and only pull the first result.
+    #[arg(long = "no-stream")]
+    pub no_stream: bool,
+    #[arg(long)]
+    pub format: Option<String>,
+    pub containers: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -777,6 +800,11 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         Commands::Wait { containers } => {
             handlers::cmd_wait(&paths, host_override, &containers).await
         }
+        Commands::Rename {
+            container,
+            new_name,
+        } => handlers::cmd_rename(&paths, host_override, &container, &new_name).await,
+        Commands::Stats(args) => handlers::cmd_stats(&paths, host_override, args).await,
         Commands::Inspect { names } => {
             handlers::cmd_inspect(&paths, host_override, &names).await
         }

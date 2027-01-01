@@ -18,7 +18,7 @@ pub mod snapshot;
 pub mod vm;
 pub mod vz_macos;
 
-pub use agent_client::{AgentClient, AgentError, ExecHandle, ExecOutput};
+pub use agent_client::{AgentClient, AgentError, DEFAULT_AGENT_RPC_TIMEOUT, ExecHandle, ExecOutput};
 pub use args::{
     AgentSerialEndpoint, AgentTransportKind, ArmGicVersion, BootConfig, ColdDiskBus,
     IncomingSource, MemoryBackendMode, NicModel, PREATTACHED_SLOT_COUNT, PreattachedSlotSpec,
@@ -37,14 +37,15 @@ pub use platform::{
     MAX_MTTCG_VCPUS, MTTCG_AMD64_CPU_MODEL, MTTCG_ARM64_CPU_MODEL, MTTCG_MACOS_ARM64_CPU_MODEL,
     MacosArm64Policy, PlatformError, TierPolicy, clamp_tcg_vcpus, format_macos_smp_arg,
 };
-pub use qmp::{QmpClient, QmpError, QmpEvent, QmpStatus, QmpVersion};
+pub use qmp::{DEFAULT_QMP_RPC_TIMEOUT, QmpClient, QmpError, QmpEvent, QmpStatus, QmpVersion};
 pub use snapshot::{
     ARM64_PFLASH_SIZE_BYTES, AttachedVolumeSpec, RAM_BIN_FILENAME, RestoreSnapshotRequest,
-    RestoreTimings, RestoredVmBundle, SNAPSHOT_DEVICE_LAYOUT_REV, SNAPSHOT_META_FILENAME,
-    SnapshotArtifacts, SnapshotBootRecord, SnapshotError, SnapshotKey, SnapshotManager,
-    SnapshotMetadata, UEFI_VARS_FILENAME, VMSTATE_BIN_FILENAME, WarmupSnapshotRequest,
-    ensure_arm64_pflash_code, generate_entropy_seed, stage_writable_uefi_vars,
-    stage_writable_vmapple_aux, validate_snapshot_dir,
+    RestoreTimings, RestoredVmBundle, SNAPSHOT_DEVICE_LAYOUT_REV, SNAPSHOT_FORMAT_VERSION,
+    SNAPSHOT_META_FILENAME, SnapshotArtifacts, SnapshotBootRecord, SnapshotError, SnapshotKey,
+    SnapshotManager, SnapshotMetadata, UEFI_VARS_FILENAME, VMSTATE_BIN_FILENAME,
+    VZSTATE_BIN_FILENAME, WarmupSnapshotRequest, ensure_arm64_pflash_code, generate_entropy_seed,
+    root_resize_target_slot, stage_writable_uefi_vars, stage_writable_vmapple_aux,
+    validate_snapshot_dir,
 };
 pub use vm::{
     BootKind, HostBindMountAttachment, PersistedVmRecord, RunningVm, StaleCleanupReport,

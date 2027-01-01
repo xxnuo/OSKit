@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::net::TcpListener;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oskit_net::NetBackendAttachment;
@@ -32,13 +33,37 @@ use crate::qmp::QmpClient;
 
 /// Bump whenever the pre-attached 16-slot PCI/virtio device topology changes.
 pub const SNAPSHOT_DEVICE_LAYOUT_REV: u32 = 5;
+/// Current snapshot metadata & integrity format version.
+/// Older snapshots without `format_version` deserialize as `0` and remain readable.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
 
-/// Allocates a collision-free `vhost-vsock-pci` guest CID (`>= 20_000`) for concurrent VMs.
+/// Allocates a collision-resistant `vhost-vsock-pci` guest CID (`>= 100_000`, `< u32::MAX`)
+/// using a per-process randomized base plus a monotonic counter so high-concurrency VMs
+/// within a single process never collide with adjacent PID ranges.
 pub fn allocate_unique_vsock_cid() -> u32 {
+    const CID_MIN: u32 = 100_000;
+    const CID_SPAN: u32 = 2_000_000_000;
+    static PROCESS_BASE: OnceLock<u32> = OnceLock::new();
     static NEXT_VSOCK_CID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    let base = *PROCESS_BASE.get_or_init(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(std::process::id().to_le_bytes());
+        hasher.update(Uuid::new_v4().as_bytes());
+        let digest = hasher.finalize();
+        let raw = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+        raw % CID_SPAN
+    });
     let seq = NEXT_VSOCK_CID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let base = 20_000u32.saturating_add((std::process::id() % 10_000).saturating_mul(64));
-    (base.wrapping_add(seq) % 900_000 + 20_000).max(3)
+    CID_MIN + (base.wrapping_add(seq) % CID_SPAN)
+}
+
+/// Returns the pre-attached `virtio-blk` slot index targeted by `root_disk_resize`:
+/// - Standard Tier 1/3 warm restore: `slot0` holds the guest root disk.
+/// - Tier 2 warm restore: `slot0` holds the host micro-VM disk and `slot1` holds the
+///   cross-architecture target rootfs disk.
+pub const fn root_resize_target_slot(is_tier2: bool) -> usize {
+    if is_tier2 { 1 } else { 0 }
 }
 
 pub(crate) fn host_vhost_vsock_rw() -> bool {
@@ -108,6 +133,7 @@ pub const SNAPSHOT_TEMPLATE_NIC_MAC: [u8; 6] = [0x02, 0x4F, 0x00, 0x00, 0x00, 0x
 
 pub const RAM_BIN_FILENAME: &str = "ram.bin";
 pub const VMSTATE_BIN_FILENAME: &str = "vmstate.bin";
+pub const VZSTATE_BIN_FILENAME: &str = "vzstate.vzvmsave";
 pub const UEFI_VARS_FILENAME: &str = "uefi_vars.fd";
 pub const SNAPSHOT_META_FILENAME: &str = "snapshot.meta.json";
 
@@ -238,6 +264,12 @@ pub struct SnapshotMetadata {
     #[serde(default)]
     pub full_vmstate: bool,
     pub created_at_unix: u64,
+    #[serde(default)]
+    pub format_version: u32,
+    #[serde(default)]
+    pub vmstate_sha256: Option<String>,
+    #[serde(default)]
+    pub vmstate_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,6 +291,11 @@ impl SnapshotArtifacts {
             meta_json: dir.join(SNAPSHOT_META_FILENAME),
             dir,
         }
+    }
+
+    /// Path to the macOS `Virtualization.framework` saved machine state (`vzstate.vzvmsave`).
+    pub fn vzstate_bin(&self) -> PathBuf {
+        self.dir.join(VZSTATE_BIN_FILENAME)
     }
 }
 
@@ -335,6 +372,28 @@ pub struct RestoredVmBundle {
     pub stderr_log: PathBuf,
     pub timings: RestoreTimings,
     pub snapshot_meta: SnapshotMetadata,
+    pub(crate) dummy_net_guard: Option<DummyNetStreamGuard>,
+    pub(crate) process_job: Option<ProcessJobGuard>,
+}
+
+/// Internal classification of snapshot restore failures so [`crate::VmManager::boot_warm`]
+/// can distinguish corrupt snapshots (auto-remove + cold fallback) from Tier 2 guest setup
+/// failures (preserve micro-VM snapshot + Tier 3 fallback under `TierPolicy::Auto`).
+pub(crate) enum RestoreFailure {
+    Tier2NotReady { warnings: Vec<String> },
+    SnapshotCorrupted(VmmError),
+    Other(VmmError),
+}
+
+impl RestoreFailure {
+    pub(crate) fn into_vmm_error(self) -> VmmError {
+        match self {
+            Self::Tier2NotReady { warnings } => VmmError::Backend(format!(
+                "Tier 2 rootfs setup failed inside micro-VM: {warnings:?}"
+            )),
+            Self::SnapshotCorrupted(err) | Self::Other(err) => err,
+        }
+    }
 }
 
 /// Cross-platform `SharedRam` CoW snapshot engine (`0444` sparse `ram.bin` + `x-ignore-shared`
@@ -344,6 +403,7 @@ pub struct SnapshotManager {
     snapshots_dir: PathBuf,
     work_dir: PathBuf,
     root_disk_mgr: RootDiskManager,
+    key_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl SnapshotManager {
@@ -367,7 +427,18 @@ impl SnapshotManager {
             snapshots_dir,
             work_dir,
             root_disk_mgr,
+            key_locks: Arc::new(StdMutex::new(HashMap::new())),
         })
+    }
+
+    /// Returns a per-`SnapshotKey` in-process async mutex to serialize concurrent warmups.
+    pub(crate) fn lock_for_key(&self, key: &SnapshotKey) -> Arc<tokio::sync::Mutex<()>> {
+        let fp = key.fingerprint();
+        let mut map = self.key_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(fp)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     pub fn snapshots_dir(&self) -> &Path {
@@ -432,6 +503,9 @@ impl SnapshotManager {
         &self,
         req: WarmupSnapshotRequest,
     ) -> VmmResult<SnapshotMetadata> {
+        let key_lock = self.lock_for_key(&req.key);
+        let _key_guard = key_lock.lock().await;
+
         let run_tag = Uuid::new_v4().simple().to_string();
         let stage_snap_dir = self
             .snapshots_dir
@@ -446,6 +520,7 @@ impl SnapshotManager {
             .capture_warmup_inner(&req, &stage_snap_dir, &stage_run_dir)
             .await;
 
+        cleanup_short_instance_sockets(&stage_run_dir);
         let _ = fs::remove_dir_all(&stage_run_dir);
         if res.is_err() {
             unseal_dir_recursive(&stage_snap_dir);
@@ -532,7 +607,7 @@ impl SnapshotManager {
             .share_dir(req.share_dir.clone())
             .build()?;
 
-        let mut child = spawn_qemu_process(&req.qemu_bin, &args, &stderr_log)?;
+        let (mut child, _process_job) = spawn_qemu_process(&req.qemu_bin, &args, &stderr_log)?;
 
         let capture_res: VmmResult<()> = async {
             let qmp = connect_qmp_with_child_check(
@@ -614,6 +689,7 @@ impl SnapshotManager {
         if let Some(vars_src) = staged_vars_path {
             fs::copy(&vars_src, &staging_artifacts.uefi_vars)
                 .map_err(|e| VmmError::io_path(&staging_artifacts.uefi_vars, e))?;
+            sync_file_data(&staging_artifacts.uefi_vars)?;
         }
 
         let vmstate_bytes = fs::metadata(&staging_artifacts.vmstate_bin)
@@ -626,14 +702,23 @@ impl SnapshotManager {
             }
             .into());
         }
+        let vmstate_path_for_hash = staging_artifacts.vmstate_bin.clone();
+        let vmstate_sha256 = tokio::task::spawn_blocking(move || -> VmmResult<String> {
+            sync_file_data(&vmstate_path_for_hash)?;
+            compute_file_sha256(&vmstate_path_for_hash)
+                .map_err(|e| VmmError::io_path(&vmstate_path_for_hash, e))
+        })
+        .await
+        .map_err(|e| VmmError::Backend(format!("vmstate sha256 task failed: {e}")))??;
 
         let (ram_allocated_bytes, ram_punched_zero_bytes) = if full_vmstate {
             (0, 0)
         } else {
-            // Punch zero holes in `ram.bin` and seal read-only (`0444`).
+            // Punch zero holes in `ram.bin`, flush to disk, and seal read-only (`0444`).
             let ram_path_for_punch = staging_artifacts.ram_bin.clone();
             let punch_stats = tokio::task::spawn_blocking(move || -> VmmResult<_> {
                 let stats = punch_zero_holes(&ram_path_for_punch)?;
+                sync_file_data(&ram_path_for_punch)?;
                 seal_readonly_base(&ram_path_for_punch)?;
                 let alloc = allocated_bytes(&ram_path_for_punch).unwrap_or(stats.logical_bytes);
                 Ok((stats, alloc))
@@ -656,20 +741,16 @@ impl SnapshotManager {
             boot_record,
             full_vmstate,
             created_at_unix: now_unix_secs(),
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            vmstate_sha256: Some(vmstate_sha256),
+            vmstate_size: Some(vmstate_bytes),
         };
 
-        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(SnapshotError::Json)?;
-        let tmp_meta = stage_snap_dir.join(".snapshot.meta.json.tmp");
-        fs::write(&tmp_meta, &meta_bytes).map_err(|e| VmmError::io_path(&tmp_meta, e))?;
-        fs::rename(&tmp_meta, &staging_artifacts.meta_json)
-            .map_err(|e| VmmError::io_path(&staging_artifacts.meta_json, e))?;
+        write_synced_metadata(&staging_artifacts.meta_json, &meta)?;
+        sync_dir_best_effort(stage_snap_dir);
 
         let final_dir = self.snapshot_dir_for(&req.key);
-        if final_dir.exists() {
-            unseal_dir_recursive(&final_dir);
-            fs::remove_dir_all(&final_dir).map_err(|e| VmmError::io_path(&final_dir, e))?;
-        }
-        fs::rename(stage_snap_dir, &final_dir).map_err(|e| VmmError::io_path(&final_dir, e))?;
+        atomic_replace_snapshot_dir(stage_snap_dir, &final_dir)?;
 
         info!(
             dir = %final_dir.display(),
@@ -689,25 +770,45 @@ impl SnapshotManager {
         &self,
         req: RestoreSnapshotRequest,
     ) -> VmmResult<RestoredVmBundle> {
+        self.restore_from_snapshot_detailed(req)
+            .await
+            .map_err(RestoreFailure::into_vmm_error)
+    }
+
+    pub(crate) async fn restore_from_snapshot_detailed(
+        &self,
+        req: RestoreSnapshotRequest,
+    ) -> Result<RestoredVmBundle, RestoreFailure> {
         let max_vols = PREATTACHED_SLOT_COUNT - 1;
         if req.volumes.len() > max_vols {
-            return Err(SnapshotError::TooManyVolumes {
-                count: req.volumes.len(),
-                max: max_vols,
-            }
-            .into());
+            return Err(RestoreFailure::Other(
+                SnapshotError::TooManyVolumes {
+                    count: req.volumes.len(),
+                    max: max_vols,
+                }
+                .into(),
+            ));
         }
 
         let t_total = Instant::now();
-        let Some((artifacts, meta)) = self.inspect_snapshot(&req.key)? else {
-            return Err(SnapshotError::NotFound {
-                fingerprint: req.key.fingerprint(),
+        let (artifacts, meta) = match self.inspect_snapshot(&req.key) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                return Err(RestoreFailure::Other(
+                    SnapshotError::NotFound {
+                        fingerprint: req.key.fingerprint(),
+                    }
+                    .into(),
+                ));
             }
-            .into());
+            Err(err @ SnapshotError::Invalid { .. }) => {
+                return Err(RestoreFailure::SnapshotCorrupted(err.into()));
+            }
+            Err(err) => return Err(RestoreFailure::Other(err.into())),
         };
 
         fs::create_dir_all(&req.instance_dir)
-            .map_err(|e| VmmError::io_path(&req.instance_dir, e))?;
+            .map_err(|e| RestoreFailure::Other(VmmError::io_path(&req.instance_dir, e)))?;
 
         // Step 1: 0ms Reflink (or 256K qcow2) clone of instance writable root disk.
         let t_clone = Instant::now();
@@ -719,14 +820,17 @@ impl SnapshotManager {
             let target_sz = req
                 .root_disk_size_bytes
                 .unwrap_or(meta.root_disk_size_bytes);
-            let mut attachment = self.root_disk_mgr.prepare_root_disk(&RootDiskPrepareOpts {
-                base_raw: base_raw.clone(),
-                instance_dir: root_disk_dir.clone(),
-                target_size_bytes: Some(target_sz),
-                vcpus: req.key.cpus,
-                ephemeral: req.ephemeral,
-                strategy: req.overlay_strategy,
-            })?;
+            let mut attachment = self
+                .root_disk_mgr
+                .prepare_root_disk(&RootDiskPrepareOpts {
+                    base_raw: base_raw.clone(),
+                    instance_dir: root_disk_dir.clone(),
+                    target_size_bytes: Some(target_sz),
+                    vcpus: req.key.cpus,
+                    ephemeral: req.ephemeral,
+                    strategy: req.overlay_strategy,
+                })
+                .map_err(|e| RestoreFailure::Other(VmmError::Store(e)))?;
             attachment.serial = ROOT_DISK_SERIAL.to_string();
             Some(attachment)
         } else {
@@ -734,16 +838,52 @@ impl SnapshotManager {
         };
         let disk_clone_ms = t_clone.elapsed().as_millis() as u64;
 
-        let (boot, recorded_oc_esp) = reconstruct_boot_for_restore(
+        let rollback_restore_artifacts = |disk: Option<&DiskAttachment>| {
+            cleanup_short_instance_sockets(&req.instance_dir);
+            for tmp in [
+                "qmp.sock",
+                "agent.sock",
+                UEFI_VARS_FILENAME,
+                "vmapple_aux.img",
+                "net0-dummy.sock",
+            ] {
+                let _ = fs::remove_file(req.instance_dir.join(tmp));
+            }
+            if req.ephemeral
+                && let Some(d) = disk
+            {
+                let _ = RootDiskManager::cleanup_instance_disk(d);
+            }
+        };
+
+        let (boot, recorded_oc_esp) = match reconstruct_boot_for_restore(
             meta.key.guest_platform.arch(),
             &meta.boot_record,
             &artifacts,
             req.share_dir.as_deref(),
             &req.instance_dir,
-        )?;
+        ) {
+            Ok(ok) => ok,
+            Err(err) => {
+                rollback_restore_artifacts(root_disk.as_ref());
+                return Err(RestoreFailure::Other(err));
+            }
+        };
         let effective_oc_esp = req.opencore_esp.clone().or(recorded_oc_esp);
-        let qmp_ep = allocate_qmp_endpoint(&req.instance_dir)?;
-        let agent_ep = allocate_agent_serial_endpoint(&req.instance_dir)?;
+        let qmp_ep = match allocate_qmp_endpoint(&req.instance_dir) {
+            Ok(ep) => ep,
+            Err(err) => {
+                rollback_restore_artifacts(root_disk.as_ref());
+                return Err(RestoreFailure::Other(err));
+            }
+        };
+        let agent_ep = match allocate_agent_serial_endpoint(&req.instance_dir) {
+            Ok(ep) => ep,
+            Err(err) => {
+                rollback_restore_artifacts(root_disk.as_ref());
+                return Err(RestoreFailure::Other(err));
+            }
+        };
         let (vsock_cid, agent_transport) = resolve_effective_agent_channel(
             &req.plan,
             req.vsock_cid,
@@ -753,10 +893,17 @@ impl SnapshotManager {
         let stderr_log = req.instance_dir.join("stderr.log");
 
         // Ensure PCI NIC topology matches the baked template NIC (`SNAPSHOT_TEMPLATE_NIC_MAC`, MTU 9000).
-        let mut _dummy_net_guard = None;
+        // Keep `dummy_net_guard` alive inside `RestoredVmBundle` / `RunningVm` for the lifetime of the VM.
+        let mut dummy_net_guard = None;
         let restore_networks: Vec<NetBackendAttachment> = if req.networks.is_empty() {
-            let (dummy, guard) = bind_dummy_net_stream(&req.instance_dir)?;
-            _dummy_net_guard = Some(guard);
+            let (dummy, guard) = match bind_dummy_net_stream(&req.instance_dir) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    rollback_restore_artifacts(root_disk.as_ref());
+                    return Err(RestoreFailure::Other(err));
+                }
+            };
+            dummy_net_guard = Some(guard);
             vec![dummy]
         } else {
             req.networks
@@ -799,7 +946,7 @@ impl SnapshotManager {
         };
 
         // Step 2: Launch QEMU with `share=off,readonly=on,rom=off` (or `memory-backend-ram` for `full_vmstate`) + `-S -incoming defer`.
-        let args = QemuCommandBuilder::new(req.plan.clone(), req.key.cpus, req.key.memory_mib)
+        let args = match QemuCommandBuilder::new(req.plan.clone(), req.key.cpus, req.key.memory_mib)
             .memory_mode(MemoryBackendMode::WarmRestore {
                 readonly_ram_path: if meta.full_vmstate {
                     PathBuf::new()
@@ -820,9 +967,24 @@ impl SnapshotManager {
             .vhost_user_fs(req.vhost_user_fs.clone())
             .serial_console(SerialConsole::File(serial_log.clone()))
             .share_dir(req.share_dir.clone())
-            .build()?;
+            .build()
+        {
+            Ok(a) => a,
+            Err(err) => {
+                drop(dummy_net_guard);
+                rollback_restore_artifacts(root_disk.as_ref());
+                return Err(RestoreFailure::Other(err));
+            }
+        };
 
-        let mut child = spawn_qemu_process(&req.qemu_bin, &args, &stderr_log)?;
+        let (mut child, process_job) = match spawn_qemu_process(&req.qemu_bin, &args, &stderr_log) {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(dummy_net_guard);
+                rollback_restore_artifacts(root_disk.as_ref());
+                return Err(RestoreFailure::Other(err));
+            }
+        };
 
         struct RestorePhaseOutput {
             qmp: Arc<QmpClient>,
@@ -832,7 +994,7 @@ impl SnapshotManager {
             agent_init_ms: u64,
         }
 
-        let restore_inner: VmmResult<RestorePhaseOutput> =
+        let restore_inner: Result<RestorePhaseOutput, RestoreFailure> =
             async {
                 // Step 3: Load ~2.5 MiB VMState with `x-ignore-shared`.
                 let t_load = Instant::now();
@@ -844,16 +1006,21 @@ impl SnapshotManager {
                         &stderr_log,
                         &serial_log,
                     )
-                    .await?,
+                    .await
+                    .map_err(RestoreFailure::SnapshotCorrupted)?,
                 );
                 if meta.full_vmstate {
-                    qmp.set_migration_capabilities(&[("events", true)]).await?;
+                    qmp.set_migration_capabilities(&[("events", true)])
+                        .await
+                        .map_err(|e| RestoreFailure::SnapshotCorrupted(e.into()))?;
                 } else {
                     qmp.set_migration_capabilities(&[("x-ignore-shared", true), ("events", true)])
-                        .await?;
+                        .await
+                        .map_err(|e| RestoreFailure::SnapshotCorrupted(e.into()))?;
                 }
                 qmp.migrate_incoming_file_with_timeout(&artifacts.vmstate_bin, req.qmp_timeout)
-                    .await?;
+                    .await
+                    .map_err(|e| RestoreFailure::SnapshotCorrupted(e.into()))?;
                 let vmstate_load_ms = t_load.elapsed().as_millis() as u64;
 
                 // Step 4: While vCPUs remain paused (`-S`), hot-swap `slot0` root disk and
@@ -861,13 +1028,16 @@ impl SnapshotManager {
                 // virtio-serial socket so `host_connected` is already true on wake, then `cont`!
                 let t_reopen = Instant::now();
                 if let Some(ref root) = root_disk {
-                    qmp.attach_disk_to_slot(0, root, "inst-root").await?;
+                    qmp.attach_disk_to_slot(0, root, "inst-root")
+                        .await
+                        .map_err(|e| RestoreFailure::Other(e.into()))?;
                 }
                 for (idx, vol) in req.volumes.iter().enumerate() {
                     let slot_idx = idx + 1;
                     let node_name = format!("inst-vol{idx}");
                     qmp.attach_disk_to_slot(slot_idx, &vol.attachment, &node_name)
-                        .await?;
+                        .await
+                        .map_err(|e| RestoreFailure::Other(e.into()))?;
                 }
                 let blockdev_reopen_ms = t_reopen.elapsed().as_millis() as u64;
 
@@ -895,17 +1065,23 @@ impl SnapshotManager {
                     None
                 };
 
-                qmp.cont().await?;
-                if req.root_disk_resize
+                qmp.cont()
+                    .await
+                    .map_err(|e| RestoreFailure::SnapshotCorrupted(e.into()))?;
+
+                let is_tier2 = req.tier2_rootfs.is_some();
+                let resize_slot = root_resize_target_slot(is_tier2);
+                if req.root_disk_resize && resize_slot == 0
                     && let Some(ref root) = root_disk
                     && root.virtual_size_bytes > 0
                 {
                     let _ = qmp.notify_slot_resize(0, root.virtual_size_bytes).await;
                 }
                 for (idx, vol) in req.volumes.iter().enumerate() {
+                    let slot_idx = idx + 1;
                     if vol.attachment.virtual_size_bytes > 0 {
                         let _ = qmp
-                            .notify_slot_resize(idx + 1, vol.attachment.virtual_size_bytes)
+                            .notify_slot_resize(slot_idx, vol.attachment.virtual_size_bytes)
                             .await;
                     }
                 }
@@ -927,7 +1103,8 @@ impl SnapshotManager {
                                 req.fs_servers.clone(),
                                 req.agent_timeout,
                             )
-                            .await?,
+                            .await
+                            .map_err(|e| RestoreFailure::SnapshotCorrupted(e.into()))?,
                         )
                     } else if let Some(stream) = preconnected_tcp {
                         let (rd, wr) = stream.into_split();
@@ -938,7 +1115,8 @@ impl SnapshotManager {
                                 req.fs_servers.clone(),
                                 req.agent_timeout,
                             )
-                            .await?,
+                            .await
+                            .map_err(|e| RestoreFailure::SnapshotCorrupted(e.into()))?,
                         )
                     } else {
                         Arc::new(
@@ -952,7 +1130,8 @@ impl SnapshotManager {
                                 &stderr_log,
                                 &serial_log,
                             )
-                            .await?,
+                            .await
+                            .map_err(RestoreFailure::SnapshotCorrupted)?,
                         )
                     };
                     #[cfg(not(unix))]
@@ -965,7 +1144,8 @@ impl SnapshotManager {
                                 req.fs_servers.clone(),
                                 req.agent_timeout,
                             )
-                            .await?,
+                            .await
+                            .map_err(|e| RestoreFailure::SnapshotCorrupted(e.into()))?,
                         )
                     } else {
                         Arc::new(
@@ -979,7 +1159,8 @@ impl SnapshotManager {
                                 &stderr_log,
                                 &serial_log,
                             )
-                            .await?,
+                            .await
+                            .map_err(RestoreFailure::SnapshotCorrupted)?,
                         )
                     };
 
@@ -993,11 +1174,15 @@ impl SnapshotManager {
                         }
                     }
 
-                    let effective_resize = req.root_disk_resize
-                        || (meta.root_disk_size_bytes > 0
-                            && req
-                                .root_disk_size_bytes
-                                .is_some_and(|sz| sz > meta.root_disk_size_bytes));
+                    let effective_resize = if is_tier2 {
+                        req.root_disk_resize
+                    } else {
+                        req.root_disk_resize
+                            || (meta.root_disk_size_bytes > 0
+                                && req
+                                    .root_disk_size_bytes
+                                    .is_some_and(|sz| sz > meta.root_disk_size_bytes))
+                    };
                     let init_req = InitInstanceRequest {
                         entropy_seed: generate_entropy_seed(),
                         hostname: req.hostname.clone().or_else(|| Some(req.vm_id.clone())),
@@ -1009,15 +1194,17 @@ impl SnapshotManager {
                         root_disk_resize: effective_resize,
                         tier2_rootfs: req.tier2_rootfs.clone(),
                     };
-                    let init_resp = client.init_instance(&init_req).await?;
+                    let init_resp = client
+                        .init_instance(&init_req)
+                        .await
+                        .map_err(|e| RestoreFailure::Other(e.into()))?;
                     if !init_resp.warnings.is_empty() {
                         warn!(vm_id = %req.vm_id, warnings = ?init_resp.warnings, "OP_INIT_INSTANCE warnings");
                     }
                     if req.tier2_rootfs.is_some() && !init_resp.tier2_ready {
-                        return Err(VmmError::Backend(format!(
-                            "Tier 2 rootfs setup failed inside micro-VM: {:?}",
-                            init_resp.warnings
-                        )));
+                        return Err(RestoreFailure::Tier2NotReady {
+                            warnings: init_resp.warnings,
+                        });
                     }
                     Some(client)
                 } else {
@@ -1040,11 +1227,9 @@ impl SnapshotManager {
             Err(err) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                if req.ephemeral
-                    && let Some(ref disk) = root_disk
-                {
-                    let _ = RootDiskManager::cleanup_instance_disk(disk);
-                }
+                drop(process_job);
+                drop(dummy_net_guard);
+                rollback_restore_artifacts(root_disk.as_ref());
                 return Err(err);
             }
         };
@@ -1077,6 +1262,8 @@ impl SnapshotManager {
             stderr_log,
             timings,
             snapshot_meta: meta,
+            dummy_net_guard,
+            process_job,
         })
     }
 }
@@ -1096,6 +1283,16 @@ pub fn validate_snapshot_dir(
             reason: format!("malformed {SNAPSHOT_META_FILENAME}: {e}"),
         })?;
 
+    if meta.format_version > SNAPSHOT_FORMAT_VERSION {
+        return Err(SnapshotError::Invalid {
+            dir: dir.to_path_buf(),
+            reason: format!(
+                "unsupported snapshot format_version {} (max supported {SNAPSHOT_FORMAT_VERSION})",
+                meta.format_version
+            ),
+        });
+    }
+
     if let Some(expected) = expected_key
         && (&meta.key != expected || meta.fingerprint != expected.fingerprint())
     {
@@ -1103,6 +1300,25 @@ pub fn validate_snapshot_dir(
             dir: dir.to_path_buf(),
             reason: "snapshot key or fingerprint mismatch".to_string(),
         });
+    }
+
+    let vzstate_path = artifacts.vzstate_bin();
+    let is_apple_vz = meta.accel_backend == "apple-vz"
+        || (!artifacts.vmstate_bin.is_file() && vzstate_path.is_file());
+
+    if is_apple_vz {
+        let vz_meta = fs::metadata(&vzstate_path).map_err(|e| SnapshotError::Invalid {
+            dir: dir.to_path_buf(),
+            reason: format!("missing {VZSTATE_BIN_FILENAME}: {e}"),
+        })?;
+        if !vz_meta.is_file() || vz_meta.len() == 0 {
+            return Err(SnapshotError::Invalid {
+                dir: dir.to_path_buf(),
+                reason: format!("{VZSTATE_BIN_FILENAME} is empty"),
+            });
+        }
+        verify_state_file_integrity(dir, &vzstate_path, vz_meta.len(), &meta)?;
+        return Ok((artifacts, meta));
     }
 
     let vmstate_meta =
@@ -1115,6 +1331,25 @@ pub fn validate_snapshot_dir(
             dir: dir.to_path_buf(),
             reason: format!("{VMSTATE_BIN_FILENAME} is empty"),
         });
+    }
+    verify_state_file_integrity(dir, &artifacts.vmstate_bin, vmstate_meta.len(), &meta)?;
+
+    match &meta.boot_record {
+        SnapshotBootRecord::Uefi { has_vars: true, .. }
+        | SnapshotBootRecord::Vmapple { has_aux: true, .. } => {
+            let vars_meta =
+                fs::metadata(&artifacts.uefi_vars).map_err(|e| SnapshotError::Invalid {
+                    dir: dir.to_path_buf(),
+                    reason: format!("missing required {UEFI_VARS_FILENAME}: {e}"),
+                })?;
+            if !vars_meta.is_file() || vars_meta.len() == 0 {
+                return Err(SnapshotError::Invalid {
+                    dir: dir.to_path_buf(),
+                    reason: format!("{UEFI_VARS_FILENAME} is empty"),
+                });
+            }
+        }
+        _ => {}
     }
 
     if !meta.full_vmstate {
@@ -1158,6 +1393,145 @@ pub fn validate_snapshot_dir(
     }
 
     Ok((artifacts, meta))
+}
+
+fn verify_state_file_integrity(
+    dir: &Path,
+    state_path: &Path,
+    actual_len: u64,
+    meta: &SnapshotMetadata,
+) -> Result<(), SnapshotError> {
+    if meta.vmstate_bytes > 0 && actual_len != meta.vmstate_bytes {
+        return Err(SnapshotError::Invalid {
+            dir: dir.to_path_buf(),
+            reason: format!(
+                "{} size mismatch (actual={actual_len}, metadata.vmstate_bytes={})",
+                state_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("vmstate"),
+                meta.vmstate_bytes
+            ),
+        });
+    }
+    if let Some(expected_size) = meta.vmstate_size
+        && actual_len != expected_size
+    {
+        return Err(SnapshotError::Invalid {
+            dir: dir.to_path_buf(),
+            reason: format!(
+                "{} size mismatch (actual={actual_len}, expected={expected_size})",
+                state_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("vmstate"),
+            ),
+        });
+    }
+    if let Some(ref expected_sha) = meta.vmstate_sha256 {
+        let actual_sha = compute_file_sha256(state_path).map_err(|e| SnapshotError::Invalid {
+            dir: dir.to_path_buf(),
+            reason: format!("failed hashing {}: {e}", state_path.display()),
+        })?;
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            return Err(SnapshotError::Invalid {
+                dir: dir.to_path_buf(),
+                reason: format!(
+                    "vmstate SHA-256 mismatch (actual={actual_sha}, expected={expected_sha})"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub(crate) fn sync_file_data(path: &Path) -> VmmResult<()> {
+    #[cfg(windows)]
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| VmmError::io_path(path, e))?;
+    #[cfg(not(windows))]
+    let file = File::open(path).map_err(|e| VmmError::io_path(path, e))?;
+    file.sync_all().map_err(|e| VmmError::io_path(path, e))
+}
+
+pub(crate) fn sync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+pub(crate) fn write_synced_metadata(meta_path: &Path, meta: &SnapshotMetadata) -> VmmResult<()> {
+    let meta_bytes = serde_json::to_vec_pretty(meta).map_err(SnapshotError::Json)?;
+    let parent = meta_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_meta = parent.join(format!(
+        ".snapshot.meta.{}.tmp",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    {
+        let mut f = File::create(&tmp_meta).map_err(|e| VmmError::io_path(&tmp_meta, e))?;
+        f.write_all(&meta_bytes)
+            .map_err(|e| VmmError::io_path(&tmp_meta, e))?;
+        f.sync_all().map_err(|e| VmmError::io_path(&tmp_meta, e))?;
+    }
+    fs::rename(&tmp_meta, meta_path).map_err(|e| VmmError::io_path(meta_path, e))?;
+    Ok(())
+}
+
+/// Atomically replaces `final_dir` with `stage_dir` by moving any existing `final_dir`
+/// aside into a hidden `.old.<ts>` directory first, eliminating the remove-then-rename
+/// window and preventing read-only file conflicts with concurrent warm restores.
+pub(crate) fn atomic_replace_snapshot_dir(stage_dir: &Path, final_dir: &Path) -> VmmResult<()> {
+    let parent = final_dir.parent().unwrap_or_else(|| Path::new("."));
+    let dir_name = final_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("snap");
+
+    if final_dir.exists() {
+        let old_dir = parent.join(format!(
+            ".old-{dir_name}-{}-{}",
+            now_unix_nanos(),
+            &Uuid::new_v4().simple().to_string()[..6]
+        ));
+        fs::rename(final_dir, &old_dir).map_err(|e| VmmError::io_path(&old_dir, e))?;
+        if let Err(err) = fs::rename(stage_dir, final_dir) {
+            let _ = fs::rename(&old_dir, final_dir);
+            return Err(VmmError::io_path(final_dir, err));
+        }
+        sync_dir_best_effort(parent);
+        unseal_dir_recursive(&old_dir);
+        if let Err(e) = fs::remove_dir_all(&old_dir) {
+            debug!(
+                old_dir = %old_dir.display(),
+                error = %e,
+                "deferred cleanup of replaced snapshot directory (may still be mapped by active VM)"
+            );
+        }
+    } else {
+        fs::rename(stage_dir, final_dir).map_err(|e| VmmError::io_path(final_dir, e))?;
+        sync_dir_best_effort(parent);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1210,6 +1584,30 @@ pub(crate) fn cleanup_short_instance_sockets(run_dir: &Path) {
     let _ = run_dir;
 }
 
+fn allocate_ephemeral_tcp_addr() -> std::io::Result<SocketAddr> {
+    static RECENT_PORTS: OnceLock<StdMutex<HashMap<u16, Instant>>> = OnceLock::new();
+    let table = RECENT_PORTS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let now = Instant::now();
+    let hold = Duration::from_secs(5);
+
+    let mut held_listeners = Vec::new();
+    for _ in 0..8 {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let addr = listener.local_addr()?;
+        let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, ts| now.saturating_duration_since(*ts) < hold);
+        if let std::collections::hash_map::Entry::Vacant(slot) = guard.entry(addr.port()) {
+            slot.insert(now);
+            return Ok(addr);
+        }
+        drop(guard);
+        held_listeners.push(listener);
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = listener.local_addr()?;
+    Ok(addr)
+}
+
 pub(crate) fn allocate_qmp_endpoint(run_dir: &Path) -> VmmResult<QmpEndpoint> {
     #[cfg(unix)]
     if let Some(sock) = resolve_short_unix_socket_path(run_dir, "qmp.sock", "q.s") {
@@ -1218,10 +1616,7 @@ pub(crate) fn allocate_qmp_endpoint(run_dir: &Path) -> VmmResult<QmpEndpoint> {
     }
     #[cfg(not(unix))]
     let _ = run_dir;
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let addr = listener.local_addr()?;
-    drop(listener);
-    Ok(QmpEndpoint::Tcp(addr))
+    Ok(QmpEndpoint::Tcp(allocate_ephemeral_tcp_addr()?))
 }
 
 pub(crate) fn allocate_agent_serial_endpoint(run_dir: &Path) -> VmmResult<AgentSerialEndpoint> {
@@ -1232,17 +1627,93 @@ pub(crate) fn allocate_agent_serial_endpoint(run_dir: &Path) -> VmmResult<AgentS
     }
     #[cfg(not(unix))]
     let _ = run_dir;
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let addr = listener.local_addr()?;
-    drop(listener);
-    Ok(AgentSerialEndpoint::Tcp(addr))
+    Ok(AgentSerialEndpoint::Tcp(allocate_ephemeral_tcp_addr()?))
+}
+
+/// Keeps a Windows Job Object handle with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` alive
+/// for the lifetime of a spawned QEMU child process so daemon crashes never leave orphan VMs.
+pub(crate) struct ProcessJobGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for ProcessJobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for ProcessJobGuard {}
+
+#[cfg(windows)]
+impl Drop for ProcessJobGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for ProcessJobGuard {
+    fn drop(&mut self) {}
+}
+
+#[cfg(windows)]
+fn attach_windows_kill_on_close_job(child: &Child) -> Option<ProcessJobGuard> {
+    use std::mem::{size_of, zeroed};
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    let proc_handle = child.raw_handle()? as HANDLE;
+    unsafe {
+        let job = CreateJobObjectW(ptr::null(), ptr::null());
+        if job.is_null() {
+            warn!(
+                error = %std::io::Error::last_os_error(),
+                "CreateJobObjectW failed; QEMU child will run without kill-on-close Job Object"
+            );
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set_ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if set_ok == 0 {
+            warn!(
+                error = %std::io::Error::last_os_error(),
+                "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed"
+            );
+            CloseHandle(job);
+            return None;
+        }
+        let assign_ok = AssignProcessToJobObject(job, proc_handle);
+        if assign_ok == 0 {
+            warn!(
+                error = %std::io::Error::last_os_error(),
+                "AssignProcessToJobObject failed; QEMU child will run without Job Object binding"
+            );
+            CloseHandle(job);
+            return None;
+        }
+        Some(ProcessJobGuard { handle: job })
+    }
 }
 
 pub(crate) fn spawn_qemu_process(
     qemu_bin: &Path,
     args: &[String],
     stderr_log: &Path,
-) -> VmmResult<Child> {
+) -> VmmResult<(Child, Option<ProcessJobGuard>)> {
     let stderr_file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -1263,7 +1734,32 @@ pub(crate) fn spawn_qemu_process(
         .stderr(Stdio::from(stderr_file))
         .kill_on_drop(true);
 
-    cmd.spawn().map_err(|e| VmmError::io_path(qemu_bin, e))
+    #[cfg(target_os = "linux")]
+    {
+        let parent_pid = unsafe { libc::getpid() };
+        // SAFETY: Only async-signal-safe syscalls (`prctl`, `getppid`, `_exit`) are invoked
+        // between `fork` and `exec` to guarantee no orphan QEMU survives daemon death.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let child = cmd.spawn().map_err(|e| VmmError::io_path(qemu_bin, e))?;
+
+    #[cfg(windows)]
+    let job_guard = attach_windows_kill_on_close_job(&child);
+    #[cfg(not(windows))]
+    let job_guard: Option<ProcessJobGuard> = None;
+
+    Ok((child, job_guard))
 }
 
 pub(crate) async fn connect_qmp_with_child_check(
@@ -1738,7 +2234,7 @@ pub(crate) fn now_unix_nanos() -> u64 {
 /// Keeps a lightweight dummy `-netdev stream` server open while a warmup capture
 /// or network-less restored VM runs, so the snapshot's baked `virtio-net-pci` device
 /// always connects cleanly without blocking QEMU startup.
-struct DummyNetStreamGuard {
+pub(crate) struct DummyNetStreamGuard {
     task: tokio::task::JoinHandle<()>,
     sock_path: Option<PathBuf>,
 }
@@ -1807,4 +2303,259 @@ fn bind_dummy_net_stream(dir: &Path) -> VmmResult<(NetBackendAttachment, DummyNe
             sock_path: None,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn test_tmp_dir(name: &str) -> PathBuf {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-vmm-unit")
+            .join(format!("{name}-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create test tmp dir");
+        base
+    }
+
+    fn write_valid_qemu_snapshot(
+        dir: &Path,
+        key: &SnapshotKey,
+        vmstate_data: &[u8],
+        with_checksum: bool,
+        with_uefi_vars: bool,
+    ) {
+        fs::create_dir_all(dir).unwrap();
+        let artifacts = SnapshotArtifacts::from_dir(dir);
+        fs::write(&artifacts.vmstate_bin, vmstate_data).unwrap();
+        let ram_bytes = key.memory_mib * 1024 * 1024;
+        create_sparse_raw(&artifacts.ram_bin, ram_bytes).unwrap();
+        seal_readonly_base(&artifacts.ram_bin).unwrap();
+        if with_uefi_vars {
+            fs::write(&artifacts.uefi_vars, vec![0xABu8; 4096]).unwrap();
+        }
+        let sha = compute_file_sha256(&artifacts.vmstate_bin).unwrap();
+        let boot_record = if with_uefi_vars {
+            SnapshotBootRecord::Uefi {
+                code: PathBuf::from("/tmp/OVMF_CODE.fd"),
+                has_vars: true,
+                opencore_esp: None,
+            }
+        } else {
+            SnapshotBootRecord::None
+        };
+        if with_checksum {
+            let meta = SnapshotMetadata {
+                fingerprint: key.fingerprint(),
+                key: key.clone(),
+                host_platform: HostPlatform::LinuxAmd64,
+                accel_backend: "kvm".to_string(),
+                root_disk_size_bytes: 64 * 1024 * 1024,
+                ram_bytes,
+                ram_allocated_bytes: 0,
+                ram_punched_zero_bytes: ram_bytes,
+                vmstate_bytes: vmstate_data.len() as u64,
+                boot_record,
+                full_vmstate: false,
+                created_at_unix: 1_700_000_000,
+                format_version: SNAPSHOT_FORMAT_VERSION,
+                vmstate_sha256: Some(sha),
+                vmstate_size: Some(vmstate_data.len() as u64),
+            };
+            write_synced_metadata(&artifacts.meta_json, &meta).unwrap();
+        } else {
+            // Simulate legacy v1 metadata JSON lacking `format_version`, `vmstate_sha256`, `vmstate_size`.
+            let legacy_json = serde_json::json!({
+                "key": key,
+                "fingerprint": key.fingerprint(),
+                "host_platform": HostPlatform::LinuxAmd64,
+                "accel_backend": "kvm",
+                "root_disk_size_bytes": 64u64 * 1024 * 1024,
+                "ram_bytes": ram_bytes,
+                "ram_allocated_bytes": 0u64,
+                "ram_punched_zero_bytes": ram_bytes,
+                "vmstate_bytes": vmstate_data.len() as u64,
+                "boot_record": boot_record,
+                "full_vmstate": false,
+                "created_at_unix": 1_700_000_000u64,
+            });
+            fs::write(
+                &artifacts.meta_json,
+                serde_json::to_vec_pretty(&legacy_json).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_snapshot_metadata_without_checksum_remains_valid() {
+        let dir = test_tmp_dir("snap-legacy");
+        let key = SnapshotKey::new("img-legacy", GuestPlatform::LinuxAmd64, 2, 64, "11.2.0+kvm");
+        let snap_dir = dir.join(key.dir_name());
+        write_valid_qemu_snapshot(&snap_dir, &key, b"legacy-vmstate-bytes", false, false);
+
+        let (_, meta) = validate_snapshot_dir(&snap_dir, Some(&key)).expect("legacy snapshot valid");
+        assert_eq!(meta.format_version, 0);
+        assert_eq!(meta.vmstate_sha256, None);
+        assert_eq!(meta.vmstate_size, None);
+
+        unseal_dir_recursive(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_vmstate_checksum_size_and_missing_uefi_vars_are_rejected() {
+        let dir = test_tmp_dir("snap-corrupt");
+        let key = SnapshotKey::new("img-corrupt", GuestPlatform::LinuxAmd64, 2, 64, "11.2.0+kvm");
+        let snap_dir = dir.join(key.dir_name());
+        write_valid_qemu_snapshot(&snap_dir, &key, b"good-vmstate-payload", true, true);
+        validate_snapshot_dir(&snap_dir, Some(&key)).expect("baseline valid");
+
+        // 1. Flip a byte inside vmstate.bin (same length, wrong SHA-256).
+        let vmstate_path = snap_dir.join(VMSTATE_BIN_FILENAME);
+        fs::write(&vmstate_path, b"Xood-vmstate-payload").unwrap();
+        let err = validate_snapshot_dir(&snap_dir, Some(&key)).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "unexpected err: {err}"
+        );
+
+        // 2. Truncate vmstate.bin (wrong size).
+        fs::write(&vmstate_path, b"short").unwrap();
+        let err = validate_snapshot_dir(&snap_dir, Some(&key)).unwrap_err();
+        assert!(
+            err.to_string().contains("size mismatch"),
+            "unexpected err: {err}"
+        );
+
+        // 3. Restore valid vmstate, delete required uefi_vars.fd.
+        fs::write(&vmstate_path, b"good-vmstate-payload").unwrap();
+        fs::remove_file(snap_dir.join(UEFI_VARS_FILENAME)).unwrap();
+        let err = validate_snapshot_dir(&snap_dir, Some(&key)).unwrap_err();
+        assert!(
+            err.to_string().contains(UEFI_VARS_FILENAME),
+            "unexpected err: {err}"
+        );
+
+        unseal_dir_recursive(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apple_vz_snapshot_is_visible_in_inspect_and_list_snapshots() {
+        let dir = test_tmp_dir("snap-apple-vz");
+        let mgr = SnapshotManager::new(
+            dir.join("snapshots"),
+            dir.join("work"),
+            RootDiskManager::new(),
+        )
+        .unwrap();
+        let key = SnapshotKey::new("macos-arm64", GuestPlatform::MacosArm64, 4, 4096, "apple-vz");
+        let snap_dir = mgr.snapshot_dir_for(&key);
+        fs::create_dir_all(&snap_dir).unwrap();
+
+        let vz_payload = b"mock-vz-saved-machine-state";
+        let vz_path = snap_dir.join(VZSTATE_BIN_FILENAME);
+        fs::write(&vz_path, vz_payload).unwrap();
+        let sha = compute_file_sha256(&vz_path).unwrap();
+        let meta = SnapshotMetadata {
+            fingerprint: key.fingerprint(),
+            key: key.clone(),
+            host_platform: HostPlatform::DarwinArm64,
+            accel_backend: "apple-vz".to_string(),
+            root_disk_size_bytes: 0,
+            ram_bytes: 4096 * 1024 * 1024,
+            ram_allocated_bytes: vz_payload.len() as u64,
+            ram_punched_zero_bytes: 0,
+            vmstate_bytes: vz_payload.len() as u64,
+            boot_record: SnapshotBootRecord::None,
+            full_vmstate: false,
+            created_at_unix: 1_700_000_001,
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            vmstate_sha256: Some(sha),
+            vmstate_size: Some(vz_payload.len() as u64),
+        };
+        write_synced_metadata(&snap_dir.join(SNAPSHOT_META_FILENAME), &meta).unwrap();
+
+        let (artifacts, loaded) = mgr
+            .inspect_snapshot(&key)
+            .expect("inspect ok")
+            .expect("AppleVz snapshot found");
+        assert_eq!(loaded.accel_backend, "apple-vz");
+        assert_eq!(artifacts.vzstate_bin(), vz_path);
+
+        let listed = mgr.list_snapshots().expect("list_snapshots ok");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1.key, key);
+
+        // Corrupting vzstate.vzvmsave must fail inspect_snapshot.
+        fs::write(&vz_path, b"corrupted-vz-saved-machine!").unwrap();
+        assert!(mgr.inspect_snapshot(&key).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_key_locked_atomic_replace_preserves_valid_snapshot() {
+        let dir = test_tmp_dir("snap-atomic");
+        let mgr = SnapshotManager::new(
+            dir.join("snapshots"),
+            dir.join("work"),
+            RootDiskManager::new(),
+        )
+        .unwrap();
+        let key = SnapshotKey::new("img-atomic", GuestPlatform::LinuxAmd64, 2, 64, "11.2.0+kvm");
+
+        let mut tasks = Vec::new();
+        for idx in 0..6u32 {
+            let m = mgr.clone();
+            let k = key.clone();
+            tasks.push(tokio::spawn(async move {
+                let lock = m.lock_for_key(&k);
+                let _guard = lock.lock().await;
+                let stage = m
+                    .snapshots_dir()
+                    .join(format!(".stage-test-{idx}-{}", Uuid::new_v4().simple()));
+                let payload = format!("vmstate-generation-{idx:04}");
+                write_valid_qemu_snapshot(&stage, &k, payload.as_bytes(), true, false);
+                let final_dir = m.snapshot_dir_for(&k);
+                atomic_replace_snapshot_dir(&stage, &final_dir).expect("atomic replace succeeds");
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        let (_, meta) = mgr
+            .inspect_snapshot(&key)
+            .expect("inspect valid")
+            .expect("snapshot exists");
+        assert_eq!(meta.format_version, SNAPSHOT_FORMAT_VERSION);
+        assert!(meta.vmstate_sha256.is_some());
+
+        // No leftover `.old-*` or `.stage-*` directories after all replacements finish.
+        let hidden: Vec<_> = fs::read_dir(mgr.snapshots_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(hidden.is_empty(), "leftover temp dirs: {hidden:?}");
+
+        unseal_dir_recursive(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tier2_root_resize_slot_and_unique_vsock_cids() {
+        assert_eq!(root_resize_target_slot(false), 0);
+        assert_eq!(root_resize_target_slot(true), 1);
+
+        let mut seen = HashSet::new();
+        for _ in 0..512 {
+            let cid = allocate_unique_vsock_cid();
+            assert!((100_000..u32::MAX).contains(&cid));
+            assert!(seen.insert(cid), "duplicate vsock CID allocated: {cid}");
+        }
+    }
 }

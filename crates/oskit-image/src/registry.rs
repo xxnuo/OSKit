@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,8 +12,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION, WWW_AUTHENTICATE};
-use reqwest::{Body, Client, Method, Response, StatusCode};
+use reqwest::{Client, Method, Response, StatusCode};
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
@@ -37,6 +38,34 @@ const ACCEPT_MANIFEST_HEADER: &str = concat!(
     "application/vnd.oci.image.manifest.v1+json, ",
     "application/vnd.docker.distribution.manifest.v2+json"
 );
+
+/// Default streaming chunk size (16 MiB) for OCI blob uploads.
+pub const DEFAULT_PUSH_CHUNK_SIZE: usize = 16 * 1024 * 1024;
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_TRANSIENT_RETRIES: usize = 3;
+const INITIAL_RETRY_BACKOFF_MS: u64 = 200;
+
+struct TempFileCleanup(Option<PathBuf>);
+
+impl TempFileCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
 
 /// Options controlling [`RegistryClient::pull`].
 #[derive(Debug, Clone)]
@@ -106,9 +135,12 @@ pub struct RegistryClient {
     http: Client,
     basic_auths: Arc<Mutex<HashMap<String, String>>>,
     tokens: Arc<Mutex<HashMap<String, CachedToken>>>,
+    /// Most recent `(cache_key, token)` used per registry host so streaming `PATCH`/`PUT`
+    /// requests send `Authorization: Bearer ...` on the first attempt without double-uploading.
+    host_tokens: Arc<Mutex<HashMap<String, (String, String)>>>,
     registry_config: RegistryConfig,
-    /// Optional fixed chunk size for `PATCH` uploads (None uses monolithic `PUT`).
-    push_chunk_size: Option<usize>,
+    /// Chunk size for streaming `PATCH` + `PUT` blob uploads (defaults to 16 MiB).
+    push_chunk_size: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -122,15 +154,18 @@ impl RegistryClient {
     /// Creates a new client loading credentials from `~/.docker/config.json` when present.
     pub fn new(registry_config: RegistryConfig) -> Result<Self> {
         let http = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .read_timeout(DEFAULT_READ_TIMEOUT)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
             .build()?;
         let basic_auths = load_docker_config_auths();
         Ok(Self {
             http,
             basic_auths: Arc::new(Mutex::new(basic_auths)),
             tokens: Arc::new(Mutex::new(HashMap::new())),
+            host_tokens: Arc::new(Mutex::new(HashMap::new())),
             registry_config,
-            push_chunk_size: None,
+            push_chunk_size: DEFAULT_PUSH_CHUNK_SIZE,
         })
     }
 
@@ -145,23 +180,25 @@ impl RegistryClient {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self> {
+        let read_timeout = request_timeout.min(DEFAULT_READ_TIMEOUT);
         self.http = Client::builder()
             .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
             .timeout(request_timeout)
             .build()?;
         Ok(self)
     }
 
-    /// Configures chunked `PATCH` + `PUT` blob uploads instead of monolithic `PUT`.
+    /// Configures chunk size for streaming `PATCH` + `PUT` blob uploads.
     pub fn with_push_chunk_size(mut self, chunk_size: usize) -> Self {
-        self.push_chunk_size = Some(chunk_size.max(64 * 1024));
+        self.push_chunk_size = chunk_size.max(64 * 1024);
         self
     }
 
     /// Registers Basic authentication credentials for a registry host.
     pub fn set_credentials(&self, host: &str, username: &str, password: &str) {
         let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
-        let mut guard = self.basic_auths.lock().expect("auth mutex poisoned");
+        let mut guard = self.basic_auths.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(host.trim().to_ascii_lowercase(), encoded);
     }
 
@@ -219,7 +256,7 @@ impl RegistryClient {
     }
 
     fn lookup_basic_auth(&self, registry: &str) -> Option<String> {
-        let guard = self.basic_auths.lock().expect("auth mutex poisoned");
+        let guard = self.basic_auths.lock().unwrap_or_else(|e| e.into_inner());
         let lower = registry.trim().to_ascii_lowercase();
         if let Some(v) = guard.get(&lower) {
             return Some(v.clone());
@@ -243,12 +280,45 @@ impl RegistryClient {
         None
     }
 
+    fn lookup_cached_host_bearer(&self, registry: &str) -> Option<(String, String)> {
+        let lower = registry.trim().to_ascii_lowercase();
+        let entry = {
+            let guard = self.host_tokens.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(&lower).cloned()
+        }?;
+        let valid = {
+            let guard = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(&entry.0)
+                .is_some_and(|cached| cached.expires_at > Instant::now())
+        };
+        if valid { Some(entry) } else { None }
+    }
+
+    fn invalidate_bearer_cache(&self, registry: &str, cache_key: Option<&str>) {
+        let lower = registry.trim().to_ascii_lowercase();
+        let mut evicted_key = cache_key.map(str::to_string);
+        {
+            let mut ht = self.host_tokens.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((prev_key, _)) = ht.remove(&lower)
+                && evicted_key.is_none()
+            {
+                evicted_key = Some(prev_key);
+            }
+        }
+        if let Some(key) = evicted_key {
+            let mut toks = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            toks.remove(&key);
+        }
+    }
+
     async fn exchange_bearer_token(
         &self,
         registry: &str,
         realm: &str,
         service: Option<&str>,
         scope: Option<&str>,
+        force_refresh: bool,
     ) -> Result<String> {
         let cache_key = format!(
             "{}|{}|{}",
@@ -256,12 +326,21 @@ impl RegistryClient {
             service.unwrap_or(""),
             scope.unwrap_or("")
         );
-        {
-            let guard = self.tokens.lock().expect("token mutex poisoned");
-            if let Some(cached) = guard.get(&cache_key) {
-                if cached.expires_at > Instant::now() {
-                    return Ok(cached.token.clone());
-                }
+        if force_refresh {
+            self.invalidate_bearer_cache(registry, Some(&cache_key));
+        } else {
+            let guard = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&cache_key)
+                && cached.expires_at > Instant::now()
+            {
+                let token = cached.token.clone();
+                drop(guard);
+                let mut ht = self.host_tokens.lock().unwrap_or_else(|e| e.into_inner());
+                ht.insert(
+                    registry.trim().to_ascii_lowercase(),
+                    (cache_key, token.clone()),
+                );
+                return Ok(token);
             }
         }
 
@@ -273,12 +352,16 @@ impl RegistryClient {
             query.push(("scope", sc));
         }
 
-        let mut req = self.http.get(realm).query(&query);
-        if let Some(basic) = self.lookup_basic_auth(registry) {
-            req = req.header(AUTHORIZATION, format!("Basic {basic}"));
-        }
-
-        let resp = req.send().await?;
+        let basic = self.lookup_basic_auth(registry);
+        let resp = self
+            .send_with_transient_retry(|| {
+                let mut req = self.http.get(realm).query(&query);
+                if let Some(ref b) = basic {
+                    req = req.header(AUTHORIZATION, format!("Basic {b}"));
+                }
+                req
+            })
+            .await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -298,45 +381,132 @@ impl RegistryClient {
             })?;
         let ttl = parsed.expires_in.unwrap_or(300).saturating_sub(15).max(10);
         {
-            let mut guard = self.tokens.lock().expect("token mutex poisoned");
+            let mut guard = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(
-                cache_key,
+                cache_key.clone(),
                 CachedToken {
                     token: token.clone(),
                     expires_at: Instant::now() + Duration::from_secs(ttl),
                 },
             );
         }
+        {
+            let mut ht = self.host_tokens.lock().unwrap_or_else(|e| e.into_inner());
+            ht.insert(
+                registry.trim().to_ascii_lowercase(),
+                (cache_key, token.clone()),
+            );
+        }
         Ok(token)
+    }
+
+    async fn send_with_transient_retry<F>(&self, make_req: F) -> Result<Response>
+    where
+        F: Fn() -> reqwest::RequestBuilder,
+    {
+        let mut last_err: Option<ImageError> = None;
+        for attempt in 0..MAX_TRANSIENT_RETRIES {
+            match make_req().send().await {
+                Ok(resp) => {
+                    let st = resp.status();
+                    if is_transient_status(st) && attempt + 1 < MAX_TRANSIENT_RETRIES {
+                        let delay = Duration::from_millis(
+                            INITIAL_RETRY_BACKOFF_MS.saturating_mul(1u64 << attempt),
+                        );
+                        tracing::warn!(
+                            status = st.as_u16(),
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis() as u64,
+                            "transient registry HTTP error; retrying"
+                        );
+                        drop(resp);
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    let retryable = is_transient_reqwest_error(&err);
+                    if retryable && attempt + 1 < MAX_TRANSIENT_RETRIES {
+                        let delay = Duration::from_millis(
+                            INITIAL_RETRY_BACKOFF_MS.saturating_mul(1u64 << attempt),
+                        );
+                        tracing::warn!(
+                            error = %err,
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis() as u64,
+                            "transient registry network error; retrying"
+                        );
+                        last_err = Some(err.into());
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ImageError::Io(io::Error::other("registry request failed after retries"))
+        }))
     }
 
     async fn send_authed<F>(&self, registry: &str, url: &str, make_req: F) -> Result<Response>
     where
         F: Fn(&Client) -> reqwest::RequestBuilder,
     {
-        let first = make_req(&self.http).send().await?;
+        // Proactively attach a cached Bearer token for this registry host so streaming
+        // `PATCH`/`PUT` requests do not transmit bodies twice on 401 challenges.
+        let proactive = self.lookup_cached_host_bearer(registry);
+        let proactive_header = proactive
+            .as_ref()
+            .and_then(|(_, tok)| HeaderValue::from_str(&format!("Bearer {tok}")).ok());
+
+        let first = self
+            .send_with_transient_retry(|| {
+                let mut rb = make_req(&self.http);
+                if let Some(ref val) = proactive_header {
+                    rb = rb.header(AUTHORIZATION, val.clone());
+                }
+                rb
+            })
+            .await?;
+
         if first.status() != StatusCode::UNAUTHORIZED {
             return Ok(first);
         }
 
-        let challenge_raw = first
-            .headers()
-            .get(WWW_AUTHENTICATE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let auth_header = match parse_www_authenticate(&challenge_raw) {
+        // Evict any cached token that just failed with 401 so we force a clean refresh.
+        if let Some((ref used_key, _)) = proactive {
+            self.invalidate_bearer_cache(registry, Some(used_key));
+        }
+
+        let mut challenge_opt = None;
+        let mut raw_challenges = Vec::new();
+        for hv in first.headers().get_all(WWW_AUTHENTICATE) {
+            if let Ok(s) = hv.to_str() {
+                raw_challenges.push(s.to_string());
+                if challenge_opt.is_none()
+                    && let Some(parsed) = parse_www_authenticate(s)
+                {
+                    challenge_opt = Some(parsed);
+                }
+            }
+        }
+
+        let auth_header = match challenge_opt {
             Some(AuthChallenge::Bearer {
                 realm,
                 service,
                 scope,
             }) => {
+                // Always force_refresh on 401 in case an earlier cached token was revoked before expires_at.
                 let token = self
                     .exchange_bearer_token(
                         registry,
                         &realm,
                         service.as_deref(),
                         scope.as_deref(),
+                        true,
                     )
                     .await?;
                 format!("Bearer {token}")
@@ -354,7 +524,10 @@ impl RegistryClient {
             None => {
                 return Err(ImageError::RegistryAuth {
                     url: url.to_string(),
-                    reason: format!("unsupported WWW-Authenticate challenge: '{challenge_raw}'"),
+                    reason: format!(
+                        "unsupported WWW-Authenticate challenge: '{}'",
+                        raw_challenges.join(", ")
+                    ),
                 });
             }
         };
@@ -363,7 +536,8 @@ impl RegistryClient {
             url: url.to_string(),
             reason: e.to_string(),
         })?;
-        Ok(make_req(&self.http).header(AUTHORIZATION, val).send().await?)
+        self.send_with_transient_retry(|| make_req(&self.http).header(AUTHORIZATION, val.clone()))
+            .await
     }
 
     /// Checks whether a blob digest already exists in the target repository.
@@ -505,19 +679,30 @@ impl RegistryClient {
                 body: "missing Location header on blob upload initiation".to_string(),
             })?;
         let mut upload_url = resolve_location(&base, location);
-        let size = fs::metadata(path)?.len();
+        let size = tokio::fs::metadata(path).await?.len();
 
-        if let Some(chunk_size) = self.push_chunk_size {
-            let mut file = File::open(path)?;
-            let mut buf = vec![0u8; chunk_size];
+        // Always stream in bounded chunks (`push_chunk_size`, default 16 MiB) so multi-GB
+        // blobs never get loaded wholesale into RAM via `fs::read`.
+        if size > 0 {
+            let chunk_size = self.push_chunk_size.max(64 * 1024);
+            let buf_cap = (size as usize).min(chunk_size);
+            let mut file = tokio::fs::File::open(path).await?;
+            let mut buf = vec![0u8; buf_cap];
             let mut offset = 0u64;
             loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
+                let mut filled = 0usize;
+                while filled < buf.len() {
+                    let n = file.read(&mut buf[filled..]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled == 0 {
                     break;
                 }
-                let range = format!("{}-{}", offset, offset + n as u64 - 1);
-                let payload = Bytes::copy_from_slice(&buf[..n]);
+                let range = format!("{}-{}", offset, offset + filled as u64 - 1);
+                let payload = Bytes::copy_from_slice(&buf[..filled]);
                 let patch_url = upload_url.clone();
                 let resp = self
                     .send_authed(&image_ref.registry, &patch_url, |c| {
@@ -539,43 +724,24 @@ impl RegistryClient {
                 if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
                     upload_url = resolve_location(&base, loc);
                 }
-                offset += n as u64;
+                offset += filled as u64;
             }
-            let put_url = append_digest_param(&upload_url, digest);
-            let resp = self
-                .send_authed(&image_ref.registry, &put_url, |c| {
-                    c.put(&put_url).body(Bytes::new())
-                })
-                .await?;
-            if !resp.status().is_success() {
-                let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(ImageError::RegistryHttp {
-                    status,
-                    url: put_url,
-                    body,
-                });
-            }
-        } else {
-            let put_url = append_digest_param(&upload_url, digest);
-            let bytes = fs::read(path)?;
-            let payload = Bytes::from(bytes);
-            let resp = self
-                .send_authed(&image_ref.registry, &put_url, |c| {
-                    c.put(&put_url)
-                        .header(CONTENT_TYPE, "application/octet-stream")
-                        .body(Body::from(payload.clone()))
-                })
-                .await?;
-            if !resp.status().is_success() {
-                let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(ImageError::RegistryHttp {
-                    status,
-                    url: put_url,
-                    body,
-                });
-            }
+        }
+
+        let put_url = append_digest_param(&upload_url, digest);
+        let resp = self
+            .send_authed(&image_ref.registry, &put_url, |c| {
+                c.put(&put_url).body(Bytes::new())
+            })
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ImageError::RegistryHttp {
+                status,
+                url: put_url,
+                body,
+            });
         }
 
         Ok((true, size))
@@ -1071,13 +1237,21 @@ impl RegistryClient {
         dest: &Path,
         start_idx: usize,
     ) -> Result<()> {
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
         let resp = self
             .get_blob_response_from_idx(image_ref, digest, start_idx)
             .await?;
-        let tmp = dest.with_extension("dl.tmp");
+        let fname = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("blob");
+        let tmp = parent.join(format!(
+            ".{fname}.{}.{}.dl.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut cleanup = TempFileCleanup::new(tmp.clone());
         let mut out = File::create(&tmp)?;
         let mut stream = resp.bytes_stream();
         use sha2::{Digest, Sha256};
@@ -1088,15 +1262,16 @@ impl RegistryClient {
             out.write_all(&chunk)?;
         }
         out.sync_all()?;
+        drop(out);
         let actual = format!("sha256:{}", hex::encode(sha.finalize()));
         if actual != digest {
-            let _ = fs::remove_file(&tmp);
             return Err(ImageError::DigestMismatch {
                 expected: digest.to_string(),
                 actual,
             });
         }
         fs::rename(&tmp, dest)?;
+        cleanup.disarm();
         Ok(())
     }
 
@@ -1393,4 +1568,297 @@ pub fn manifest_accept_headers() -> HeaderMap {
         HeaderValue::from_static(ACCEPT_MANIFEST_HEADER),
     );
     map
+}
+
+fn is_transient_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn is_transient_reqwest_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_request()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_req(stream: &mut tokio::net::TcpStream) -> io::Result<(String, String, HashMap<String, String>, Vec<u8>)> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end;
+        loop {
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                head_end = pos + 4;
+                break;
+            }
+        }
+        let head_str = String::from_utf8_lossy(&raw[..head_end]).to_string();
+        let mut lines = head_str.split("\r\n");
+        let first = lines.next().unwrap_or("");
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let cl: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut body = raw[head_end..].to_vec();
+        while body.len() < cl {
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        body.truncate(cl);
+        Ok((method, target, headers, body))
+    }
+
+    async fn write_resp(
+        stream: &mut tokio::net::TcpStream,
+        status: u16,
+        reason: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> io::Result<()> {
+        let mut out = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+        for (k, v) in headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str("\r\n");
+        stream.write_all(out.as_bytes()).await?;
+        if !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    }
+
+    #[tokio::test]
+    async fn bearer_401_forces_cache_refresh_and_streams_without_double_patch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let token_epoch = Arc::new(AtomicUsize::new(0));
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+        let unauthed_patch_calls = Arc::new(AtomicUsize::new(0));
+        let uploads: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let te = token_epoch.clone();
+        let pc = patch_calls.clone();
+        let upc = unauthed_patch_calls.clone();
+        let upl = uploads.clone();
+        let bl = blobs.clone();
+        let host_srv = host.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let te = te.clone();
+                let pc = pc.clone();
+                let upc = upc.clone();
+                let upl = upl.clone();
+                let bl = bl.clone();
+                let h = host_srv.clone();
+                tokio::spawn(async move {
+                    let Ok((method, target, headers, body)) = read_req(&mut stream).await else {
+                        return;
+                    };
+                    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                    if path == "/token" {
+                        let n = te.fetch_add(1, Ordering::SeqCst) + 1;
+                        let resp = format!(r#"{{"token":"tok-{n}","expires_in":300}}"#);
+                        let _ = write_resp(&mut stream, 200, "OK", &[("Content-Type", "application/json")], resp.as_bytes()).await;
+                        return;
+                    }
+                    // Simulate token rotation: once epoch >= 1 and a PUT happens, or when
+                    // blob_exists is called a second time, require the latest token.
+                    let cur_epoch = te.load(Ordering::SeqCst).max(1);
+                    let expected_tok = format!("Bearer tok-{cur_epoch}");
+                    let auth = headers.get("authorization").map(String::as_str);
+                    if method == "PATCH" && auth.is_none() {
+                        upc.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if auth != Some(expected_tok.as_str()) {
+                        let ch = format!(r#"Bearer realm="http://{h}/token",service="test",scope="repo:push""#);
+                        let _ = write_resp(&mut stream, 401, "Unauthorized", &[("WWW-Authenticate", &ch)], b"unauth").await;
+                        return;
+                    }
+                    if method == "HEAD" && path.contains("/blobs/sha256:") {
+                        let dig = path.rsplit('/').next().unwrap_or("");
+                        let exists = bl.lock().unwrap().contains_key(dig);
+                        if exists {
+                            let _ = write_resp(&mut stream, 200, "OK", &[], b"").await;
+                        } else {
+                            let _ = write_resp(&mut stream, 404, "Not Found", &[], b"").await;
+                        }
+                    } else if method == "POST" && path.ends_with("/blobs/uploads/") {
+                        let id = "u1".to_string();
+                        upl.lock().unwrap().insert(id.clone(), Vec::new());
+                        let loc = format!("/v2/org/app/blobs/uploads/{id}");
+                        let _ = write_resp(&mut stream, 202, "Accepted", &[("Location", &loc)], b"").await;
+                    } else if method == "PATCH" {
+                        pc.fetch_add(1, Ordering::SeqCst);
+                        upl.lock().unwrap().entry("u1".to_string()).or_default().extend_from_slice(&body);
+                        let _ = write_resp(&mut stream, 202, "Accepted", &[("Location", "/v2/org/app/blobs/uploads/u1")], b"").await;
+                    } else if method == "PUT" && path.contains("/blobs/uploads/") {
+                        let mut data = upl.lock().unwrap().remove("u1").unwrap_or_default();
+                        data.extend_from_slice(&body);
+                        let dig = query
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("digest="))
+                            .unwrap_or("")
+                            .replace("%3A", ":");
+                        bl.lock().unwrap().insert(dig, data);
+                        let _ = write_resp(&mut stream, 201, "Created", &[], b"").await;
+                    } else {
+                        let _ = write_resp(&mut stream, 404, "Not Found", &[], b"").await;
+                    }
+                });
+            }
+        });
+
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join(".tmp")
+            .join("scratch")
+            .join(format!("reg-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let blob_file = tmp_dir.join("payload.bin");
+        let payload = vec![0xABu8; 200 * 1024]; // 200 KiB
+        fs::write(&blob_file, &payload).unwrap();
+        let digest = sha256_digest(&payload);
+
+        let client = RegistryClient::new(RegistryConfig::default())
+            .unwrap()
+            .with_push_chunk_size(64 * 1024);
+        let img_ref = ImageRef::parse(&format!("{host}/org/app:v1")).unwrap();
+        let (uploaded, sz) = client.upload_blob_file(&img_ref, &digest, &blob_file).await.unwrap();
+        assert!(uploaded);
+        assert_eq!(sz, payload.len() as u64);
+        assert_eq!(unauthed_patch_calls.load(Ordering::SeqCst), 0, "PATCH must carry cached Bearer token on first try");
+        assert!(patch_calls.load(Ordering::SeqCst) >= 3, "200 KiB / 64 KiB should stream in >= 3 PATCH chunks");
+        assert_eq!(blobs.lock().unwrap().get(&digest).unwrap(), &payload);
+
+        // Now simulate server-side early revocation by advancing token_epoch while client still
+        // thinks tok-1 is valid in its cache; blob_exists must get 401, invalidate cache, fetch tok-2, and succeed!
+        token_epoch.store(2, Ordering::SeqCst);
+        let exists = client.blob_exists(&img_ref, &digest).await.unwrap();
+        assert!(exists, "401 must force invalidate cached token and succeed with refreshed token");
+        assert!(token_epoch.load(Ordering::SeqCst) >= 3);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn transient_503_retries_with_backoff_and_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let att_srv = attempts.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let att = att_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(_) = read_req(&mut stream).await else {
+                        return;
+                    };
+                    let n = att.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        let _ = write_resp(&mut stream, 503, "Service Unavailable", &[], b"busy").await;
+                    } else {
+                        let _ = write_resp(&mut stream, 200, "OK", &[], b"").await;
+                    }
+                });
+            }
+        });
+
+        let client = RegistryClient::new(RegistryConfig::default()).unwrap();
+        let img_ref = ImageRef::parse(&format!("{host}/org/app:v1")).unwrap();
+        let exists = client
+            .blob_exists(&img_ref, "sha256:0000000000000000000000000000000000000000000000000000000000000000")
+            .await
+            .unwrap();
+        assert!(exists);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn download_blob_to_file_uses_unique_tmp_and_cleans_up_on_mismatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok(_) = read_req(&mut stream).await else {
+                        return;
+                    };
+                    let _ = write_resp(&mut stream, 200, "OK", &[], b"corrupted-payload").await;
+                });
+            }
+        });
+
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join(".tmp")
+            .join("scratch")
+            .join(format!("dl-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let dest = tmp_dir.join("target-blob");
+        let client = RegistryClient::new(RegistryConfig::default()).unwrap();
+        let img_ref = ImageRef::parse(&format!("{host}/org/app:v1")).unwrap();
+        let err = client
+            .download_blob_to_file(
+                &img_ref,
+                "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                &dest,
+                0,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ImageError::DigestMismatch { .. }));
+        assert!(!dest.exists());
+        let leftovers: Vec<_> = fs::read_dir(&tmp_dir).unwrap().collect();
+        assert!(leftovers.is_empty(), "failed download must leave zero .dl.tmp files");
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

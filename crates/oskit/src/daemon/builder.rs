@@ -27,7 +27,7 @@ use crate::api_types::WarmupRequest;
 use crate::daemon::engine::OskitEngine;
 use crate::daemon::http::StreamBodyReader;
 
-struct BuildVmSession {
+pub(crate) struct BuildVmSession {
     vm: RunningVm,
     ephemeral: bool,
     stream_handle: Option<StreamServerHandle>,
@@ -71,7 +71,7 @@ impl BuildVmSession {
         }
     }
 
-    async fn kill(&mut self) {
+    pub(crate) async fn kill(&mut self) {
         let inst_dir = self.vm.instance_dir().to_path_buf();
         let _ = self.vm.kill().await;
         if let Some(h) = self.stream_handle.take() {
@@ -131,6 +131,9 @@ pub async fn run_build_pipeline(
         &tx,
     )
     .await;
+    engine
+        .cleanup_build_sessions_with_prefix(&format!("build-{}", &build_id[..build_id.len().min(12)]))
+        .await;
     if let Err(err_msg) = result {
         send_progress(
             &tx,
@@ -278,12 +281,22 @@ async fn execute_build_inner(
 
         let mut active_record = base_record;
         let mut current_cfg = active_record.config.clone();
-        let mut builder_vm: Option<BuildVmSession> = None;
+        let build_vm_key = format!("build-{}-{stage_idx}", &build_id[..build_id.len().min(12)]);
+        let mut builder_vm: Option<Arc<tokio::sync::Mutex<Option<BuildVmSession>>>> = None;
         let mut wants_warmup = false;
         let mut last_cache_key: Option<String> = None;
         let squash_this_stage = params.squash && (stage_idx + 1 == total_stages);
 
         for (step_pos, step) in plan.steps.iter().enumerate() {
+            if engine.is_shutting_down() {
+                if let Some(slot) = builder_vm.take() {
+                    engine.unregister_build_session(&build_vm_key).await;
+                    if let Some(mut sess) = slot.lock().await.take() {
+                        sess.kill().await;
+                    }
+                }
+                return Err("daemon is shutting down; build aborted".to_string());
+            }
             send_stream_line(
                 tx,
                 &format!(
@@ -435,15 +448,23 @@ async fn execute_build_inner(
                         return Err(format!("failed booting build VM: {e}"));
                     }
                 };
-                builder_vm = Some(BuildVmSession {
+                let slot = Arc::new(tokio::sync::Mutex::new(Some(BuildVmSession {
                     vm,
                     ephemeral: vm_ephemeral,
                     stream_handle,
                     attached_net,
-                });
+                })));
+                engine
+                    .register_build_session(build_vm_key.clone(), Arc::clone(&slot))
+                    .await;
+                builder_vm = Some(slot);
             }
 
-            let vm = builder_vm.as_mut().expect("builder_vm initialized");
+            let vm_slot = Arc::clone(builder_vm.as_ref().expect("builder_vm initialized"));
+            let mut vm_guard = vm_slot.lock().await;
+            let Some(vm) = vm_guard.as_mut() else {
+                return Err("build VM terminated by daemon shutdown".to_string());
+            };
             let agent = vm
                 .agent()
                 .cloned()
@@ -602,18 +623,28 @@ async fn execute_build_inner(
                 if more_vm_steps {
                     if let Err(e) = vm.unpause().await {
                         let _ = vm.kill().await;
+                        drop(vm_guard);
+                        engine.unregister_build_session(&build_vm_key).await;
                         return Err(format!("failed resuming build VM after step cache export: {e}"));
                     }
                 } else {
-                    let mut finished_vm = builder_vm.take().expect("builder_vm present");
-                    let _ = finished_vm.kill().await;
+                    if let Some(mut finished_vm) = vm_guard.take() {
+                        finished_vm.kill().await;
+                    }
+                    drop(vm_guard);
+                    builder_vm = None;
+                    engine.unregister_build_session(&build_vm_key).await;
                 }
             }
         }
 
         // 3. Finalize stage image if modified (either VM still holds unexported changes, `--squash` requested, or metadata config changed).
         let stage_tag = select_stage_tag(params, stage_idx, total_stages, build_id)?;
-        let stage_image_id = if let Some(mut vm) = builder_vm.take() {
+        let stage_image_id = if let Some(slot) = builder_vm.take() {
+            engine.unregister_build_session(&build_vm_key).await;
+            let Some(mut vm) = slot.lock().await.take() else {
+                return Err("build VM terminated by daemon shutdown".to_string());
+            };
             let is_darwin_stage = plan.final_config.os.eq_ignore_ascii_case("darwin");
             send_stream_line(tx, " ---> Trimming & syncing guest filesystem ...").await;
             if let Err(e) = vm.prepare_for_disk_export(is_darwin_stage).await {

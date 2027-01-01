@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use oskit_client::{ContainerConfig, HostConfig, PortBinding};
+use oskit_client::{ContainerConfig, Health, HostConfig, PortBinding};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,8 @@ pub enum PersistedMountKind {
     NamedVolume {
         volume_name: String,
         mode: String,
+        #[serde(default)]
+        anonymous: bool,
     },
     /// L3 Host filesystem bind mount (`oskit-fs` / `vhost-user-fs`).
     BindMount {
@@ -90,6 +92,8 @@ pub struct PersistedContainer {
     pub networks: HashMap<String, PersistedNetworkEndpoint>,
     pub active_ports: HashMap<String, Option<Vec<PortBinding>>>,
     pub log_path: PathBuf,
+    #[serde(default)]
+    pub health: Option<Health>,
 }
 
 /// Custom user-created network record persisted in `state.db`.
@@ -115,6 +119,8 @@ pub struct PersistedVolumeRecord {
     pub labels: HashMap<String, String>,
     pub options: HashMap<String, String>,
     pub created_rfc3339: String,
+    #[serde(default)]
+    pub anonymous: bool,
 }
 
 /// Thread-safe `redb` wrapper backing `oskitd`.

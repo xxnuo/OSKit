@@ -404,10 +404,23 @@ impl VncConfig {
     }
 
     /// Resolves `AutoTcp` to a concrete free TCP port in `5900..6100`; leaves `Tcp`/`Unix` unchanged.
+    /// Rotates the starting probe offset atomically across calls in the same process to reduce
+    /// concurrent bind-and-drop port collisions.
     pub fn resolve(&self) -> VmmResult<Self> {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+
         match self {
             Self::AutoTcp { host } => {
-                for port in Self::AUTO_PORT_START..Self::AUTO_PORT_END {
+                let range_len = Self::AUTO_PORT_END.saturating_sub(Self::AUTO_PORT_START);
+                if range_len == 0 {
+                    return Err(VmmError::InvalidConfig(
+                        "empty VNC auto port range".to_string(),
+                    ));
+                }
+                let start_offset = NEXT_OFFSET.fetch_add(1, Ordering::Relaxed) % range_len;
+                for step in 0..range_len {
+                    let port = Self::AUTO_PORT_START + ((start_offset + step) % range_len);
                     let bind_addr = if host.contains(':') {
                         format!("[{host}]:{port}")
                     } else {
@@ -636,7 +649,6 @@ impl QemuCommandBuilder {
 
     fn is_vmapple(&self) -> bool {
         matches!(self.boot, BootConfig::Vmapple { .. })
-            || self.plan.effective_guest == GuestPlatform::MacosArm64
     }
 
     pub fn start_paused(mut self, paused: bool) -> Self {
@@ -1376,4 +1388,55 @@ fn discover_vnc_keymap_dir(share_dir: &Path) -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|d| d != share_dir && d.join("keymaps").join("en-us").is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{GuestPlatform, HostPlatform, MacosArm64Policy};
+
+    #[test]
+    fn is_vmapple_stays_consistent_with_boot_config_vmapple() {
+        let plan = AccelPlan::resolve_with_policy(
+            HostPlatform::LinuxAmd64,
+            GuestPlatform::MacosArm64,
+            MacosArm64Policy::UniversalVmapple,
+        )
+        .unwrap();
+
+        // Without BootConfig::Vmapple, builder must not half-enable `-M vmapple` without vmapple aux/storage.
+        let none_builder = QemuCommandBuilder::new(plan.clone(), 2, 2048).boot(BootConfig::None);
+        assert!(!none_builder.is_vmapple());
+        let none_args = none_builder.build().unwrap().join(" ");
+        assert!(!none_args.contains("-M vmapple"));
+
+        // With BootConfig::Vmapple, builder enables `-M vmapple` and matching vmapple storage consistently.
+        let vmapple_builder = QemuCommandBuilder::new(plan, 2, 2048).boot(BootConfig::Vmapple {
+            bios: PathBuf::from("/tmp/ambrosia.bin"),
+            aux: PathBuf::from("/tmp/aux.img"),
+            config_bundle: None,
+            ecid: 0x1234,
+            serial: None,
+        });
+        assert!(vmapple_builder.is_vmapple());
+        let vmapple_args = vmapple_builder.build().unwrap().join(" ");
+        assert!(vmapple_args.contains("-M vmapple,uuid=0x0000000000001234"));
+        assert!(vmapple_args.contains("vmapple-virtio-blk-pci,id=vblk-aux"));
+    }
+
+    #[test]
+    fn vnc_auto_resolve_rotates_starting_ports() {
+        let cfg = VncConfig::AutoTcp {
+            host: "127.0.0.1".to_string(),
+        };
+        let p1 = match cfg.resolve().unwrap() {
+            VncConfig::Tcp { port, .. } => port,
+            other => panic!("expected Tcp, got {other:?}"),
+        };
+        let p2 = match cfg.resolve().unwrap() {
+            VncConfig::Tcp { port, .. } => port,
+            other => panic!("expected Tcp, got {other:?}"),
+        };
+        assert_ne!(p1, p2, "consecutive AutoTcp resolves should rotate probe offsets");
+    }
 }

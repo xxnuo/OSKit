@@ -15,7 +15,8 @@ use oskit_proto::{
     CopyFileRangeReq, CopyFileRangeResp, DirEntryPlus, ErrorResponse, ExecStartRequest,
     ExecStartResponse, ExitStatus, FileKind as ProtoFileKind, FlushReq, FrameHeader, FsyncReq,
     GetattrReq, HelloRequest, HelloResponse, INPUT_WINDOW, InitInstanceRequest,
-    InitInstanceResponse, InputConsumed, LinkReq, LookupReq, MAX_OUTPUT_CHUNK, MkdirReq, NodeTarget,
+    InitInstanceResponse, InputConsumed, LinkReq, LookupReq, MAX_OUTPUT_CHUNK, MAX_PAYLOAD_LEN,
+    MkdirReq, NodeTarget,
     OPENDIR_INITIAL_BUDGET, Opcode, OpenReq, OpenResp, OpendirReq, OpendirResp, PROTO_O_ACCMODE,
     PROTO_O_APPEND, PROTO_O_CREAT, PROTO_O_EXCL, PROTO_O_NOFOLLOW, PROTO_O_RDWR, PROTO_O_TRUNC,
     PROTO_O_WRONLY, PROTOCOL_VERSION, PrepareSnapshotResponse, ProtoError, ReadReq,
@@ -35,8 +36,18 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
-use tracing::trace;
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot};
+use tracing::{trace, warn};
+
+/// Default timeout for standard agent control-plane RPCs and credit window acquisition.
+pub const DEFAULT_AGENT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const SHUTDOWN_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const PREPARE_SNAPSHOT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const INIT_INSTANCE_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard cap on guest-requested host read / copy_file_range allocations (`<= 16 MiB`).
+const MAX_FS_IO_LEN: u32 = MAX_PAYLOAD_LEN;
+/// Maximum concurrent bidirectional L3 `oskit-fs` requests dispatched on the host.
+const MAX_CONCURRENT_FS_OPS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -64,6 +75,7 @@ pub enum AgentError {
 /// for `OP_STDIN` and `OP_ARCHIVE_CHUNK` streams until `OP_INPUT_CONSUMED` frames arrive.
 struct CreditWindow {
     available: AtomicUsize,
+    max_window: usize,
     closed: AtomicBool,
     notify: Notify,
 }
@@ -72,13 +84,32 @@ impl CreditWindow {
     fn new(initial: usize) -> Self {
         Self {
             available: AtomicUsize::new(initial),
+            max_window: initial,
             closed: AtomicBool::new(false),
             notify: Notify::new(),
         }
     }
 
     fn replenish(&self, bytes: usize) {
-        self.available.fetch_add(bytes, Ordering::AcqRel);
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.available.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(bytes).min(self.max_window);
+            if next == cur {
+                break;
+            }
+            match self.available.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
         self.notify.notify_waiters();
     }
 
@@ -87,28 +118,40 @@ impl CreditWindow {
         self.notify.notify_waiters();
     }
 
-    async fn acquire(&self, max_want: usize) -> Result<usize, AgentError> {
-        loop {
-            if self.closed.load(Ordering::Acquire) {
-                return Err(AgentError::Disconnected(
-                    "stream closed while waiting for credit window".to_string(),
-                ));
-            }
-            let notified = self.notify.notified();
-            let cur = self.available.load(Ordering::Acquire);
-            if cur > 0 {
-                let take = cur.min(max_want);
-                if self
-                    .available
-                    .compare_exchange_weak(cur, cur - take, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    return Ok(take);
+    async fn acquire(&self, max_want: usize, timeout: Duration) -> Result<usize, AgentError> {
+        let wait_fut = async {
+            loop {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(AgentError::Disconnected(
+                        "stream closed while waiting for credit window".to_string(),
+                    ));
                 }
-                continue;
+                let notified = self.notify.notified();
+                let cur = self.available.load(Ordering::Acquire);
+                if cur > 0 {
+                    let take = cur.min(max_want);
+                    if self
+                        .available
+                        .compare_exchange_weak(
+                            cur,
+                            cur - take,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        return Ok(take);
+                    }
+                    continue;
+                }
+                notified.await;
             }
-            notified.await;
-        }
+        };
+        tokio::time::timeout(timeout, wait_fut).await.map_err(|_| {
+            AgentError::Timeout(format!(
+                "credit window acquire timed out after {timeout:?} (available=0)"
+            ))
+        })?
     }
 
     fn available_bytes(&self) -> usize {
@@ -270,6 +313,7 @@ impl ExecHandle {
 pub struct AgentClient {
     hello: HelloResponse,
     next_stream_id: AtomicU64,
+    rpc_timeout: Duration,
     writer: Arc<AsyncMutex<BoxAsyncWriter>>,
     state: Arc<MultiplexState>,
 }
@@ -465,9 +509,20 @@ impl AgentClient {
         Ok(Self {
             hello,
             next_stream_id,
+            rpc_timeout: DEFAULT_AGENT_RPC_TIMEOUT,
             writer,
             state,
         })
+    }
+
+    /// Overrides the default per-RPC timeout on this client instance.
+    pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.rpc_timeout = timeout;
+        self
+    }
+
+    pub fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
     }
 
     pub fn guest_info(&self) -> &HelloResponse {
@@ -501,7 +556,25 @@ impl AgentClient {
         opcode: Opcode,
         payload: &[u8],
     ) -> Result<(FrameHeader, Bytes), AgentError> {
-        call_raw_inner(&self.writer, &self.state, self.alloc_stream_id(), opcode, payload).await
+        self.call_raw_with_timeout(opcode, payload, self.rpc_timeout)
+            .await
+    }
+
+    async fn call_raw_with_timeout(
+        &self,
+        opcode: Opcode,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<(FrameHeader, Bytes), AgentError> {
+        call_raw_inner(
+            &self.writer,
+            &self.state,
+            self.alloc_stream_id(),
+            opcode,
+            payload,
+            timeout,
+        )
+        .await
     }
 
     pub async fn ping(&self) -> Result<Duration, AgentError> {
@@ -521,12 +594,18 @@ impl AgentClient {
         req: &InitInstanceRequest,
     ) -> Result<InitInstanceResponse, AgentError> {
         let payload = encode_json(req)?;
-        let (_, resp) = self.call_raw(Opcode::InitInstance, &payload).await?;
+        let timeout = self.rpc_timeout.min(INIT_INSTANCE_RPC_TIMEOUT);
+        let (_, resp) = self
+            .call_raw_with_timeout(Opcode::InitInstance, &payload, timeout)
+            .await?;
         Ok(decode_json(&resp)?)
     }
 
     pub async fn prepare_snapshot(&self) -> Result<PrepareSnapshotResponse, AgentError> {
-        let (_, resp) = self.call_raw(Opcode::PrepareSnapshot, &[]).await?;
+        let timeout = self.rpc_timeout.min(PREPARE_SNAPSHOT_RPC_TIMEOUT);
+        let (_, resp) = self
+            .call_raw_with_timeout(Opcode::PrepareSnapshot, &[], timeout)
+            .await?;
         if resp.is_empty() {
             Ok(PrepareSnapshotResponse {
                 synced: true,
@@ -557,7 +636,11 @@ impl AgentClient {
 
     pub async fn shutdown_with_opts(&self, reboot: bool, force: bool) -> Result<(), AgentError> {
         let payload = encode_json(&ShutdownRequest { reboot, force })?;
-        match self.call_raw(Opcode::Shutdown, &payload).await {
+        let timeout = self.rpc_timeout.min(SHUTDOWN_RPC_TIMEOUT);
+        match self
+            .call_raw_with_timeout(Opcode::Shutdown, &payload, timeout)
+            .await
+        {
             Ok(_) | Err(AgentError::Disconnected(_)) => Ok(()),
             Err(e) => Err(e),
         }
@@ -599,8 +682,15 @@ impl AgentClient {
             credits.insert(stream_id, Arc::clone(win));
         }
 
-        let start_res =
-            call_raw_inner(&self.writer, &self.state, stream_id, Opcode::ExecStart, &payload).await;
+        let start_res = call_raw_inner(
+            &self.writer,
+            &self.state,
+            stream_id,
+            Opcode::ExecStart,
+            &payload,
+            self.rpc_timeout,
+        )
+        .await;
         let (_, resp_bytes) = match start_res {
             Ok(ok) => ok,
             Err(err) => {
@@ -624,13 +714,14 @@ impl AgentClient {
             let pump_credit = Arc::clone(win);
             let pump_writer = Arc::clone(&self.writer);
             let pump_state = Arc::clone(&self.state);
+            let credit_timeout = self.rpc_timeout;
             tokio::spawn(async move {
                 while let Some(buf) = rx.recv().await {
                     let mut offset = 0;
                     while offset < buf.len() {
                         let rem = buf.len() - offset;
                         let cap = rem.min(MAX_OUTPUT_CHUNK);
-                        let Ok(granted) = pump_credit.acquire(cap).await else {
+                        let Ok(granted) = pump_credit.acquire(cap, credit_timeout).await else {
                             return;
                         };
                         let slice = &buf[offset..offset + granted];
@@ -698,6 +789,7 @@ impl AgentClient {
             stream_id,
             Opcode::ArchivePutBegin,
             &begin_payload,
+            self.rpc_timeout,
         )
         .await
         {
@@ -710,6 +802,7 @@ impl AgentClient {
         }
 
         let mut buf = vec![0u8; MAX_OUTPUT_CHUNK];
+        let credit_timeout = self.rpc_timeout;
         let stream_res: Result<(), AgentError> = async {
             loop {
                 let n = reader.read(&mut buf).await?;
@@ -718,7 +811,7 @@ impl AgentClient {
                 }
                 let mut offset = 0;
                 while offset < n {
-                    let granted = credit.acquire(n - offset).await?;
+                    let granted = credit.acquire(n - offset, credit_timeout).await?;
                     let slice = &buf[offset..offset + granted];
                     let hdr = FrameHeader::request(
                         Opcode::ArchiveChunk,
@@ -742,8 +835,15 @@ impl AgentClient {
 
         stream_res?;
 
-        let (_, end_resp) =
-            call_raw_inner(&self.writer, &self.state, stream_id, Opcode::ArchiveEnd, &[]).await?;
+        let (_, end_resp) = call_raw_inner(
+            &self.writer,
+            &self.state,
+            stream_id,
+            Opcode::ArchiveEnd,
+            &[],
+            self.rpc_timeout,
+        )
+        .await?;
         Ok(decode_json(&end_resp)?)
     }
 
@@ -779,27 +879,24 @@ impl AgentClient {
                 .unwrap_or_else(|e| e.into_inner());
             map.insert(stream_id, tx);
         }
+        let _cleanup_guard = ArchiveGetGuard {
+            state: Arc::clone(&self.state),
+            stream_id,
+        };
 
         let req_payload = encode_json(&ArchiveGetRequest {
             path: src_path.to_string(),
             compression,
         })?;
-        if let Err(err) = call_raw_inner(
+        call_raw_inner(
             &self.writer,
             &self.state,
             stream_id,
             Opcode::ArchiveGet,
             &req_payload,
+            self.rpc_timeout,
         )
-        .await
-        {
-            self.state
-                .archive_gets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&stream_id);
-            return Err(err);
-        }
+        .await?;
 
         while let Some(ev) = rx.recv().await {
             match ev {
@@ -816,6 +913,39 @@ impl AgentClient {
         Err(AgentError::Disconnected(
             "archive stream ended without OP_ARCHIVE_END".to_string(),
         ))
+    }
+}
+
+struct ArchiveGetGuard {
+    state: Arc<MultiplexState>,
+    stream_id: u64,
+}
+
+impl Drop for ArchiveGetGuard {
+    fn drop(&mut self) {
+        self.state
+            .archive_gets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.stream_id);
+    }
+}
+
+struct PendingRpcGuard {
+    state: Arc<MultiplexState>,
+    stream_id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingRpcGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state
+                .pending_rpcs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.stream_id);
+        }
     }
 }
 
@@ -849,21 +979,11 @@ async fn perform_hello_handshake(
         // Retry quickly (8ms -> 16ms -> 30ms) so SharedRam warm restores handshake immediately after `cont`.
         let attempt_wait = left.min(Duration::from_millis(retry_ms));
         retry_ms = (retry_ms * 2).min(30);
-        match tokio::time::timeout(
-            attempt_wait,
-            call_raw_inner(writer, state, stream_id, Opcode::Hello, &payload),
-        )
-        .await
+        match call_raw_inner(writer, state, stream_id, Opcode::Hello, &payload, attempt_wait).await
         {
-            Ok(Ok((_, resp_bytes))) => return Ok(decode_json(&resp_bytes)?),
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                state
-                    .pending_rpcs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&stream_id);
-            }
+            Ok((_, resp_bytes)) => return Ok(decode_json(&resp_bytes)?),
+            Err(AgentError::Timeout(_)) => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -874,6 +994,7 @@ async fn call_raw_inner(
     stream_id: u64,
     opcode: Opcode,
     payload: &[u8],
+    timeout: Duration,
 ) -> Result<(FrameHeader, Bytes), AgentError> {
     if state.closed.load(Ordering::Acquire) {
         return Err(AgentError::Disconnected("agent closed".to_string()));
@@ -886,19 +1007,29 @@ async fn call_raw_inner(
         }
         map.insert(stream_id, tx);
     }
+    let mut rpc_guard = PendingRpcGuard {
+        state: Arc::clone(state),
+        stream_id,
+        armed: true,
+    };
 
     let hdr = FrameHeader::request(opcode, stream_id, payload.len() as u32, 0);
-    if let Err(err) = send_raw_frame(writer, &hdr, payload).await {
-        state
-            .pending_rpcs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&stream_id);
-        return Err(err);
-    }
+    let res = tokio::time::timeout(timeout, async {
+        send_raw_frame(writer, &hdr, payload).await?;
+        rx.await
+            .map_err(|_| AgentError::Disconnected("RPC response channel dropped".to_string()))?
+    })
+    .await;
 
-    rx.await
-        .map_err(|_| AgentError::Disconnected("RPC response channel dropped".to_string()))?
+    match res {
+        Ok(reply) => {
+            rpc_guard.armed = false;
+            reply
+        }
+        Err(_) => Err(AgentError::Timeout(format!(
+            "agent RPC {opcode:?} (stream {stream_id}) timed out after {timeout:?}"
+        ))),
+    }
 }
 
 async fn send_raw_frame(
@@ -917,6 +1048,7 @@ async fn run_agent_reader<R: AsyncRead + Unpin>(
     writer: Arc<AsyncMutex<BoxAsyncWriter>>,
     state: Arc<MultiplexState>,
 ) {
+    let fs_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_FS_OPS));
     let disconnect_reason = loop {
         let (hdr, payload) = match read_frame_async(&mut reader).await {
             Ok(pair) => pair,
@@ -939,11 +1071,15 @@ async fn run_agent_reader<R: AsyncRead + Unpin>(
             "received agent frame"
         );
 
-        // 1. Bidirectional L3 `oskit-fs` request bridge (`0x20..=0x4F`).
+        // 1. Bidirectional L3 `oskit-fs` request bridge (`0x20..=0x4F`), bounded by `fs_semaphore`.
         if !hdr.is_response() && hdr.opcode.is_fs() {
+            let Ok(permit) = Arc::clone(&fs_semaphore).acquire_owned().await else {
+                break "fs concurrency semaphore closed".to_string();
+            };
             let fs_state = Arc::clone(&state);
             let fs_writer = Arc::clone(&writer);
             tokio::spawn(async move {
+                let _permit = permit;
                 let res = tokio::task::spawn_blocking(move || {
                     dispatch_fs_request(hdr, &payload, &fs_state.fs_servers)
                 })
@@ -1307,7 +1443,15 @@ fn handle_fs_op(
         Opcode::Read => {
             let req = ReadReq::decode(payload).map_err(|_| EINVAL)?;
             let srv = resolve_server(req.vol_id, servers)?;
-            srv.pread(req.fh, req.offset, req.size)
+            let clamped_size = req.size.min(MAX_FS_IO_LEN);
+            if req.size > MAX_FS_IO_LEN {
+                warn!(
+                    requested = req.size,
+                    clamped = clamped_size,
+                    "clamped oversized guest Opcode::Read request"
+                );
+            }
+            srv.pread(req.fh, req.offset, clamped_size)
                 .map_err(store_err_to_errno)
         }
         Opcode::Write => {
@@ -1343,9 +1487,16 @@ fn handle_fs_op(
             let req = CopyFileRangeReq::decode(payload).map_err(|_| EINVAL)?;
             let src_srv = resolve_server(req.src_vol_id, servers)?;
             let dst_srv = resolve_server(req.dst_vol_id, servers)?;
-            let len = u32::try_from(req.len).map_err(|_| EINVAL)?;
+            let clamped_len = req.len.min(u64::from(MAX_FS_IO_LEN)) as u32;
+            if req.len > u64::from(MAX_FS_IO_LEN) {
+                warn!(
+                    requested = req.len,
+                    clamped = clamped_len,
+                    "clamped oversized guest Opcode::CopyFileRange request"
+                );
+            }
             let buf = src_srv
-                .pread(req.src_fh, req.src_off, len)
+                .pread(req.src_fh, req.src_off, clamped_len)
                 .map_err(store_err_to_errno)?;
             let copied = dst_srv
                 .pwrite(req.dst_fh, req.dst_off, &buf)
@@ -1408,33 +1559,50 @@ fn handle_fs_op(
         }
         Opcode::BatchWriteClose => {
             let req = BatchWriteCloseReq::decode(payload).map_err(|_| EINVAL)?;
-            let Some(first) = req.items.first() else {
+            if req.items.is_empty() {
                 return Ok(BatchReleaseResp {
                     closed: 0,
                     first_errno: 0,
                 }
                 .encode()
                 .to_vec());
-            };
-            let srv = resolve_server(first.header.vol_id, servers)?;
-            let items: Vec<BatchWriteItem> = req
-                .items
-                .into_iter()
-                .map(|it| BatchWriteItem {
+            }
+            // Route each item to the `HostFsServer` matching its own `vol_id`, preserving order.
+            let mut grouped: Vec<(u32, Vec<BatchWriteItem>)> = Vec::new();
+            for it in req.items {
+                let vol_id = it.header.vol_id;
+                let item = BatchWriteItem {
                     fh: it.header.fh,
                     offset: it.header.offset,
                     data: it.data,
                     fsync: (it.header.flags & (WRITE_CLOSE_FSYNC | WRITE_CLOSE_DATASYNC)) != 0,
-                })
-                .collect();
-            let res = srv.batch_write_close(items).map_err(store_err_to_errno)?;
+                };
+                if let Some((_, list)) = grouped.iter_mut().find(|(vid, _)| *vid == vol_id) {
+                    list.push(item);
+                } else {
+                    grouped.push((vol_id, vec![item]));
+                }
+            }
             let mut closed = 0u16;
             let mut first_errno = 0i32;
-            for item in &res.results {
-                if item.ok {
-                    closed = closed.saturating_add(1);
-                } else if first_errno == 0 {
-                    first_errno = 5;
+            for (vol_id, items) in grouped {
+                match resolve_server(vol_id, servers)
+                    .and_then(|srv| srv.batch_write_close(items).map_err(store_err_to_errno))
+                {
+                    Ok(res) => {
+                        for item in &res.results {
+                            if item.ok {
+                                closed = closed.saturating_add(1);
+                            } else if first_errno == 0 {
+                                first_errno = 5;
+                            }
+                        }
+                    }
+                    Err(errno) => {
+                        if first_errno == 0 {
+                            first_errno = errno;
+                        }
+                    }
                 }
             }
             Ok(BatchReleaseResp {
@@ -1655,5 +1823,300 @@ fn normalize_io_errno(err: &std::io::Error) -> i32 {
         std::io::ErrorKind::AlreadyExists => 17,
         std::io::ErrorKind::InvalidInput => 22,
         _ => 5,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use oskit_proto::{BatchWriteCloseItem, BatchWriteCloseReq, CopyFileRangeReq, ReadReq};
+    use uuid::Uuid;
+
+    fn test_tmp_dir(name: &str) -> PathBuf {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-vmm-unit")
+            .join(format!("{name}-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create test tmp dir");
+        base
+    }
+
+    async fn mock_hello_once<R, W>(mut rd: R, mut wr: W) -> (R, W)
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let (hdr, _) = read_frame_async(&mut rd).await.unwrap();
+        assert_eq!(hdr.opcode, Opcode::Hello);
+        let resp = HelloResponse {
+            protocol_version: PROTOCOL_VERSION,
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            kernel_release: "6.12.0".to_string(),
+            cpu_cores: 2,
+            ram_bytes: 512 * 1024 * 1024,
+            agent_version: "test".to_string(),
+            capabilities: 0,
+            pid: 1,
+            hostname: Some("mock-guest".to_string()),
+        };
+        let payload = encode_json(&resp).unwrap();
+        let resp_hdr = FrameHeader::response(Opcode::Hello, hdr.stream_id, payload.len() as u32, 0);
+        write_frame_async(&mut wr, &resp_hdr, &payload).await.unwrap();
+        wr.flush().await.unwrap();
+        (rd, wr)
+    }
+
+    #[tokio::test]
+    async fn agent_rpc_timeout_and_credit_window_bounds_and_timeout() {
+        // 1. Frozen guest (completes OP_HELLO, then ignores OP_PING): host RPC must time out and clean pending_rpcs.
+        let (host_io, guest_io) = tokio::io::duplex(64 * 1024);
+        let (host_rd, host_wr) = tokio::io::split(host_io);
+        let (guest_rd, guest_wr) = tokio::io::split(guest_io);
+
+        let guest_task = tokio::spawn(async move {
+            let (_rd, _wr) = mock_hello_once(guest_rd, guest_wr).await;
+            // Keep channel open without answering further RPCs to simulate a frozen guest.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = AgentClient::from_io(host_rd, host_wr, HashMap::new(), Duration::from_secs(2))
+            .await
+            .unwrap()
+            .with_rpc_timeout(Duration::from_millis(80));
+
+        let err = client.ping().await.unwrap_err();
+        assert!(matches!(err, AgentError::Timeout(_)), "got {err:?}");
+        assert_eq!(client.state.pending_rpcs.lock().unwrap().len(), 0);
+
+        guest_task.abort();
+
+        // 2. CreditWindow must cap replenish at max_window and time out when exhausted.
+        let cw = CreditWindow::new(INPUT_WINDOW);
+        cw.replenish(INPUT_WINDOW * 10);
+        assert_eq!(cw.available_bytes(), INPUT_WINDOW);
+
+        let got = cw.acquire(INPUT_WINDOW, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(got, INPUT_WINDOW);
+        assert_eq!(cw.available_bytes(), 0);
+
+        let err = cw
+            .acquire(64, Duration::from_millis(40))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Timeout(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn agent_fs_read_and_copy_file_range_clamp_4gib_requests() {
+        let dir = test_tmp_dir("agent-clamp");
+        let src_path = dir.join("src.txt");
+        let dst_path = dir.join("dst.txt");
+        fs::write(&src_path, b"hello-clamped-world").unwrap();
+        fs::write(&dst_path, b"").unwrap();
+
+        let srv = Arc::new(HostFsServer::new(&dir, false).unwrap());
+        let (src_fh, _) = srv
+            .open(
+                "src.txt",
+                OpenFlags {
+                    read: true,
+                    write: false,
+                    create: false,
+                    create_new: false,
+                    truncate: false,
+                    append: false,
+                    no_follow: false,
+                    mode: 0o644,
+                },
+            )
+            .unwrap();
+        let (dst_fh, _) = srv
+            .open(
+                "dst.txt",
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: false,
+                    create_new: false,
+                    truncate: false,
+                    append: false,
+                    no_follow: false,
+                    mode: 0o644,
+                },
+            )
+            .unwrap();
+
+        let mut servers = HashMap::new();
+        servers.insert(1u32, Arc::clone(&srv));
+        let servers_lock = RwLock::new(servers);
+
+        // 1. 4 GiB Opcode::Read request must be clamped and succeed without OOM.
+        let read_req = ReadReq {
+            vol_id: 1,
+            fh: src_fh,
+            offset: 0,
+            size: u32::MAX,
+        };
+        let data = handle_fs_op(Opcode::Read, &read_req.encode(), &servers_lock)
+            .expect("clamped read succeeds");
+        assert_eq!(data, b"hello-clamped-world");
+
+        // 2. 4 GiB+ Opcode::CopyFileRange request must be clamped and succeed without OOM.
+        let copy_req = CopyFileRangeReq {
+            src_vol_id: 1,
+            src_fh,
+            src_off: 0,
+            dst_vol_id: 1,
+            dst_fh,
+            dst_off: 0,
+            len: u64::from(u32::MAX),
+            flags: 0,
+            src_rel_path: "src.txt".to_string(),
+            dst_rel_path: "dst.txt".to_string(),
+        };
+        let copy_payload = copy_req.encode().unwrap();
+        let copy_resp_bytes =
+            handle_fs_op(Opcode::CopyFileRange, &copy_payload, &servers_lock)
+                .expect("clamped copy_file_range succeeds");
+        let copy_resp = CopyFileRangeResp::decode(&copy_resp_bytes).unwrap();
+        assert_eq!(copy_resp.copied, b"hello-clamped-world".len() as u64);
+        assert_eq!(fs::read(&dst_path).unwrap(), b"hello-clamped-world");
+
+        let _ = srv.release(src_fh);
+        let _ = srv.release(dst_fh);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_fs_batch_write_close_routes_items_per_vol_id() {
+        let dir = test_tmp_dir("agent-batch-vol");
+        let v1_dir = dir.join("vol1");
+        let v2_dir = dir.join("vol2");
+        fs::create_dir_all(&v1_dir).unwrap();
+        fs::create_dir_all(&v2_dir).unwrap();
+
+        let srv1 = Arc::new(HostFsServer::new(&v1_dir, false).unwrap());
+        let srv2 = Arc::new(HostFsServer::new(&v2_dir, false).unwrap());
+
+        let write_flags = OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            create_new: false,
+            truncate: true,
+            append: false,
+            no_follow: false,
+            mode: 0o644,
+        };
+        let (fh1, _) = srv1.open("file1.txt", write_flags).unwrap();
+        let (fh2, _) = srv2.open("file2.txt", write_flags).unwrap();
+
+        let mut servers = HashMap::new();
+        servers.insert(10u32, Arc::clone(&srv1));
+        servers.insert(20u32, Arc::clone(&srv2));
+        let servers_lock = RwLock::new(servers);
+
+        let batch = BatchWriteCloseReq {
+            items: vec![
+                BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id: 10,
+                        fh: fh1,
+                        offset: 0,
+                        flags: WRITE_CLOSE_HAS_DATA,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    },
+                    data: b"payload-for-vol-10".to_vec(),
+                },
+                BatchWriteCloseItem {
+                    header: WriteCloseHeader {
+                        vol_id: 20,
+                        fh: fh2,
+                        offset: 0,
+                        flags: WRITE_CLOSE_HAS_DATA,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                    },
+                    data: b"payload-for-vol-20".to_vec(),
+                },
+            ],
+        };
+        let encoded = batch.encode().unwrap();
+        let resp_bytes = handle_fs_op(Opcode::BatchWriteClose, &encoded, &servers_lock)
+            .expect("multi-vol BatchWriteClose succeeds");
+        let resp = BatchReleaseResp::decode(&resp_bytes).unwrap();
+        assert_eq!(resp.closed, 2);
+        assert_eq!(resp.first_errno, 0);
+        assert_eq!(fs::read(v1_dir.join("file1.txt")).unwrap(), b"payload-for-vol-10");
+        assert_eq!(fs::read(v2_dir.join("file2.txt")).unwrap(), b"payload-for-vol-20");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct FailingWriter;
+
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated disk full",
+            )))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_get_archive_cleans_stream_id_on_writer_failure() {
+        let (host_io, guest_io) = tokio::io::duplex(64 * 1024);
+        let (host_rd, host_wr) = tokio::io::split(host_io);
+        let (guest_rd, guest_wr) = tokio::io::split(guest_io);
+
+        let guest_task = tokio::spawn(async move {
+            let (mut rd, mut wr) = mock_hello_once(guest_rd, guest_wr).await;
+            let (hdr, _) = read_frame_async(&mut rd).await.unwrap();
+            assert_eq!(hdr.opcode, Opcode::ArchiveGet);
+            let ok_hdr = FrameHeader::response(Opcode::ArchiveGet, hdr.stream_id, 0, 0);
+            write_frame_async(&mut wr, &ok_hdr, &[]).await.unwrap();
+            let chunk_hdr = FrameHeader::request(Opcode::ArchiveChunk, hdr.stream_id, 5, 0);
+            write_frame_async(&mut wr, &chunk_hdr, b"hello")
+                .await
+                .unwrap();
+            wr.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let client = AgentClient::from_io(host_rd, host_wr, HashMap::new(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let err = client
+            .get_archive_with_compression("/etc", ArchiveCompression::None, FailingWriter)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Io(_)), "got {err:?}");
+        assert_eq!(
+            client.state.archive_gets.lock().unwrap().len(),
+            0,
+            "archive_gets entry must be removed on writer failure"
+        );
+
+        guest_task.abort();
     }
 }

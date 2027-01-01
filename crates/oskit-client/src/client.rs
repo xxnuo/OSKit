@@ -271,6 +271,37 @@ impl OskitClient {
         self.post_empty(&path).await
     }
 
+    /// `POST /containers/{id}/rename` — rename a container/VM.
+    pub async fn rename_container(&self, id: &str, new_name: &str) -> Result<()> {
+        let url = build_url(
+            &self.vpath(&format!("/containers/{}/rename", percent_encode(id))),
+            &[("name", new_name.to_string())],
+        );
+        self.post_empty(&url).await
+    }
+
+    /// `GET /containers/{id}/stats?stream=false&one-shot=true` — fetch a single stats snapshot.
+    pub async fn container_stats(&self, id: &str) -> Result<ContainerStats> {
+        let url = build_url(
+            &self.vpath(&format!("/containers/{}/stats", percent_encode(id))),
+            &[
+                ("stream", "false".to_string()),
+                ("one-shot", "true".to_string()),
+            ],
+        );
+        self.get_json(&url).await
+    }
+
+    /// `GET /containers/{id}/stats?stream=true` — stream live NDJSON resource stats.
+    pub async fn container_stats_stream(&self, id: &str) -> Result<NdjsonStream<ContainerStats>> {
+        let url = build_url(
+            &self.vpath(&format!("/containers/{}/stats", percent_encode(id))),
+            &[("stream", "true".to_string())],
+        );
+        let resp = self.send_expect_ok("GET", &url, &[], None).await?;
+        Ok(NdjsonStream::new(resp.body))
+    }
+
     /// `POST /containers/{id}/wait` — block until container/VM exits and return exit code.
     pub async fn wait_container(&self, id: &str) -> Result<ContainerWaitResponse> {
         let path = self.vpath(&format!("/containers/{}/wait", percent_encode(id)));
@@ -326,6 +357,23 @@ impl OskitClient {
         stderr: bool,
         tail: Option<&str>,
     ) -> Result<LogStream> {
+        self.container_logs_with_opts(id, follow, stdout, stderr, tail, None, None, false)
+            .await
+    }
+
+    /// `GET /containers/{id}/logs` with `since`, `until`, and `timestamps` query options.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn container_logs_with_opts(
+        &self,
+        id: &str,
+        follow: bool,
+        stdout: bool,
+        stderr: bool,
+        tail: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+        timestamps: bool,
+    ) -> Result<LogStream> {
         let mut params = vec![
             ("follow", follow.to_string()),
             ("stdout", stdout.to_string()),
@@ -333,6 +381,15 @@ impl OskitClient {
         ];
         if let Some(t) = tail {
             params.push(("tail", t.to_string()));
+        }
+        if let Some(s) = since {
+            params.push(("since", s.to_string()));
+        }
+        if let Some(u) = until {
+            params.push(("until", u.to_string()));
+        }
+        if timestamps {
+            params.push(("timestamps", "true".to_string()));
         }
         let url = build_url(
             &self.vpath(&format!("/containers/{}/logs", percent_encode(id))),
@@ -671,7 +728,22 @@ impl OskitClient {
 
     /// `GET /images/json` — list cached local images.
     pub async fn list_images(&self, all: bool) -> Result<Vec<ImageSummary>> {
-        let url = build_url(&self.vpath("/images/json"), &[("all", all.to_string())]);
+        self.list_images_filtered(all, None).await
+    }
+
+    /// `GET /images/json` — list cached local images with optional Docker JSON `filters`.
+    pub async fn list_images_filtered(
+        &self,
+        all: bool,
+        filters: Option<&HashMap<String, Vec<String>>>,
+    ) -> Result<Vec<ImageSummary>> {
+        let mut params = vec![("all", all.to_string())];
+        if let Some(f) = filters
+            && !f.is_empty()
+        {
+            params.push(("filters", serde_json::to_string(f)?));
+        }
+        let url = build_url(&self.vpath("/images/json"), &params);
         self.get_json(&url).await
     }
 
@@ -853,7 +925,22 @@ impl OskitClient {
 
     /// `GET /volumes` — list volumes.
     pub async fn list_volumes(&self) -> Result<VolumeListResponse> {
-        self.get_json(&self.vpath("/volumes")).await
+        self.list_volumes_filtered(None).await
+    }
+
+    /// `GET /volumes` — list volumes matching optional Docker JSON `filters`.
+    pub async fn list_volumes_filtered(
+        &self,
+        filters: Option<&HashMap<String, Vec<String>>>,
+    ) -> Result<VolumeListResponse> {
+        let mut params = Vec::new();
+        if let Some(f) = filters
+            && !f.is_empty()
+        {
+            params.push(("filters", serde_json::to_string(f)?));
+        }
+        let url = build_url(&self.vpath("/volumes"), &params);
+        self.get_json(&url).await
     }
 
     /// `GET /volumes/{name}` — inspect a volume.
@@ -873,7 +960,22 @@ impl OskitClient {
 
     /// `POST /volumes/prune` — remove unused volumes.
     pub async fn prune_volumes(&self) -> Result<VolumePruneResponse> {
-        self.post_empty_json(&self.vpath("/volumes/prune")).await
+        self.prune_volumes_filtered(None).await
+    }
+
+    /// `POST /volumes/prune` — remove unused volumes matching optional Docker JSON `filters`.
+    pub async fn prune_volumes_filtered(
+        &self,
+        filters: Option<&HashMap<String, Vec<String>>>,
+    ) -> Result<VolumePruneResponse> {
+        let mut params = Vec::new();
+        if let Some(f) = filters
+            && !f.is_empty()
+        {
+            params.push(("filters", serde_json::to_string(f)?));
+        }
+        let url = build_url(&self.vpath("/volumes/prune"), &params);
+        self.post_empty_json(&url).await
     }
 
     // -----------------------------------------------------------------------

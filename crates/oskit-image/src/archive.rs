@@ -31,6 +31,7 @@ const ANN_OCI_REF_NAME: &str = "org.opencontainers.image.ref.name";
 const ANN_CONTAINERD_IMAGE_NAME: &str = "io.containerd.image.name";
 const ANN_OSKIT_TAGS_JSON: &str = "io.oskit.image.tags";
 const MAX_META_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_OCI_INDEX_DEPTH: usize = 16;
 
 /// Summary returned by [`export_image_tar`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,29 +621,40 @@ fn import_uncompressed_tar<R: Read>(db: &ImageDb, reader: R) -> Result<ArchiveIm
         // Phase 1: Validate all referenced manifests and blobs before mutating `db`.
         let mut to_import: Vec<(String, OciImageManifest, Vec<u8>, Vec<u8>, Vec<String>)> =
             Vec::new();
+        let mut active_indexes: BTreeSet<String> = BTreeSet::new();
         collect_oci_index_manifests(
             db,
             &index,
             &staged_blobs_dir,
             &tags_by_manifest_hex,
             &tags_by_config_hex,
+            0,
+            &mut active_indexes,
             &mut to_import,
         )?;
 
         // Phase 2: Move verified staged blobs atomically into `db.blobs_dir()`.
-        commit_staged_blobs(db, &staged_blobs_dir)?;
+        let newly_committed_blobs = commit_staged_blobs(db, &staged_blobs_dir)?;
 
-        // Phase 3: Materialize images and commit metadata into `db`.
+        // Phase 3: Materialize images and commit metadata into `db`, rolling back on failure.
         let mut report = ArchiveImportReport::default();
+        let mut committed_ids: Vec<String> = Vec::new();
         for (image_id, manifest, manifest_bytes, config_bytes, raw_tags) in to_import {
-            let rec = materialize_imported_manifest(
+            let rec = match materialize_imported_manifest(
                 db,
-                image_id,
+                image_id.clone(),
                 manifest,
                 &manifest_bytes,
                 &config_bytes,
                 &raw_tags,
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    rollback_failed_import(db, &committed_ids, &image_id, &newly_committed_blobs);
+                    return Err(err);
+                }
+            };
+            committed_ids.push(rec.id.clone());
             if rec.tags.is_empty() {
                 report.loaded_images.push(rec.id.clone());
             } else {
@@ -672,8 +684,15 @@ fn collect_oci_index_manifests(
     staged_blobs_dir: &Path,
     tags_by_manifest_hex: &BTreeMap<String, Vec<String>>,
     tags_by_config_hex: &BTreeMap<String, Vec<String>>,
+    depth: usize,
+    active_indexes: &mut BTreeSet<String>,
     out: &mut Vec<(String, OciImageManifest, Vec<u8>, Vec<u8>, Vec<String>)>,
 ) -> Result<()> {
+    if depth > MAX_OCI_INDEX_DEPTH {
+        return Err(ImageError::InvalidManifest(format!(
+            "nested OCI image index exceeds maximum depth ({MAX_OCI_INDEX_DEPTH})"
+        )));
+    }
     for desc in &index.manifests {
         let mf_hex = digest_hex(&desc.digest)?;
         let mf_bytes = read_staged_or_db_blob(db, staged_blobs_dir, &desc.digest)?;
@@ -687,14 +706,29 @@ fn collect_oci_index_manifests(
 
         match ManifestDocument::parse(&mf_bytes, Some(&desc.media_type))? {
             ManifestDocument::Index(nested) => {
-                collect_oci_index_manifests(
+                if depth >= MAX_OCI_INDEX_DEPTH {
+                    return Err(ImageError::InvalidManifest(format!(
+                        "nested OCI image index exceeds maximum depth ({MAX_OCI_INDEX_DEPTH})"
+                    )));
+                }
+                if !active_indexes.insert(desc.digest.clone()) {
+                    return Err(ImageError::InvalidManifest(format!(
+                        "cycle detected in nested OCI image index at {}",
+                        desc.digest
+                    )));
+                }
+                let res = collect_oci_index_manifests(
                     db,
                     &nested,
                     staged_blobs_dir,
                     tags_by_manifest_hex,
                     tags_by_config_hex,
+                    depth + 1,
+                    active_indexes,
                     out,
-                )?;
+                );
+                active_indexes.remove(&desc.digest);
+                res?;
             }
             ManifestDocument::Manifest(manifest) => {
                 let cfg_bytes =
@@ -807,12 +841,26 @@ fn import_legacy_docker_entries(
         prepared.push((mf_digest, manifest, mf_bytes, cfg_bytes, tags));
     }
 
-    commit_staged_blobs(db, staged_blobs_dir)?;
+    let newly_committed_blobs = commit_staged_blobs(db, staged_blobs_dir)?;
 
     let mut report = ArchiveImportReport::default();
+    let mut committed_ids: Vec<String> = Vec::new();
     for (image_id, manifest, mf_bytes, cfg_bytes, tags) in prepared {
-        let rec =
-            materialize_imported_manifest(db, image_id, manifest, &mf_bytes, &cfg_bytes, &tags)?;
+        let rec = match materialize_imported_manifest(
+            db,
+            image_id.clone(),
+            manifest,
+            &mf_bytes,
+            &cfg_bytes,
+            &tags,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                rollback_failed_import(db, &committed_ids, &image_id, &newly_committed_blobs);
+                return Err(err);
+            }
+        };
+        committed_ids.push(rec.id.clone());
         if rec.tags.is_empty() {
             report.loaded_images.push(rec.id.clone());
         } else {
@@ -1033,21 +1081,47 @@ fn stage_blob_copy(staged_blobs_dir: &Path, digest: &str, src: &Path) -> Result<
     Ok(())
 }
 
-fn commit_staged_blobs(db: &ImageDb, staged_blobs_dir: &Path) -> Result<()> {
+fn commit_staged_blobs(db: &ImageDb, staged_blobs_dir: &Path) -> Result<Vec<String>> {
+    let mut newly_committed = Vec::new();
     if !staged_blobs_dir.is_dir() {
-        return Ok(());
+        return Ok(newly_committed);
     }
     fs::create_dir_all(db.blobs_dir())?;
     for entry in fs::read_dir(staged_blobs_dir)? {
         let entry = entry?;
-        let dst = db.blobs_dir().join(entry.file_name());
+        let fname = entry.file_name();
+        let dst = db.blobs_dir().join(&fname);
         if dst.exists() {
             let _ = fs::remove_file(entry.path());
         } else {
-            fs::rename(entry.path(), dst)?;
+            fs::rename(entry.path(), &dst)?;
+            newly_committed.push(format!("sha256:{}", fname.to_string_lossy()));
         }
     }
-    Ok(())
+    Ok(newly_committed)
+}
+
+fn rollback_failed_import(
+    db: &ImageDb,
+    committed_ids: &[String],
+    failed_image_id: &str,
+    newly_committed_blobs: &[String],
+) {
+    for id in committed_ids {
+        let _ = db.remove(id, true);
+    }
+    if db.inspect(failed_image_id).is_err()
+        && let Ok(img_dir) = db.image_dir(failed_image_id)
+    {
+        remove_dir_writable(&img_dir);
+    }
+    for digest in newly_committed_blobs {
+        if !db.is_blob_referenced(digest)
+            && let Ok(path) = db.blob_path(digest)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn sniff_layer_media_type(path: &Path) -> Result<String> {
@@ -1077,5 +1151,181 @@ fn read_bounded_bytes<R: Read>(reader: &mut R, max_bytes: u64) -> Result<Vec<u8>
 fn push_unique(vec: &mut Vec<String>, item: String) {
     if !vec.contains(&item) {
         vec.push(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_nested_index_tar(levels: usize) -> Vec<u8> {
+        let mut tar_buf = Vec::new();
+        let mut tar = TarBuilder::new(&mut tar_buf);
+
+        // Leaf is an empty index; wrap `levels` times.
+        let mut cur_bytes = serde_json::to_vec(&OciImageIndex::new(Vec::new())).unwrap();
+        let mut cur_digest = sha256_digest(&cur_bytes);
+        append_bytes_entry(
+            &mut tar,
+            &format!("blobs/sha256/{}", digest_hex(&cur_digest).unwrap()),
+            &cur_bytes,
+        )
+        .unwrap();
+
+        for _ in 0..levels {
+            let idx = OciImageIndex::new(vec![OciDescriptor {
+                media_type: MEDIA_TYPE_OCI_INDEX.to_string(),
+                digest: cur_digest.clone(),
+                size: cur_bytes.len() as u64,
+                annotations: None,
+                platform: None,
+            }]);
+            cur_bytes = serde_json::to_vec(&idx).unwrap();
+            cur_digest = sha256_digest(&cur_bytes);
+            append_bytes_entry(
+                &mut tar,
+                &format!("blobs/sha256/{}", digest_hex(&cur_digest).unwrap()),
+                &cur_bytes,
+            )
+            .unwrap();
+        }
+
+        append_bytes_entry(&mut tar, "index.json", &cur_bytes).unwrap();
+        tar.finish().unwrap();
+        drop(tar);
+        tar_buf
+    }
+
+    #[test]
+    fn nested_oci_index_exceeding_max_depth_is_rejected() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join(".tmp")
+            .join("scratch")
+            .join(format!("archive-depth-{}", uuid::Uuid::new_v4()));
+        let db = ImageDb::open(&root).unwrap();
+        let tar_bytes = build_nested_index_tar(MAX_OCI_INDEX_DEPTH + 2);
+        let err = import_image_tar(&db, &tar_bytes[..]).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum depth"),
+            "expected max depth error, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nested_oci_index_cycle_detection_rejects_cycles() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join(".tmp")
+            .join("scratch")
+            .join(format!("archive-cycle-{}", uuid::Uuid::new_v4()));
+        let db = ImageDb::open(&root).unwrap();
+
+        // Directly unit-test cycle detection on `collect_oci_index_manifests` with an
+        // index digest already present in `active_indexes`.
+        let leaf_idx = OciImageIndex::new(Vec::new());
+        let leaf_bytes = serde_json::to_vec(&leaf_idx).unwrap();
+        let leaf_digest = sha256_digest(&leaf_bytes);
+        let staged = root.join("tmp").join("cycle-blobs");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join(digest_hex(&leaf_digest).unwrap()), &leaf_bytes).unwrap();
+
+        let parent = OciImageIndex::new(vec![OciDescriptor {
+            media_type: MEDIA_TYPE_OCI_INDEX.to_string(),
+            digest: leaf_digest.clone(),
+            size: leaf_bytes.len() as u64,
+            annotations: None,
+            platform: None,
+        }]);
+        let mut active = BTreeSet::new();
+        active.insert(leaf_digest.clone());
+        let mut out = Vec::new();
+        let err = collect_oci_index_manifests(
+            &db,
+            &parent,
+            &staged,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            0,
+            &mut active,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cycle detected"),
+            "expected cycle detection error, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase3_failure_rolls_back_newly_committed_blobs_and_image_dir() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join(".tmp")
+            .join("scratch")
+            .join(format!("archive-rollback-{}", uuid::Uuid::new_v4()));
+        let db = ImageDb::open(&root).unwrap();
+
+        // Build an OCI archive whose manifest has an unsupported config media type so Phase 1
+        // & Phase 2 succeed, then Phase 3 fails during `materialize_imported_manifest`.
+        let cfg_bytes = b"{}".to_vec();
+        let cfg_digest = sha256_digest(&cfg_bytes);
+        let mf = OciImageManifest {
+            schema_version: 2,
+            media_type: Some(MEDIA_TYPE_OCI_MANIFEST.to_string()),
+            config: OciDescriptor {
+                media_type: "application/vnd.unknown.unsupported+json".to_string(),
+                digest: cfg_digest.clone(),
+                size: cfg_bytes.len() as u64,
+                annotations: None,
+                platform: None,
+            },
+            layers: Vec::new(),
+            annotations: None,
+        };
+        let mf_bytes = serde_json::to_vec(&mf).unwrap();
+        let mf_digest = sha256_digest(&mf_bytes);
+        let idx = OciImageIndex::new(vec![OciDescriptor {
+            media_type: MEDIA_TYPE_OCI_MANIFEST.to_string(),
+            digest: mf_digest.clone(),
+            size: mf_bytes.len() as u64,
+            annotations: None,
+            platform: None,
+        }]);
+        let idx_bytes = serde_json::to_vec(&idx).unwrap();
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut tar = TarBuilder::new(&mut tar_buf);
+            append_bytes_entry(
+                &mut tar,
+                &format!("blobs/sha256/{}", digest_hex(&cfg_digest).unwrap()),
+                &cfg_bytes,
+            )
+            .unwrap();
+            append_bytes_entry(
+                &mut tar,
+                &format!("blobs/sha256/{}", digest_hex(&mf_digest).unwrap()),
+                &mf_bytes,
+            )
+            .unwrap();
+            append_bytes_entry(&mut tar, "index.json", &idx_bytes).unwrap();
+            tar.finish().unwrap();
+        }
+
+        let err = import_image_tar(&db, &tar_buf[..]).unwrap_err();
+        assert!(matches!(err, ImageError::UnsupportedMediaType(_)));
+        assert!(!db.has_blob(&cfg_digest), "newly committed config blob must be rolled back");
+        assert!(!db.has_blob(&mf_digest), "newly committed manifest blob must be rolled back");
+        assert!(
+            !db.image_dir(&mf_digest).unwrap().exists(),
+            "partial image dir must be cleaned up on Phase 3 failure"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

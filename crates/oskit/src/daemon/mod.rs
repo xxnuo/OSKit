@@ -3,6 +3,7 @@
 pub mod builder;
 pub mod engine;
 pub mod engine_resources;
+pub mod filters;
 pub mod http;
 pub mod logs;
 pub mod statedb;
@@ -61,6 +62,35 @@ pub struct RunningDaemon {
     pub tcp_local_addr: Option<SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    conn_tasks: Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn track_conn_task(
+    conn_tasks: &Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
+    io: BoxIo,
+    handler: Arc<EngineHttpHandler>,
+    mut rx: watch::Receiver<bool>,
+) {
+    let mut set = conn_tasks.lock().await;
+    // Reap already-finished connection handles so long-running daemons never accumulate tasks.
+    while set.try_join_next().is_some() {}
+    set.spawn(async move {
+        tokio::select! {
+            _ = serve_connection(io, handler) => {}
+            _ = wait_for_shutdown(&mut rx) => {}
+        }
+    });
 }
 
 impl RunningDaemon {
@@ -72,6 +102,7 @@ impl RunningDaemon {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
+        let conn_tasks = Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new()));
         let mut primary_endpoint: Option<String> = None;
         let mut tcp_local_addr: Option<SocketAddr> = None;
 
@@ -91,11 +122,12 @@ impl RunningDaemon {
             let eng = Arc::clone(&http_handler);
             let mut rx = shutdown_rx.clone();
             let sp = sock_path.clone();
+            let ct = Arc::clone(&conn_tasks);
             tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() {
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
                                 break;
                             }
                         }
@@ -103,10 +135,8 @@ impl RunningDaemon {
                             match res {
                                 Ok((stream, _)) => {
                                     let handler = Arc::clone(&eng);
-                                    tokio::spawn(async move {
-                                        let io: BoxIo = Box::new(stream);
-                                        serve_connection(io, handler).await;
-                                    });
+                                    let io: BoxIo = Box::new(stream);
+                                    track_conn_task(&ct, io, handler, rx.clone()).await;
                                 }
                                 Err(e) => {
                                     warn!(error = %e, "Unix socket accept error");
@@ -131,6 +161,7 @@ impl RunningDaemon {
 
             let eng = Arc::clone(&http_handler);
             let mut rx = shutdown_rx.clone();
+            let ct = Arc::clone(&conn_tasks);
             tasks.push(tokio::spawn(async move {
                 loop {
                     let server = match ServerOptions::new()
@@ -145,8 +176,8 @@ impl RunningDaemon {
                     };
                     first = false;
                     tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() {
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
                                 break;
                             }
                         }
@@ -154,10 +185,8 @@ impl RunningDaemon {
                             match res {
                                 Ok(()) => {
                                     let handler = Arc::clone(&eng);
-                                    tokio::spawn(async move {
-                                        let io: BoxIo = Box::new(server);
-                                        serve_connection(io, handler).await;
-                                    });
+                                    let io: BoxIo = Box::new(server);
+                                    track_conn_task(&ct, io, handler, rx.clone()).await;
                                 }
                                 Err(e) => {
                                     warn!(error = %e, "named pipe connect error");
@@ -184,11 +213,12 @@ impl RunningDaemon {
 
             let eng = Arc::clone(&http_handler);
             let mut rx = shutdown_rx.clone();
+            let ct = Arc::clone(&conn_tasks);
             tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() {
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
                                 break;
                             }
                         }
@@ -197,10 +227,8 @@ impl RunningDaemon {
                                 Ok((stream, _)) => {
                                     let _ = stream.set_nodelay(true);
                                     let handler = Arc::clone(&eng);
-                                    tokio::spawn(async move {
-                                        let io: BoxIo = Box::new(stream);
-                                        serve_connection(io, handler).await;
-                                    });
+                                    let io: BoxIo = Box::new(stream);
+                                    track_conn_task(&ct, io, handler, rx.clone()).await;
                                 }
                                 Err(e) => {
                                     warn!(error = %e, "TCP accept error");
@@ -225,6 +253,7 @@ impl RunningDaemon {
             tcp_local_addr,
             shutdown_tx,
             tasks,
+            conn_tasks,
         })
     }
 
@@ -232,11 +261,21 @@ impl RunningDaemon {
         self.shutdown_tx.clone()
     }
 
-    /// Gracefully stops listeners, shuts down running VMs and virtual networks, and cleans PID files.
+    /// Gracefully stops listeners, drains in-flight connections, shuts down running VMs
+    /// and virtual networks, and cleans PID files.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         for task in self.tasks {
             let _ = task.await;
+        }
+        {
+            let mut set = self.conn_tasks.lock().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while set.join_next().await.is_some() {}
+            })
+            .await;
+            set.abort_all();
+            while set.join_next().await.is_some() {}
         }
         self.engine.shutdown_all().await;
         let _ = fs::remove_file(self.engine.paths.pid_file());

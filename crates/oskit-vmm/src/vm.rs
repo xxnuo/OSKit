@@ -19,7 +19,8 @@ use tracing::{debug, info, warn};
 use crate::agent_client::AgentClient;
 use crate::args::{
     AgentSerialEndpoint, AgentTransportKind, BootConfig, ColdDiskBus, MemoryBackendMode, NicModel,
-    QemuCommandBuilder, QmpEndpoint, SerialConsole, StorageLayout, VncConfig,
+    PREATTACHED_SLOT_COUNT, QemuCommandBuilder, QmpEndpoint, SerialConsole, StorageLayout,
+    VncConfig,
 };
 use crate::binary::{HostCapabilitiesReport, QemuRuntimePaths, probe_host_capabilities};
 use crate::error::{VmmError, VmmResult};
@@ -28,12 +29,15 @@ use crate::platform::{
 };
 use crate::qmp::QmpClient;
 use crate::snapshot::{
-    AttachedVolumeSpec, RestoreSnapshotRequest, RestoreTimings, SnapshotKey, SnapshotManager,
-    SnapshotMetadata, WarmupSnapshotRequest, allocate_agent_serial_endpoint,
-    allocate_qmp_endpoint, cleanup_short_instance_sockets, connect_agent_with_child_check,
-    connect_qmp_with_child_check, format_failure_logs, generate_entropy_seed, now_unix_nanos,
-    ensure_arm64_pflash_code, resolve_effective_agent_channel, spawn_qemu_process,
-    stage_writable_uefi_vars, stage_writable_vmapple_aux,
+    AttachedVolumeSpec, DummyNetStreamGuard, ProcessJobGuard, RestoreFailure,
+    RestoreSnapshotRequest, RestoreTimings, SNAPSHOT_FORMAT_VERSION, SnapshotKey, SnapshotManager,
+    SnapshotMetadata, UEFI_VARS_FILENAME, VZSTATE_BIN_FILENAME, WarmupSnapshotRequest,
+    allocate_agent_serial_endpoint, allocate_qmp_endpoint, atomic_replace_snapshot_dir,
+    cleanup_short_instance_sockets, compute_file_sha256, connect_agent_with_child_check,
+    connect_qmp_with_child_check, ensure_arm64_pflash_code, format_failure_logs,
+    generate_entropy_seed, now_unix_nanos, resolve_effective_agent_channel, spawn_qemu_process,
+    stage_writable_uefi_vars, stage_writable_vmapple_aux, sync_dir_best_effort, sync_file_data,
+    write_synced_metadata,
 };
 use crate::vz_macos::{AppleVzConfig, AppleVzMacDriver, VmmBackendKind};
 
@@ -621,32 +625,61 @@ impl VmManager {
                     GuestPlatform::MacosAmd64 | GuestPlatform::MacosArm64
                 ) && v.attachment.readonly)
         });
-        if spec.vnc.is_some() || has_vhost_fs || non_virtio_override || non_linux_vol_needs_cold {
+        let tier2_vols_exceed_slots = is_tier2 && spec.volumes.len() >= PREATTACHED_SLOT_COUNT - 1;
+        if spec.vnc.is_some()
+            || has_vhost_fs
+            || non_virtio_override
+            || non_linux_vol_needs_cold
+            || tier2_vols_exceed_slots
+        {
             info!(
                 vm_id = %spec.vm_id,
                 vnc = spec.vnc.is_some(),
                 vhost_user_fs = has_vhost_fs,
                 non_virtio_override,
                 non_linux_vol_needs_cold,
+                tier2_vols_exceed_slots,
                 "cold-only device topology requested; booting cold to preserve headless SharedRam snapshot"
             );
             return self.boot_cold_with_kind(spec, BootKind::Cold).await;
         }
 
         let key = self.snapshot_key_for(&spec)?;
-        if self.snapshots.inspect_snapshot(&key)?.is_none() {
+        let snapshot_ready = match self.snapshots.inspect_snapshot(&key) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) => {
+                warn!(
+                    vm_id = %spec.vm_id,
+                    image = %spec.image_id,
+                    error = %err,
+                    "warm snapshot failed integrity validation; removing corrupted snapshot"
+                );
+                let _ = self.snapshots.remove_snapshot(&key);
+                false
+            }
+        };
+        if !snapshot_ready {
             if spec.auto_warmup_on_miss {
                 info!(
                     vm_id = %spec.vm_id,
                     image = %spec.image_id,
-                    "no warm snapshot found; auto_warmup_on_miss=true, capturing snapshot first"
+                    "no valid warm snapshot found; auto_warmup_on_miss=true, capturing snapshot first"
                 );
-                let _ = self.warmup(spec.clone()).await?;
+                if let Err(err) = self.warmup(spec.clone()).await {
+                    warn!(
+                        vm_id = %spec.vm_id,
+                        image = %spec.image_id,
+                        error = %err,
+                        "auto_warmup_on_miss failed; seamlessly falling back to cold boot"
+                    );
+                    return self.boot_cold_with_kind(spec, BootKind::ColdFallback).await;
+                }
             } else {
                 debug!(
                     vm_id = %spec.vm_id,
                     image = %spec.image_id,
-                    "no warm snapshot found; seamlessly falling back to cold boot"
+                    "no valid warm snapshot found; seamlessly falling back to cold boot"
                 );
                 return self.boot_cold_with_kind(spec, BootKind::ColdFallback).await;
             }
@@ -696,7 +729,10 @@ impl VmManager {
                     mount: None,
                 },
             );
-            append_tier2_translator_bind(&mut restore_binds, &translator_dir)?;
+            if let Err(err) = append_tier2_translator_bind(&mut restore_binds, &translator_dir) {
+                cleanup_instance_files(&instance_dir, spec.ephemeral, Some(&cross_disk));
+                return Err(err);
+            }
 
             tier2_rootfs_spec = Some(Tier2RootfsSpec {
                 guest_arch: spec.guest.arch().qemu_suffix().to_string(),
@@ -722,11 +758,11 @@ impl VmManager {
         let guest_binds = guest_bind_mounts(&restore_binds);
 
         let t0 = Instant::now();
-        let bundle = match self
+        let mut bundle = match self
             .snapshots
-            .restore_from_snapshot(RestoreSnapshotRequest {
+            .restore_from_snapshot_detailed(RestoreSnapshotRequest {
                 vm_id: spec.vm_id.clone(),
-                key,
+                key: key.clone(),
                 plan: plan.clone(),
                 qemu_bin,
                 share_dir: self.runtime.share_dir.clone(),
@@ -756,26 +792,57 @@ impl VmManager {
             .await
         {
             Ok(b) => b,
-            Err(err) => {
-                if let Some(ref cross) = tier2_cross_root
-                    && spec.ephemeral
-                {
-                    let _ = RootDiskManager::cleanup_instance_disk(cross);
+            Err(RestoreFailure::Tier2NotReady { warnings }) => {
+                cleanup_instance_files(&instance_dir, spec.ephemeral, tier2_cross_root.as_ref());
+                if spec.tier_policy == TierPolicy::Auto {
+                    warn!(
+                        vm_id = %spec.vm_id,
+                        guest = %spec.guest,
+                        warnings = ?warnings,
+                        "Tier 2 warm restore reported tier2_ready=false under Auto policy; falling back to Tier 3 full-system boot"
+                    );
+                    let mut tier3_spec = spec.clone();
+                    tier3_spec.tier_policy = TierPolicy::Tier3;
+                    tier3_spec.requires_full_kernel = true;
+                    return Box::pin(self.boot_cold_with_kind(tier3_spec, BootKind::ColdFallback))
+                        .await;
                 }
+                return Err(RestoreFailure::Tier2NotReady { warnings }.into_vmm_error());
+            }
+            Err(RestoreFailure::SnapshotCorrupted(err)) => {
+                warn!(
+                    vm_id = %spec.vm_id,
+                    image = %spec.image_id,
+                    error = %err,
+                    "warm snapshot restore failed; removing corrupted snapshot and falling back to cold boot"
+                );
+                cleanup_instance_files(&instance_dir, spec.ephemeral, tier2_cross_root.as_ref());
+                let _ = self.snapshots.remove_snapshot(&key);
+                return self.boot_cold_with_kind(spec, BootKind::ColdFallback).await;
+            }
+            Err(RestoreFailure::Other(err)) => {
+                cleanup_instance_files(&instance_dir, spec.ephemeral, tier2_cross_root.as_ref());
                 return Err(err);
             }
         };
 
         let effective_root_disk = tier2_cross_root.or(bundle.root_disk);
         let boot_duration_ms = t0.elapsed().as_millis() as u64;
-        if let Some(pid) = bundle.child.id() {
-            write_persisted_state(
+        if let Some(pid) = bundle.child.id()
+            && let Err(err) = write_persisted_state(
                 &instance_dir,
                 &spec.vm_id,
                 pid,
                 spec.ephemeral,
                 effective_root_disk.as_ref().map(|d| d.path.clone()),
-            )?;
+            )
+        {
+            let _ = bundle.child.kill().await;
+            let _ = bundle.child.wait().await;
+            drop(bundle.process_job);
+            drop(bundle.dummy_net_guard);
+            cleanup_instance_files(&instance_dir, spec.ephemeral, effective_root_disk.as_ref());
+            return Err(err);
         }
 
         Ok(RunningVm {
@@ -801,6 +868,8 @@ impl VmManager {
                 serial_log: bundle.serial_log,
                 stderr_log: bundle.stderr_log,
                 vhost_daemons: Vec::new(),
+                dummy_net_guard: bundle.dummy_net_guard,
+                process_job: bundle.process_job,
             })),
             cleaned: false,
         })
@@ -905,16 +974,44 @@ impl VmManager {
         };
         let root_disk = tracked_root_disk;
 
-        let boot =
-            self.resolve_boot_config(&boot_src, plan.effective_guest.arch(), &instance_dir)?;
-        let qmp_ep = allocate_qmp_endpoint(&instance_dir)?;
-        let agent_ep = allocate_agent_serial_endpoint(&instance_dir)?;
+        let boot = match self.resolve_boot_config(
+            &boot_src,
+            plan.effective_guest.arch(),
+            &instance_dir,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(e);
+            }
+        };
+        let qmp_ep = match allocate_qmp_endpoint(&instance_dir) {
+            Ok(ep) => ep,
+            Err(e) => {
+                cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(e);
+            }
+        };
+        let agent_ep = match allocate_agent_serial_endpoint(&instance_dir) {
+            Ok(ep) => ep,
+            Err(e) => {
+                cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(e);
+            }
+        };
         let (effective_vsock_cid, effective_agent_transport) =
             resolve_effective_agent_channel(&plan, spec.vsock_cid, spec.agent_transport);
         let serial_log = instance_dir.join("serial.log");
         let stderr_log = instance_dir.join("stderr.log");
         let (fs_servers, vhost_specs, vhost_guest_mounts) =
-            prepare_cold_bind_mounts(&effective_bind_mounts, &instance_dir, &self.instances_dir)?;
+            match prepare_cold_bind_mounts(&effective_bind_mounts, &instance_dir, &self.instances_dir)
+            {
+                Ok(ok) => ok,
+                Err(e) => {
+                    cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                    return Err(e);
+                }
+            };
 
         let vhost_user_fs: Vec<VhostUserFsDescriptor> =
             vhost_specs.iter().map(|(desc, _)| desc.clone()).collect();
@@ -927,7 +1024,7 @@ impl VmManager {
                         prev.shutdown();
                         drop(prev);
                     }
-                    cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                    cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
                     return Err(VmmError::Store(e));
                 }
             };
@@ -943,7 +1040,7 @@ impl VmManager {
                     d.shutdown();
                     drop(d);
                 }
-                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
                 return Err(VmmError::Store(e));
             }
             Some(p)
@@ -955,10 +1052,27 @@ impl VmManager {
 
         let resolved_vnc = match spec.vnc {
             Some(ref v) => {
-                let r = v.resolve()?;
+                let r = match v.resolve() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        for d in vhost_daemons.drain(..) {
+                            d.shutdown();
+                            drop(d);
+                        }
+                        cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                        return Err(e);
+                    }
+                };
                 if let VncConfig::Unix(ref sock_path) = r {
-                    if let Some(parent) = sock_path.parent() {
-                        fs::create_dir_all(parent).map_err(|e| VmmError::io_path(parent, e))?;
+                    if let Some(parent) = sock_path.parent()
+                        && let Err(e) = fs::create_dir_all(parent)
+                    {
+                        for d in vhost_daemons.drain(..) {
+                            d.shutdown();
+                            drop(d);
+                        }
+                        cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                        return Err(VmmError::io_path(parent, e));
                     }
                     if sock_path.exists() {
                         let _ = fs::remove_file(sock_path);
@@ -969,7 +1083,17 @@ impl VmManager {
             None => None,
         };
         let vnc_endpoint = match resolved_vnc {
-            Some(ref r) => Some(r.to_uri()?),
+            Some(ref r) => match r.to_uri() {
+                Ok(uri) => Some(uri),
+                Err(e) => {
+                    for d in vhost_daemons.drain(..) {
+                        d.shutdown();
+                        drop(d);
+                    }
+                    cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                    return Err(e);
+                }
+            },
             None => None,
         };
 
@@ -1004,33 +1128,48 @@ impl VmManager {
                     d.shutdown();
                     drop(d);
                 }
-                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
                 return Err(e);
             }
         };
 
-        let mut child = match spawn_qemu_process(&qemu_bin, &args, &stderr_log) {
-            Ok(c) => c,
+        let (mut child, process_job) = match spawn_qemu_process(&qemu_bin, &args, &stderr_log) {
+            Ok(pair) => pair,
             Err(e) => {
                 for d in vhost_daemons.drain(..) {
                     d.shutdown();
                     drop(d);
                 }
-                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
                 return Err(e);
             }
         };
-        if let Some(pid) = child.id() {
-            write_persisted_state(
+        if let Some(pid) = child.id()
+            && let Err(e) = write_persisted_state(
                 &instance_dir,
                 &spec.vm_id,
                 pid,
                 spec.ephemeral,
                 root_disk.as_ref().map(|d| d.path.clone()),
-            )?;
+            )
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(process_job);
+            for d in vhost_daemons.drain(..) {
+                d.shutdown();
+                drop(d);
+            }
+            cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+            return Err(e);
         }
 
-        let startup_res: VmmResult<(Arc<QmpClient>, Option<Arc<AgentClient>>)> = async {
+        enum ColdStartupOutcome {
+            Ready(Arc<QmpClient>, Option<Arc<AgentClient>>),
+            Tier2NotReady(Vec<String>),
+        }
+
+        let startup_res: VmmResult<ColdStartupOutcome> = async {
             let qmp = Arc::new(
                 connect_qmp_with_child_check(
                     &qmp_ep,
@@ -1086,29 +1225,53 @@ impl VmManager {
                     warn!(vm_id = %spec.vm_id, warnings = ?init_resp.warnings, "OP_INIT_INSTANCE warnings");
                 }
                 if tier2_rootfs_spec.is_some() && !init_resp.tier2_ready {
-                    return Err(VmmError::Backend(format!(
-                        "Tier 2 rootfs setup failed inside micro-VM: {:?}",
-                        init_resp.warnings
-                    )));
+                    return Ok(ColdStartupOutcome::Tier2NotReady(init_resp.warnings));
                 }
                 Some(client)
             } else {
                 None
             };
-            Ok((qmp, agent))
+            Ok(ColdStartupOutcome::Ready(qmp, agent))
         }
         .await;
 
         let (qmp, agent) = match startup_res {
-            Ok(ok) => ok,
-            Err(err) => {
+            Ok(ColdStartupOutcome::Ready(qmp, agent)) => (qmp, agent),
+            Ok(ColdStartupOutcome::Tier2NotReady(warnings)) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                drop(process_job);
                 for d in vhost_daemons.drain(..) {
                     d.shutdown();
                     drop(d);
                 }
-                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                if spec.tier_policy == TierPolicy::Auto {
+                    warn!(
+                        vm_id = %spec.vm_id,
+                        guest = %spec.guest,
+                        warnings = ?warnings,
+                        "Tier 2 cold boot reported tier2_ready=false under Auto policy; falling back to Tier 3 full-system boot"
+                    );
+                    let mut tier3_spec = spec.clone();
+                    tier3_spec.tier_policy = TierPolicy::Tier3;
+                    tier3_spec.requires_full_kernel = true;
+                    return Box::pin(self.boot_cold_with_kind(tier3_spec, BootKind::ColdFallback))
+                        .await;
+                }
+                return Err(VmmError::Backend(format!(
+                    "Tier 2 rootfs setup failed inside micro-VM: {warnings:?}"
+                )));
+            }
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                drop(process_job);
+                for d in vhost_daemons.drain(..) {
+                    d.shutdown();
+                    drop(d);
+                }
+                cleanup_cold_boot_failure(&instance_dir, spec.ephemeral, root_disk.as_ref());
                 return Err(err);
             }
         };
@@ -1142,6 +1305,8 @@ impl VmManager {
                 serial_log,
                 stderr_log,
                 vhost_daemons,
+                dummy_net_guard: None,
+                process_job,
             })),
             cleaned: false,
         })
@@ -1156,6 +1321,9 @@ impl VmManager {
         use oskit_store::clone_or_fallback;
 
         let key = self.snapshot_key_for(&spec)?;
+        let key_lock = self.snapshots.lock_for_key(&key);
+        let _key_guard = key_lock.lock().await;
+
         let final_dir = self.snapshots.snapshot_dir_for(&key);
         let stage_dir = self
             .snapshots
@@ -1228,7 +1396,7 @@ impl VmManager {
             }
         };
 
-        let vzstate_path = stage_dir.join("vzstate.vzvmsave");
+        let vzstate_path = stage_dir.join(VZSTATE_BIN_FILENAME);
         let capture_res: VmmResult<()> = async {
             if spec.wait_for_agent {
                 let client = driver
@@ -1253,6 +1421,15 @@ impl VmManager {
         let vmstate_bytes = fs::metadata(&vzstate_path)
             .map_err(|e| VmmError::io_path(&vzstate_path, e))?
             .len();
+        let vzstate_for_hash = vzstate_path.clone();
+        let vmstate_sha256 = tokio::task::spawn_blocking(move || -> VmmResult<String> {
+            sync_file_data(&vzstate_for_hash)?;
+            compute_file_sha256(&vzstate_for_hash)
+                .map_err(|e| VmmError::io_path(&vzstate_for_hash, e))
+        })
+        .await
+        .map_err(|e| VmmError::Backend(format!("vzstate sha256 task failed: {e}")))??;
+
         let root_disk_size_bytes = root_disk.as_ref().map_or(0, |d| d.virtual_size_bytes);
         let ram_bytes = spec.memory_mib.saturating_mul(1024 * 1024);
         let ram_allocated_bytes = allocated_bytes(&vzstate_path).unwrap_or(vmstate_bytes);
@@ -1274,16 +1451,13 @@ impl VmManager {
             boot_record: SnapshotBootRecord::None,
             full_vmstate: false,
             created_at_unix: now_secs,
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            vmstate_sha256: Some(vmstate_sha256),
+            vmstate_size: Some(vmstate_bytes),
         };
-        let meta_bytes = serde_json::to_vec_pretty(&meta)
-            .map_err(|e| VmmError::InvalidConfig(e.to_string()))?;
-        fs::write(stage_dir.join(SNAPSHOT_META_FILENAME), meta_bytes)
-            .map_err(|e| VmmError::io_path(&stage_dir, e))?;
-
-        if final_dir.exists() {
-            let _ = fs::remove_dir_all(&final_dir);
-        }
-        fs::rename(&stage_dir, &final_dir).map_err(|e| VmmError::io_path(&final_dir, e))?;
+        write_synced_metadata(&stage_dir.join(SNAPSHOT_META_FILENAME), &meta)?;
+        sync_dir_best_effort(&stage_dir);
+        atomic_replace_snapshot_dir(&stage_dir, &final_dir)?;
         Ok(meta)
     }
 
@@ -1292,7 +1466,6 @@ impl VmManager {
         spec: VmSpec,
         plan: AccelPlan,
     ) -> VmmResult<RunningVm> {
-        use crate::snapshot::SNAPSHOT_META_FILENAME;
         use oskit_store::clone_or_fallback;
 
         // `VZVirtualMachine.restoreMachineStateFromURL:` requires identical device topology
@@ -1303,17 +1476,36 @@ impl VmManager {
         }
 
         let key = self.snapshot_key_for(&spec)?;
-        let snap_dir = self.snapshots.snapshot_dir_for(&key);
-        let vzstate_path = snap_dir.join("vzstate.vzvmsave");
-        let snap_meta_path = snap_dir.join(SNAPSHOT_META_FILENAME);
-        if !vzstate_path.is_file() || !snap_meta_path.is_file() {
+        let snapshot_valid = match self.snapshots.inspect_snapshot(&key) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) => {
+                warn!(
+                    vm_id = %spec.vm_id,
+                    error = %err,
+                    "AppleVz snapshot failed integrity validation; removing corrupted snapshot"
+                );
+                let _ = self.snapshots.remove_snapshot(&key);
+                false
+            }
+        };
+        if !snapshot_valid {
             if spec.auto_warmup_on_miss {
-                let _ = self.warmup_apple_vz(spec.clone(), plan.clone()).await?;
+                if let Err(err) = self.warmup_apple_vz(spec.clone(), plan.clone()).await {
+                    warn!(
+                        vm_id = %spec.vm_id,
+                        error = %err,
+                        "AppleVz auto_warmup_on_miss failed; falling back to cold boot"
+                    );
+                    return self.boot_apple_vz(spec, plan, BootKind::ColdFallback).await;
+                }
             } else {
                 return self.boot_apple_vz(spec, plan, BootKind::ColdFallback).await;
             }
         }
 
+        let snap_dir = self.snapshots.snapshot_dir_for(&key);
+        let vzstate_path = snap_dir.join(VZSTATE_BIN_FILENAME);
         if !vzstate_path.is_file() {
             return self.boot_apple_vz(spec, plan, BootKind::ColdFallback).await;
         }
@@ -1391,8 +1583,9 @@ impl VmManager {
                 warn!(
                     vm_id = %spec.vm_id,
                     error = %err,
-                    "AppleVz restoreMachineState failed; seamlessly falling back to cold boot"
+                    "AppleVz restoreMachineState failed; removing bad snapshot and falling back to cold boot"
                 );
+                let _ = self.snapshots.remove_snapshot(&key);
                 cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
                 return self.boot_apple_vz(spec, plan, BootKind::ColdFallback).await;
             }
@@ -1544,7 +1737,13 @@ impl VmManager {
             ..AppleVzConfig::default()
         };
 
-        let mut driver = AppleVzMacDriver::start(vz_cfg).await?;
+        let mut driver = match AppleVzMacDriver::start(vz_cfg).await {
+            Ok(d) => d,
+            Err(e) => {
+                cleanup_instance_files(&instance_dir, spec.ephemeral, root_disk.as_ref());
+                return Err(e);
+            }
+        };
         let (fs_servers, _) = split_bind_mounts(&spec.bind_mounts);
         let agent = if spec.wait_for_agent {
             match self
@@ -1672,6 +1871,8 @@ struct QemuRunningState {
     serial_log: PathBuf,
     stderr_log: PathBuf,
     vhost_daemons: Vec<VhostUserFsDaemon>,
+    dummy_net_guard: Option<DummyNetStreamGuard>,
+    process_job: Option<ProcessJobGuard>,
 }
 
 enum RunningBackend {
@@ -1834,6 +2035,7 @@ impl RunningVm {
         match &mut self.inner {
             RunningBackend::Qemu(q) => {
                 let half = (grace_timeout / 2).max(Duration::from_millis(200));
+                let has_agent = q.agent.is_some();
                 if let Some(ref agent) = q.agent {
                     let _ = agent.shutdown(false).await;
                     if wait_child_bounded(&mut q.child, half).await {
@@ -1843,15 +2045,20 @@ impl RunningVm {
                     }
                 }
                 if let Some(ref qmp) = q.qmp {
-                    if q.agent.is_some() {
-                        let _ = qmp.system_powerdown().await;
-                        if wait_child_bounded(&mut q.child, half).await {
-                            self.state = VmState::Stopped;
-                            self.cleanup_on_exit();
-                            return Ok(());
-                        }
+                    let acpi_wait = if has_agent {
+                        half
+                    } else {
+                        grace_timeout.max(Duration::from_millis(200))
+                    };
+                    let _ = qmp
+                        .system_powerdown_with_timeout(Duration::from_secs(5))
+                        .await;
+                    if wait_child_bounded(&mut q.child, acpi_wait).await {
+                        self.state = VmState::Stopped;
+                        self.cleanup_on_exit();
+                        return Ok(());
                     }
-                    let _ = qmp.quit().await;
+                    let _ = qmp.quit_with_timeout(Duration::from_secs(2)).await;
                     if wait_child_bounded(&mut q.child, Duration::from_secs(2)).await {
                         self.state = VmState::Stopped;
                         self.cleanup_on_exit();
@@ -1992,10 +2199,14 @@ impl RunningVm {
         }
         self.cleaned = true;
         if let RunningBackend::Qemu(ref mut q) = self.inner {
+            q.qmp.take();
+            q.agent.take();
+            q.dummy_net_guard.take();
             for daemon in q.vhost_daemons.drain(..) {
                 daemon.shutdown();
                 drop(daemon);
             }
+            q.process_job.take();
         }
         cleanup_instance_files(&self.instance_dir, self.ephemeral, self.root_disk.as_ref());
     }
@@ -2008,6 +2219,14 @@ impl Drop for RunningVm {
             && let Ok(None) = child.try_wait()
         {
             let _ = child.start_kill();
+            // Briefly poll `try_wait` so the OS reaps the child and releases file handles
+            // (especially Windows exclusive locks on logs/disks) before deleting temp files.
+            for _ in 0..20 {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
         }
         self.cleanup_on_exit();
     }
@@ -2198,6 +2417,19 @@ fn append_tier2_translator_bind(
     Ok(())
 }
 
+fn cleanup_cold_boot_failure(
+    instance_dir: &Path,
+    ephemeral: bool,
+    root_disk: Option<&DiskAttachment>,
+) {
+    cleanup_instance_files(instance_dir, ephemeral, root_disk);
+    if !ephemeral {
+        for name in [UEFI_VARS_FILENAME, "vmapple_aux.img", "net0-dummy.sock"] {
+            let _ = fs::remove_file(instance_dir.join(name));
+        }
+    }
+}
+
 fn cleanup_instance_files(
     instance_dir: &Path,
     ephemeral: bool,
@@ -2218,6 +2450,7 @@ fn cleanup_instance_files(
             "qmp.sock",
             "agent.sock",
             "vnc.sock",
+            "net0-dummy.sock",
             "cold-ram.bin",
             PID_FILENAME,
             PERSISTED_STATE_FILENAME,
@@ -2430,4 +2663,197 @@ fn advise_linux_qemu_cold(pid: u32) -> std::io::Result<usize> {
         libc::close(pidfd as libc::c_int);
     }
     Ok(advised_total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{
+        RAM_BIN_FILENAME, SNAPSHOT_META_FILENAME, SnapshotBootRecord, VMSTATE_BIN_FILENAME,
+    };
+    use oskit_store::seal_readonly_base;
+    use uuid::Uuid;
+
+    fn test_tmp_dir(name: &str) -> PathBuf {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-vmm-unit")
+            .join(format!("{name}-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create test tmp dir");
+        base
+    }
+
+    #[tokio::test]
+    async fn boot_warm_auto_removes_corrupted_snapshot_and_attempts_cold_fallback() {
+        let dir = test_tmp_dir("vm-corrupt-heal");
+        let fake_bin = dir.join("nonexistent-oskit-qemu-x86_64");
+        let mut rt = QemuRuntimePaths::discover_with_options(None, None, None, None, false);
+        rt.qemu_x86_64 = Some(crate::binary::ResolvedQemuBinary {
+            path: fake_bin,
+            source: crate::binary::QemuBinarySource::EnvRuntimeDir,
+            version: Some("11.2.0".to_string()),
+            is_customized: true,
+        });
+
+        let mgr = VmManager::new(VmManagerConfig {
+            state_root: dir.join("state"),
+            runtime_override: Some(rt),
+            host_override: Some(HostPlatform::LinuxAmd64),
+        })
+        .unwrap();
+
+        let mut spec = VmSpec::new("heal-01", "oskit/corrupt-test:1", GuestPlatform::LinuxAmd64);
+        spec.cpus = 2;
+        spec.memory_mib = 64;
+        spec.ephemeral = true;
+        spec.wait_for_agent = false;
+
+        let key = mgr.snapshot_key_for(&spec).unwrap();
+        let snap_dir = mgr.snapshots().snapshot_dir_for(&key);
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::write(snap_dir.join(VMSTATE_BIN_FILENAME), b"tampered-bytes").unwrap();
+        let ram_path = snap_dir.join(RAM_BIN_FILENAME);
+        create_sparse_raw(&ram_path, 64 * 1024 * 1024).unwrap();
+        seal_readonly_base(&ram_path).unwrap();
+
+        let bad_meta = SnapshotMetadata {
+            fingerprint: key.fingerprint(),
+            key: key.clone(),
+            host_platform: HostPlatform::LinuxAmd64,
+            accel_backend: "kvm".to_string(),
+            root_disk_size_bytes: 64 * 1024 * 1024,
+            ram_bytes: 64 * 1024 * 1024,
+            ram_allocated_bytes: 0,
+            ram_punched_zero_bytes: 64 * 1024 * 1024,
+            vmstate_bytes: 14,
+            boot_record: SnapshotBootRecord::None,
+            full_vmstate: false,
+            created_at_unix: 1_700_000_000,
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            vmstate_sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".to_string()),
+            vmstate_size: Some(14),
+        };
+        write_synced_metadata(&snap_dir.join(SNAPSHOT_META_FILENAME), &bad_meta).unwrap();
+        assert!(snap_dir.exists());
+
+        // `boot_warm` must detect checksum mismatch, delete the corrupted snapshot directory,
+        // and fall back to cold boot (which fails only when spawning our fake nonexistent binary).
+        let err = mgr.boot_warm(spec).await.unwrap_err();
+        assert!(
+            !matches!(err, VmmError::Snapshot(_)),
+            "boot_warm should have fallen back past snapshot error, got {err:?}"
+        );
+        assert!(
+            !snap_dir.exists(),
+            "corrupted snapshot directory must be deleted automatically"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn running_vm_stop_without_agent_sends_system_powerdown_before_quit() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let dir = test_tmp_dir("vm-stop-acpi");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            let mut reader = BufReader::new(rd);
+            wr.write_all(
+                b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11,\"minor\":2,\"micro\":0},\"package\":\"test\"},\"capabilities\":[]}}\n",
+            )
+            .await
+            .unwrap();
+
+            let mut cmds = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let cmd = req["execute"].as_str().unwrap().to_string();
+                let id = req["id"].clone();
+                cmds.push(cmd.clone());
+                wr.write_all(
+                    format!("{}\n", serde_json::json!({"return": {}, "id": id})).as_bytes(),
+                )
+                .await
+                .unwrap();
+                if cmd == "quit" {
+                    break;
+                }
+            }
+            let _ = seen_tx.send(cmds);
+        });
+
+        let qmp = Arc::new(QmpClient::connect_tcp(addr, Duration::from_secs(2)).await.unwrap());
+        let (child, process_job) = {
+            let stderr_log = dir.join("stderr.log");
+            #[cfg(unix)]
+            {
+                spawn_qemu_process(Path::new("/bin/sleep"), &["30".to_string()], &stderr_log)
+                    .unwrap()
+            }
+            #[cfg(windows)]
+            {
+                spawn_qemu_process(
+                    Path::new("cmd.exe"),
+                    &["/C".to_string(), "ping -n 30 127.0.0.1 >nul".to_string()],
+                    &stderr_log,
+                )
+                .unwrap()
+            }
+        };
+
+        let plan = AccelPlan::resolve(HostPlatform::LinuxAmd64, GuestPlatform::LinuxAmd64).unwrap();
+        let mut vm = RunningVm {
+            vm_id: "stop-acpi-test".to_string(),
+            plan,
+            cpus: 1,
+            memory_mib: 64,
+            ephemeral: true,
+            instance_dir: dir.clone(),
+            root_disk: None,
+            boot_kind: BootKind::Cold,
+            boot_duration_ms: 1,
+            restore_timings: None,
+            started_at: Instant::now(),
+            state: VmState::Running,
+            vnc_endpoint: None,
+            inner: RunningBackend::Qemu(Box::new(QemuRunningState {
+                child: Some(child),
+                qmp: Some(qmp),
+                qmp_endpoint: QmpEndpoint::Tcp(addr),
+                agent: None,
+                agent_endpoint: AgentSerialEndpoint::Tcp(addr),
+                serial_log: dir.join("serial.log"),
+                stderr_log: dir.join("stderr.log"),
+                vhost_daemons: Vec::new(),
+                dummy_net_guard: None,
+                process_job,
+            })),
+            cleaned: false,
+        };
+
+        vm.stop(Duration::from_millis(250)).await.unwrap();
+        assert_eq!(vm.state(), VmState::Stopped);
+        let cmds = seen_rx.await.unwrap();
+        let _ = srv.await;
+
+        assert!(
+            cmds.iter().any(|c| c == "system_powerdown"),
+            "agent-less VM stop must still issue ACPI system_powerdown: {cmds:?}"
+        );
+        let pd_idx = cmds.iter().position(|c| c == "system_powerdown").unwrap();
+        let quit_idx = cmds.iter().position(|c| c == "quit").unwrap();
+        assert!(pd_idx < quit_idx, "system_powerdown must precede quit: {cmds:?}");
+    }
 }

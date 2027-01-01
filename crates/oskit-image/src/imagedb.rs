@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ const TABLE_MANIFEST_LISTS: TableDefinition<&str, &str> = TableDefinition::new("
 const TABLE_CONFIG: TableDefinition<&str, &str> = TableDefinition::new("config");
 
 const KEY_REGISTRY_CONFIG: &str = "registry_config";
+const PRUNE_TMP_TTL: Duration = Duration::from_secs(3600);
 
 /// Persisted registry configuration (`insecure_registries` and `registry_mirrors`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -831,8 +832,28 @@ impl ImageDb {
         Ok(report)
     }
 
-    /// Removes untagged images and unreferenced blob files from disk.
+    /// Returns true if `digest` is currently referenced in `TABLE_BLOB_REFS`.
+    pub(crate) fn is_blob_referenced(&self, digest: &str) -> bool {
+        let Ok(read_txn) = self.db.begin_read() else {
+            return false;
+        };
+        let Ok(refs) = read_txn.open_table(TABLE_BLOB_REFS) else {
+            return false;
+        };
+        refs.get(digest)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.value() > 0)
+    }
+
+    /// Removes untagged images, unreferenced blobs, leftover `images/` directories, expired
+    /// `tmp/` staging files (> 1h), and dead `TABLE_BUILD_CACHE` references.
     pub fn prune(&self) -> Result<PruneReport> {
+        self.prune_with_tmp_ttl(PRUNE_TMP_TTL)
+    }
+
+    /// Like [`ImageDb::prune`], with an explicit age threshold before deleting temporary/staging files.
+    pub fn prune_with_tmp_ttl(&self, tmp_ttl: Duration) -> Result<PruneReport> {
         let mut report = PruneReport::default();
         let all = self.list()?;
         for rec in all {
@@ -847,33 +868,123 @@ impl ImageDb {
             }
         }
 
-        let live_hexes: BTreeSet<String> = {
+        // Collect live image IDs, image directory hexes, and referenced blob hexes.
+        let (live_image_ids, live_image_hexes, live_hexes): (
+            BTreeSet<String>,
+            BTreeSet<String>,
+            BTreeSet<String>,
+        ) = {
             let read_txn = self.db.begin_read().map_err(db_err)?;
-            let refs = read_txn.open_table(TABLE_BLOB_REFS).map_err(db_err)?;
-            refs.iter()
-                .map_err(db_err)?
-                .filter_map(|r| r.ok())
-                .filter(|(_, v)| v.value() > 0)
-                .filter_map(|(k, _)| digest_hex(k.value()).ok().map(str::to_string))
-                .collect()
+            let images_tbl = read_txn.open_table(TABLE_IMAGES).map_err(db_err)?;
+            let refs_tbl = read_txn.open_table(TABLE_BLOB_REFS).map_err(db_err)?;
+
+            let mut img_ids = BTreeSet::new();
+            let mut img_hexes = BTreeSet::new();
+            let mut blob_hexes = BTreeSet::new();
+
+            for item in images_tbl.iter().map_err(db_err)? {
+                let (k, v) = item.map_err(db_err)?;
+                let id = k.value().to_string();
+                if let Ok(h) = digest_hex(&id) {
+                    img_hexes.insert(h.to_string());
+                }
+                img_ids.insert(id);
+                if let Ok(rec) = serde_json::from_str::<ImageRecord>(v.value()) {
+                    for d in &rec.blob_digests {
+                        if let Ok(h) = digest_hex(d) {
+                            blob_hexes.insert(h.to_string());
+                        }
+                    }
+                }
+            }
+            for item in refs_tbl.iter().map_err(db_err)? {
+                let (k, v) = item.map_err(db_err)?;
+                if v.value() > 0
+                    && let Ok(h) = digest_hex(k.value())
+                {
+                    blob_hexes.insert(h.to_string());
+                }
+            }
+            (img_ids, img_hexes, blob_hexes)
         };
 
+        // Prune dead `TABLE_BUILD_CACHE` references pointing at deleted/missing image IDs.
+        {
+            let write_txn = self.db.begin_write().map_err(db_err)?;
+            {
+                let mut cache = write_txn.open_table(TABLE_BUILD_CACHE).map_err(db_err)?;
+                let dead_keys: Vec<String> = cache
+                    .iter()
+                    .map_err(db_err)?
+                    .filter_map(|r| r.ok())
+                    .filter(|(_, v)| !live_image_ids.contains(v.value()))
+                    .map(|(k, _)| k.value().to_string())
+                    .collect();
+                for k in dead_keys {
+                    let _ = cache.remove(k.as_str()).map_err(db_err)?;
+                }
+            }
+            write_txn.commit().map_err(db_err)?;
+        }
+
+        // Clean unreferenced blobs while skipping recently created `.tmp` files in flight.
         let blobs_dir = self.blobs_dir();
         if blobs_dir.is_dir() {
             for entry in fs::read_dir(&blobs_dir)? {
                 let entry = entry?;
+                let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.starts_with('.') {
-                    let _ = fs::remove_file(entry.path());
+                    if is_path_older_than(&path, tmp_ttl) {
+                        let freed = sparse_allocated_bytes(&path);
+                        if fs::remove_file(&path).is_ok() {
+                            report.freed_bytes += freed;
+                        }
+                    }
                     continue;
                 }
                 if !live_hexes.contains(&name) {
-                    let path = entry.path();
                     let freed = sparse_allocated_bytes(&path);
                     if fs::remove_file(&path).is_ok() {
                         report.removed_blobs += 1;
                         report.freed_bytes += freed;
                     }
+                }
+            }
+        }
+
+        // Scan and clean leftover `images/<hex>` directories not tracked in `TABLE_IMAGES`,
+        // skipping any directory containing a recent `.tmp` file from an in-flight pull/import.
+        let images_dir = self.root_dir.join("images");
+        if images_dir.is_dir() {
+            for entry in fs::read_dir(&images_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if live_image_hexes.contains(&name) {
+                    continue;
+                }
+                if name.starts_with('.') {
+                    if is_path_older_than(&path, tmp_ttl) {
+                        report.freed_bytes += remove_tree_readonly(&path);
+                    }
+                    continue;
+                }
+                if path.is_dir() && dir_contains_recent_tmp(&path, tmp_ttl) {
+                    continue;
+                }
+                report.freed_bytes += remove_tree_readonly(&path);
+            }
+        }
+
+        // Clean expired staging files/directories in `tmp/` (> tmp_ttl).
+        let tmp_dir = self.staging_dir();
+        if tmp_dir.is_dir() {
+            for entry in fs::read_dir(&tmp_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if is_path_older_than(&path, tmp_ttl) {
+                    report.freed_bytes += remove_tree_readonly(&path);
                 }
             }
         }
@@ -1304,4 +1415,92 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     (y, m as u32, d as u32)
+}
+
+fn is_path_older_than(path: &Path, ttl: Duration) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age >= ttl)
+}
+
+fn dir_contains_recent_tmp(dir: &Path, ttl: Duration) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if (name.starts_with('.') || name.ends_with(".tmp"))
+            && !is_path_older_than(&entry.path(), ttl)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_cleans_leftover_images_expired_tmp_and_dead_build_cache_while_protecting_recent_tmp() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join(".tmp")
+            .join("scratch")
+            .join(format!("imagedb-prune-{}", uuid::Uuid::new_v4()));
+        let db = ImageDb::open(&root).unwrap();
+
+        // 1. Dead build cache entry pointing at non-existent image ID.
+        db.set_build_cache("dead-step-key", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap();
+
+        // 2. Leftover failed image directory (not in TABLE_IMAGES, no active .tmp).
+        let dead_img_dir = root
+            .join("images")
+            .join("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+        fs::create_dir_all(&dead_img_dir).unwrap();
+        fs::write(dead_img_dir.join("base.raw"), vec![1u8; 4096]).unwrap();
+
+        // 3. In-flight pull image directory with a fresh `.pull-1.raw.tmp` -> MUST be skipped!
+        let inflight_img_dir = root
+            .join("images")
+            .join("1111111111111111111111111111111111111111111111111111111111111111");
+        fs::create_dir_all(&inflight_img_dir).unwrap();
+        fs::write(inflight_img_dir.join(".pull-1.raw.tmp"), vec![2u8; 1024]).unwrap();
+
+        // 4. Fresh `.blob-x.tmp` in blobs/sha256/ -> MUST be skipped under default 1h TTL!
+        let fresh_blob_tmp = db.blobs_dir().join(".blob-inflight.tmp");
+        fs::write(&fresh_blob_tmp, b"partial").unwrap();
+
+        // 5. Fresh file in tmp/ -> MUST be skipped under default 1h TTL, cleaned under 0s TTL!
+        let staging_file = db.staging_dir().join("old-staging.tmp");
+        fs::write(&staging_file, vec![3u8; 2048]).unwrap();
+
+        let rep = db.prune().unwrap();
+        assert!(!dead_img_dir.exists(), "leftover dead image dir should be pruned");
+        assert!(inflight_img_dir.exists(), "in-flight image dir with recent .tmp must be preserved");
+        assert!(fresh_blob_tmp.exists(), "recent .blob.tmp must be preserved");
+        assert!(staging_file.exists(), "recent tmp/ file must be preserved under 1h TTL");
+        assert!(
+            db.get_build_cache("dead-step-key").unwrap().is_none(),
+            "dead build cache reference should be removed"
+        );
+        let _ = rep;
+
+        // Now prune with 0s TTL (simulating >1h old tmp files).
+        let _ = db.prune_with_tmp_ttl(Duration::ZERO).unwrap();
+        assert!(!fresh_blob_tmp.exists(), "expired .blob.tmp should be removed");
+        assert!(!staging_file.exists(), "expired tmp/ file should be removed");
+        assert!(!inflight_img_dir.exists(), "expired inflight image dir should be removed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

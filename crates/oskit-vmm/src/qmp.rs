@@ -11,7 +11,7 @@ use oskit_store::DiskAttachment;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf as TcpReadHalf, OwnedWriteHalf as TcpWriteHalf};
 #[cfg(unix)]
@@ -19,11 +19,15 @@ use tokio::net::UnixStream;
 #[cfg(unix)]
 use tokio::net::unix::{OwnedReadHalf as UnixReadHalf, OwnedWriteHalf as UnixWriteHalf};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::args::{QmpEndpoint, slot_node_name, slot_null_node_name};
 
+/// Default timeout for a single QMP RPC command (`execute`).
+pub const DEFAULT_QMP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MIGRATE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Hard upper bound on a single JSON line read from QMP to prevent unbounded memory growth.
+const MAX_QMP_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum QmpError {
@@ -147,6 +151,22 @@ impl AsyncWrite for QmpWriteHalf {
 
 type PendingReply = oneshot::Sender<Result<Value, QmpError>>;
 type PendingQueue = Mutex<VecDeque<(u64, PendingReply)>>;
+
+/// Removes a pending QMP request entry if the caller times out or drops the future before reply.
+struct PendingRequestGuard {
+    pending: Arc<PendingQueue>,
+    req_id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(id, _)| *id != self.req_id);
+        }
+    }
+}
 
 /// Asynchronous QMP client with automatic `qmp_capabilities` negotiation and
 /// broadcast event dispatch (`SHUTDOWN`, `STOP`, `RESUME`, `MIGRATION`).
@@ -272,17 +292,23 @@ impl QmpClient {
         label: &str,
     ) -> Result<Self, QmpError> {
         let mut reader = BufReader::new(rd);
-        let mut line = String::new();
-        let n = tokio::time::timeout(timeout, reader.read_line(&mut line))
-            .await
-            .map_err(|_| QmpError::Timeout("waiting for QMP greeting".to_string()))??;
+        let mut raw_line = Vec::new();
+        let n = tokio::time::timeout(
+            timeout,
+            read_line_bounded(&mut reader, &mut raw_line, MAX_QMP_LINE_BYTES),
+        )
+        .await
+        .map_err(|_| QmpError::Timeout("waiting for QMP greeting".to_string()))??;
         if n == 0 {
             return Err(QmpError::Protocol(
                 "QMP socket closed before greeting".to_string(),
             ));
         }
 
-        let greeting: Value = serde_json::from_str(&line)?;
+        let line = std::str::from_utf8(&raw_line).map_err(|e| {
+            QmpError::Protocol(format!("QMP greeting is not valid UTF-8: {e}"))
+        })?;
+        let greeting: Value = serde_json::from_str(line)?;
         let qmp_obj = greeting
             .get("QMP")
             .ok_or_else(|| QmpError::Protocol(format!("expected QMP greeting, got: {greeting}")))?;
@@ -308,9 +334,9 @@ impl QmpClient {
             events_tx,
         };
 
-        tokio::time::timeout(timeout, client.execute("qmp_capabilities", None))
-            .await
-            .map_err(|_| QmpError::Timeout("qmp_capabilities timed out".to_string()))??;
+        client
+            .execute_with_timeout("qmp_capabilities", None, timeout)
+            .await?;
 
         debug!(endpoint = %label, version = %client.version, "QMP handshake complete");
         Ok(client)
@@ -329,6 +355,16 @@ impl QmpClient {
     }
 
     pub async fn execute(&self, command: &str, arguments: Option<Value>) -> Result<Value, QmpError> {
+        self.execute_with_timeout(command, arguments, DEFAULT_QMP_RPC_TIMEOUT)
+            .await
+    }
+
+    pub async fn execute_with_timeout(
+        &self,
+        command: &str,
+        arguments: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, QmpError> {
         if self.is_closed() {
             return Err(QmpError::Closed);
         }
@@ -348,22 +384,32 @@ impl QmpClient {
             }
             guard.push_back((req_id, tx));
         }
+        let mut pending_guard = PendingRequestGuard {
+            pending: Arc::clone(&self.pending),
+            req_id,
+            armed: true,
+        };
 
         trace!(id = req_id, command, "sending QMP request");
-        let write_res = {
-            let mut writer = self.writer.lock().await;
-            match writer.write_all(raw.as_bytes()).await {
-                Ok(()) => writer.flush().await,
-                Err(e) => Err(e),
+        let res = tokio::time::timeout(timeout, async {
+            {
+                let mut writer = self.writer.lock().await;
+                writer.write_all(raw.as_bytes()).await.map_err(QmpError::Io)?;
+                writer.flush().await.map_err(QmpError::Io)?;
             }
-        };
-        if let Err(err) = write_res {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|(id, _)| *id != req_id);
-            return Err(QmpError::Io(err));
-        }
+            rx.await.map_err(|_| QmpError::Closed)?
+        })
+        .await;
 
-        rx.await.map_err(|_| QmpError::Closed)?
+        match res {
+            Ok(reply) => {
+                pending_guard.armed = false;
+                reply
+            }
+            Err(_) => Err(QmpError::Timeout(format!(
+                "QMP command '{command}' (id={req_id}) timed out after {timeout:?}"
+            ))),
+        }
     }
 
     pub async fn stop(&self) -> Result<(), QmpError> {
@@ -381,8 +427,18 @@ impl QmpClient {
         Ok(())
     }
 
+    pub async fn system_powerdown_with_timeout(&self, timeout: Duration) -> Result<(), QmpError> {
+        self.execute_with_timeout("system_powerdown", None, timeout)
+            .await?;
+        Ok(())
+    }
+
     pub async fn quit(&self) -> Result<(), QmpError> {
-        match self.execute("quit", None).await {
+        self.quit_with_timeout(DEFAULT_QMP_RPC_TIMEOUT).await
+    }
+
+    pub async fn quit_with_timeout(&self, timeout: Duration) -> Result<(), QmpError> {
+        match self.execute_with_timeout("quit", None, timeout).await {
             Ok(_) | Err(QmpError::Closed) => Ok(()),
             Err(QmpError::Io(e))
                 if matches!(
@@ -435,16 +491,25 @@ impl QmpClient {
         path: &Path,
         timeout: Duration,
     ) -> Result<(), QmpError> {
+        let start = Instant::now();
         let mut events = self.subscribe_events();
         let uri = format_file_uri(path);
-        self.execute("migrate", Some(json!({ "uri": uri }))).await?;
+        self.execute_with_timeout("migrate", Some(json!({ "uri": uri })), timeout)
+            .await?;
 
-        let start = Instant::now();
         loop {
-            if self.check_outgoing_migration().await? == Some(true) {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(QmpError::Timeout(format!(
+                    "migrate_to_file({}) timed out after {timeout:?}",
+                    path.display()
+                )));
+            }
+            if self.check_outgoing_migration(remaining).await? == Some(true) {
                 return Ok(());
             }
-            if start.elapsed() >= timeout {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
                 return Err(QmpError::Timeout(format!(
                     "migrate_to_file({}) timed out after {timeout:?}",
                     path.display()
@@ -465,13 +530,15 @@ impl QmpClient {
                         }
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(10).min(remaining)) => {}
             }
         }
     }
 
-    async fn check_outgoing_migration(&self) -> Result<Option<bool>, QmpError> {
-        let info = self.query_migrate().await?;
+    async fn check_outgoing_migration(&self, timeout: Duration) -> Result<Option<bool>, QmpError> {
+        let info = self
+            .execute_with_timeout("query-migrate", None, timeout)
+            .await?;
         match info.get("status").and_then(Value::as_str) {
             Some("completed") => Ok(Some(true)),
             Some("failed") | Some("cancelled") => {
@@ -498,17 +565,25 @@ impl QmpClient {
         path: &Path,
         timeout: Duration,
     ) -> Result<(), QmpError> {
+        let start = Instant::now();
         let mut events = self.subscribe_events();
         let uri = format_file_uri(path);
-        self.execute("migrate-incoming", Some(json!({ "uri": uri })))
+        self.execute_with_timeout("migrate-incoming", Some(json!({ "uri": uri })), timeout)
             .await?;
 
-        let start = Instant::now();
         loop {
-            if self.check_incoming_migration_done().await? {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(QmpError::Timeout(format!(
+                    "migrate_incoming_file({}) timed out after {timeout:?}",
+                    path.display()
+                )));
+            }
+            if self.check_incoming_migration_done(remaining).await? {
                 return Ok(());
             }
-            if start.elapsed() >= timeout {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
                 return Err(QmpError::Timeout(format!(
                     "migrate_incoming_file({}) timed out after {timeout:?}",
                     path.display()
@@ -527,21 +602,25 @@ impl QmpClient {
                             }
                             _ => {}
                         },
-                        Ok(QmpEvent::Stop | QmpEvent::Resume)
-                            if self.check_incoming_migration_done().await? =>
-                        {
-                            return Ok(());
+                        Ok(QmpEvent::Stop | QmpEvent::Resume) => {
+                            let rem = timeout.saturating_sub(start.elapsed());
+                            if !rem.is_zero() && self.check_incoming_migration_done(rem).await? {
+                                return Ok(());
+                            }
                         }
                         _ => {}
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(1).min(remaining)) => {}
             }
         }
     }
 
-    async fn check_incoming_migration_done(&self) -> Result<bool, QmpError> {
-        if let Ok(info) = self.query_migrate().await {
+    async fn check_incoming_migration_done(&self, timeout: Duration) -> Result<bool, QmpError> {
+        if let Ok(info) = self
+            .execute_with_timeout("query-migrate", None, timeout)
+            .await
+        {
             match info.get("status").and_then(Value::as_str) {
                 Some("completed") => return Ok(true),
                 Some("failed") | Some("cancelled") => {
@@ -554,7 +633,10 @@ impl QmpClient {
                 _ => {}
             }
         }
-        let st = self.query_status().await?;
+        let val = self
+            .execute_with_timeout("query-status", None, timeout)
+            .await?;
+        let st: QmpStatus = serde_json::from_value(val)?;
         Ok(matches!(
             st.status.as_str(),
             "paused" | "postmigrate" | "running"
@@ -754,24 +836,99 @@ fn parse_qmp_event(name: &str, msg: &Value) -> QmpEvent {
     }
 }
 
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total.saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("QMP line exceeded maximum length ({max_bytes} bytes)"),
+                ));
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            total += take;
+            return Ok(total);
+        }
+        let take = available.len();
+        if total.saturating_add(take) > max_bytes {
+            reader.consume(take);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("QMP line exceeded maximum length ({max_bytes} bytes)"),
+            ));
+        }
+        out.extend_from_slice(available);
+        reader.consume(take);
+        total += take;
+    }
+}
+
 async fn run_qmp_reader(
     mut reader: BufReader<QmpReadHalf>,
     pending: Arc<PendingQueue>,
     closed: Arc<AtomicBool>,
     events_tx: broadcast::Sender<QmpEvent>,
 ) {
-    let mut line = String::new();
+    let mut raw_line = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line).await {
+        match read_line_bounded(&mut reader, &mut raw_line, MAX_QMP_LINE_BYTES).await {
             Ok(0) => break,
             Ok(_) => {
+                let line = match std::str::from_utf8(&raw_line) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(bytes = raw_line.len(), error = %err, "received non-UTF-8 QMP line");
+                        let waiter = pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front()
+                            .map(|(_, tx)| tx);
+                        if let Some(tx) = waiter {
+                            let _ = tx.send(Err(QmpError::Protocol(format!(
+                                "malformed non-UTF-8 QMP line: {err}"
+                            ))));
+                        }
+                        continue;
+                    }
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
+                let msg = match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let preview: String = trimmed.chars().take(128).collect();
+                        warn!(
+                            error = %err,
+                            preview = %preview,
+                            "received malformed non-JSON QMP line"
+                        );
+                        let waiter = pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front()
+                            .map(|(_, tx)| tx);
+                        if let Some(tx) = waiter {
+                            let _ = tx.send(Err(QmpError::Protocol(format!(
+                                "malformed QMP JSON line: {err}"
+                            ))));
+                        }
+                        continue;
+                    }
                 };
                 if let Some(ev_name) = msg.get("event").and_then(Value::as_str) {
                     let parsed = parse_qmp_event(ev_name, &msg);
@@ -803,19 +960,25 @@ async fn run_qmp_reader(
 
                 let waiter = {
                     let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(target_id) = resp_id
-                        && let Some(pos) = guard.iter().position(|(id, _)| *id == target_id)
-                    {
-                        guard.remove(pos).map(|(_, tx)| tx)
-                    } else {
-                        guard.pop_front().map(|(_, tx)| tx)
+                    match resp_id {
+                        Some(target_id) => guard
+                            .iter()
+                            .position(|(id, _)| *id == target_id)
+                            .and_then(|pos| guard.remove(pos))
+                            .map(|(_, tx)| tx),
+                        None => guard.pop_front().map(|(_, tx)| tx),
                     }
                 };
                 if let Some(tx) = waiter {
                     let _ = tx.send(reply);
+                } else if let Some(stale_id) = resp_id {
+                    debug!(id = stale_id, "dropping late QMP reply for timed-out or cancelled request");
                 }
             }
-            Err(_) => break,
+            Err(err) => {
+                warn!(error = %err, "QMP reader terminating on I/O or framing error");
+                break;
+            }
         }
     }
 
@@ -823,5 +986,160 @@ async fn run_qmp_reader(
     let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
     while let Some((_, tx)) = guard.pop_front() {
         let _ = tx.send(Err(QmpError::Closed));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn qmp_timeout_and_cancel_do_not_misroute_subsequent_replies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            let mut reader = BufReader::new(rd);
+            wr.write_all(
+                b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11,\"minor\":2,\"micro\":0},\"package\":\"test\"},\"capabilities\":[]}}\n",
+            )
+            .await
+            .unwrap();
+
+            let mut line = String::new();
+            let mut delayed_ids: Vec<(u64, String)> = Vec::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let cmd = req["execute"].as_str().unwrap();
+                let id = req["id"].as_u64().unwrap();
+                match cmd {
+                    "qmp_capabilities" => {
+                        wr.write_all(format!("{}\n", json!({"return": {}, "id": id})).as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "slow-timeout" | "slow-cancel" => {
+                        delayed_ids.push((id, cmd.to_string()));
+                    }
+                    "fast" => {
+                        // First flush the late replies from timed-out/cancelled requests to ensure
+                        // they never get misrouted to the newer `"fast"` waiter!
+                        for (old_id, old_cmd) in delayed_ids.drain(..) {
+                            wr.write_all(
+                                format!(
+                                    "{}\n",
+                                    json!({"return": {"cmd": old_cmd}, "id": old_id})
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        wr.write_all(
+                            format!("{}\n", json!({"return": {"cmd": "fast"}, "id": id}))
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let client = QmpClient::connect_tcp(addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        // 1. Trigger RPC timeout.
+        let err = client
+            .execute_with_timeout("slow-timeout", None, Duration::from_millis(40))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, QmpError::Timeout(_)), "got {err:?}");
+
+        // 2. Trigger explicit future cancellation.
+        let cancel_fut = client.execute_with_timeout("slow-cancel", None, Duration::from_secs(5));
+        tokio::select! {
+            _ = cancel_fut => panic!("slow-cancel unexpectedly completed"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+
+        // Pending map must have been cleaned up by RAII drop guard.
+        assert_eq!(client.pending.lock().unwrap().len(), 0);
+
+        // 3. Subsequent `"fast"` command receives its exact reply despite late old replies arriving first.
+        let fast = client
+            .execute_with_timeout("fast", None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(fast["cmd"], "fast");
+        assert_eq!(client.pending.lock().unwrap().len(), 0);
+
+        drop(client);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn qmp_malformed_json_line_fails_waiter_without_hanging() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            let mut reader = BufReader::new(rd);
+            wr.write_all(
+                b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11,\"minor\":2,\"micro\":0},\"package\":\"test\"},\"capabilities\":[]}}\n",
+            )
+            .await
+            .unwrap();
+
+            let mut line = String::new();
+            // Handshake qmp_capabilities
+            reader.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            wr.write_all(
+                format!("{}\n", json!({"return": {}, "id": req["id"]})).as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // Next command gets corrupted non-JSON line
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            wr.write_all(b"{{{corrupted-not-json\n").await.unwrap();
+        });
+
+        let client = QmpClient::connect_tcp(addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let err = client
+            .execute_with_timeout("query-status", None, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, QmpError::Protocol(_)), "got {err:?}");
+
+        drop(client);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn qmp_read_line_bounded_rejects_oversized_lines() {
+        let data = vec![b'a'; 1024];
+        let mut reader = BufReader::new(&data[..]);
+        let mut buf = Vec::new();
+        let err = read_line_bounded(&mut reader, &mut buf, 128)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

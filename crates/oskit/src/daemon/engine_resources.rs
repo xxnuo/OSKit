@@ -48,6 +48,10 @@ use crate::daemon::builder::{
     BuildRequestParams, export_instance_disk_to_raw, run_build_pipeline,
 };
 use crate::daemon::engine::{OskitEngine, dir_size_bytes};
+use crate::daemon::filters::{
+    matches_image_reference, matches_label_filters, matches_negated_label_filters, matches_pattern,
+    parse_bool_filter, parse_docker_timestamp_secs, parse_rfc3339_to_unix_secs,
+};
 use crate::daemon::http::{HttpError, HttpReq, HttpResp, RequestHandler, StreamBodyReader};
 use crate::daemon::statedb::{
     PersistedMountKind, PersistedNetwork, PersistedNetworkEndpoint, PersistedVolumeRecord,
@@ -80,7 +84,8 @@ impl OskitEngine {
         // -------------------------------------------------------------------
         if method == "GET" && path == "/images/json" {
             let all = req.query_bool("all");
-            let list = self.build_image_summaries(all)?;
+            let filters = req.query_map_vec("filters").map_err(HttpError::bad_request)?;
+            let list = self.build_image_summaries_filtered(all, &filters)?;
             return HttpResp::json(200, &list);
         }
         if method == "GET" && path == "/images/get" {
@@ -93,7 +98,8 @@ impl OskitEngine {
             return self.handle_image_pull(&req).await;
         }
         if method == "POST" && path == "/images/prune" {
-            return self.handle_images_prune();
+            let filters = req.query_map_vec("filters").map_err(HttpError::bad_request)?;
+            return self.handle_images_prune(&filters);
         }
         if let Some(rest) = path.strip_prefix("/images/") {
             if let Some(name) = rest.strip_suffix("/get")
@@ -131,14 +137,16 @@ impl OskitEngine {
         // Volumes
         // -------------------------------------------------------------------
         if method == "GET" && path == "/volumes" {
-            let list = self.build_volume_list()?;
+            let filters = req.query_map_vec("filters").map_err(HttpError::bad_request)?;
+            let list = self.build_volume_list_filtered(&filters)?;
             return HttpResp::json(200, &list);
         }
         if method == "POST" && path == "/volumes/create" {
             return self.handle_volume_create(&req);
         }
         if method == "POST" && path == "/volumes/prune" {
-            return self.handle_volumes_prune();
+            let filters = req.query_map_vec("filters").map_err(HttpError::bad_request)?;
+            return self.handle_volumes_prune(&filters);
         }
         if let Some(name) = path.strip_prefix("/volumes/")
             && !name.is_empty()
@@ -163,7 +171,8 @@ impl OskitEngine {
             return self.handle_network_create(&req);
         }
         if method == "POST" && path == "/networks/prune" {
-            return self.handle_networks_prune().await;
+            let filters = req.query_map_vec("filters").map_err(HttpError::bad_request)?;
+            return self.handle_networks_prune(&filters).await;
         }
         if let Some(rest) = path.strip_prefix("/networks/") {
             if let Some(id) = rest.strip_suffix("/connect")
@@ -192,7 +201,15 @@ impl OskitEngine {
     // Images, Pull, Push, Tag, Commit & Build
     // -----------------------------------------------------------------------
 
-    pub(crate) fn build_image_summaries(&self, _all: bool) -> Result<Vec<ImageSummary>, HttpError> {
+    pub(crate) fn build_image_summaries(&self, all: bool) -> Result<Vec<ImageSummary>, HttpError> {
+        self.build_image_summaries_filtered(all, &HashMap::new())
+    }
+
+    pub(crate) fn build_image_summaries_filtered(
+        &self,
+        _all: bool,
+        filters: &HashMap<String, Vec<String>>,
+    ) -> Result<Vec<ImageSummary>, HttpError> {
         let records = self
             .image_db
             .list()
@@ -202,9 +219,65 @@ impl OskitEngine {
             .list_containers()
             .map_err(|e| HttpError::internal(e.to_string()))?;
 
+        // `records` is sorted newest-first (`created_at DESC`).
+        // Resolve `before` / `since` reference indices if requested.
+        let find_idx = |needle: &str| -> Option<usize> {
+            let resolved_id = self.image_db.inspect(needle).ok().map(|r| r.id);
+            records.iter().position(|r| {
+                resolved_id.as_deref() == Some(r.id.as_str())
+                    || r.id == needle
+                    || r.tags.iter().any(|t| t == needle)
+            })
+        };
+        let before_idx: Option<usize> = filters
+            .get("before")
+            .and_then(|vals| vals.last())
+            .and_then(|v| find_idx(v));
+        let since_idx: Option<usize> = filters
+            .get("since")
+            .and_then(|vals| vals.last())
+            .and_then(|v| find_idx(v));
+
+        if filters.get("before").is_some_and(|v| !v.is_empty()) && before_idx.is_none() {
+            return Err(HttpError::not_found(format!(
+                "No such image: {}",
+                filters["before"].last().map(String::as_str).unwrap_or("")
+            )));
+        }
+        if filters.get("since").is_some_and(|v| !v.is_empty()) && since_idx.is_none() {
+            return Err(HttpError::not_found(format!(
+                "No such image: {}",
+                filters["since"].last().map(String::as_str).unwrap_or("")
+            )));
+        }
+
+        let dangling_filter = filters
+            .get("dangling")
+            .and_then(|v| parse_bool_filter(v));
+
         let mut out = Vec::with_capacity(records.len());
-        for rec in records {
-            let used_count = containers.iter().filter(|c| c.image_id == rec.id).count() as i64;
+        for (idx, rec) in records.into_iter().enumerate() {
+            // Since `records` is newest-first:
+            // - created BEFORE target => `idx > before_idx` (older than target)
+            // - created SINCE target  => `idx < since_idx` (newer than target)
+            if let Some(b_idx) = before_idx
+                && idx <= b_idx
+            {
+                continue;
+            }
+            if let Some(s_idx) = since_idx
+                && idx >= s_idx
+            {
+                continue;
+            }
+
+            let is_dangling = rec.tags.is_empty();
+            if let Some(want_dangling) = dangling_filter
+                && is_dangling != want_dangling
+            {
+                continue;
+            }
+
             let labels: HashMap<String, String> = rec
                 .config
                 .runtime
@@ -212,6 +285,29 @@ impl OskitEngine {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+
+            if let Some(label_exprs) = filters.get("label")
+                && !label_exprs.is_empty()
+                && !matches_label_filters(Some(&labels), label_exprs)
+            {
+                continue;
+            }
+            if let Some(neg_exprs) = filters.get("label!")
+                && !neg_exprs.is_empty()
+                && !matches_negated_label_filters(Some(&labels), neg_exprs)
+            {
+                continue;
+            }
+            if let Some(ref_pats) = filters.get("reference")
+                && !ref_pats.is_empty()
+                && !ref_pats
+                    .iter()
+                    .any(|pat| matches_image_reference(&rec.tags, &rec.id, pat))
+            {
+                continue;
+            }
+
+            let used_count = containers.iter().filter(|c| c.image_id == rec.id).count() as i64;
             let repo_tags = if rec.tags.is_empty() {
                 vec!["<none>:<none>".to_string()]
             } else {
@@ -222,12 +318,13 @@ impl OskitEngine {
             } else {
                 rec.disk_virtual_size as i64
             };
+            let created = parse_rfc3339_to_unix_secs(&rec.created_at).unwrap_or_else(now_unix_secs);
             out.push(ImageSummary {
                 id: rec.id.clone(),
                 parent_id: String::new(),
                 repo_tags: Some(repo_tags),
                 repo_digests: Some(vec![rec.id]),
-                created: now_unix_secs(),
+                created,
                 size,
                 shared_size: Some(0),
                 virtual_size: Some(rec.disk_virtual_size as i64),
@@ -659,21 +756,94 @@ impl OskitEngine {
         })
     }
 
-    fn handle_images_prune(&self) -> Result<HttpResp, HttpError> {
-        let rep = self
+    fn handle_images_prune(
+        &self,
+        filters: &HashMap<String, Vec<String>>,
+    ) -> Result<HttpResp, HttpError> {
+        let now_secs = now_unix_secs();
+        let dangling_only = filters
+            .get("dangling")
+            .and_then(|v| parse_bool_filter(v))
+            .unwrap_or(true);
+        let until_ts = match filters.get("until").and_then(|v| v.last()) {
+            Some(raw) => Some(
+                parse_docker_timestamp_secs(raw, now_secs)
+                    .ok_or_else(|| HttpError::bad_request(format!("invalid `until` filter `{raw}`")))?,
+            ),
+            None => None,
+        };
+
+        let records = self
             .image_db
-            .prune()
+            .list()
             .map_err(|e| HttpError::internal(e.to_string()))?;
-        let deleted: Vec<HashMap<String, String>> = rep
-            .removed_images
-            .into_iter()
-            .map(|id| HashMap::from([("Deleted".to_string(), id)]))
-            .collect();
+        let containers = self
+            .state_db
+            .list_containers()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        let mut deleted: Vec<HashMap<String, String>> = Vec::new();
+        let mut reclaimed: u64 = 0;
+
+        for rec in records {
+            if dangling_only && !rec.tags.is_empty() {
+                continue;
+            }
+            if containers.iter().any(|c| c.image_id == rec.id) {
+                continue;
+            }
+            let labels: HashMap<String, String> = rec
+                .config
+                .runtime
+                .labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if let Some(exprs) = filters.get("label")
+                && !exprs.is_empty()
+                && !matches_label_filters(Some(&labels), exprs)
+            {
+                continue;
+            }
+            if let Some(neg_exprs) = filters.get("label!")
+                && !neg_exprs.is_empty()
+                && !matches_negated_label_filters(Some(&labels), neg_exprs)
+            {
+                continue;
+            }
+            if let Some(u) = until_ts {
+                let created = parse_rfc3339_to_unix_secs(&rec.created_at).unwrap_or(now_secs);
+                if created >= u {
+                    continue;
+                }
+            }
+            if let Ok(rem) = self.image_db.remove(&rec.id, true) {
+                for tag in rem.untagged {
+                    deleted.push(HashMap::from([("Untagged".to_string(), tag)]));
+                }
+                if let Some(id) = rem.removed_image_id {
+                    deleted.push(HashMap::from([("Deleted".to_string(), id)]));
+                }
+                reclaimed = reclaimed.saturating_add(rem.freed_bytes);
+            }
+        }
+
+        // Also sweep orphan blobs, leftover failed image dirs, expired tmp files, and dead build cache
+        // when no restrictive label/until filter is limiting scope.
+        if filters.is_empty()
+            && let Ok(rep) = self.image_db.prune()
+        {
+            for id in rep.removed_images {
+                deleted.push(HashMap::from([("Deleted".to_string(), id)]));
+            }
+            reclaimed = reclaimed.saturating_add(rep.freed_bytes);
+        }
+
         HttpResp::json(
             200,
             &ImagePruneResponse {
                 images_deleted: deleted,
-                space_reclaimed: rep.freed_bytes as i64,
+                space_reclaimed: reclaimed as i64,
             },
         )
     }
@@ -884,14 +1054,70 @@ impl OskitEngine {
     // -----------------------------------------------------------------------
 
     pub(crate) fn build_volume_list(&self) -> Result<VolumeListResponse, HttpError> {
+        self.build_volume_list_filtered(&HashMap::new())
+    }
+
+    pub(crate) fn build_volume_list_filtered(
+        &self,
+        filters: &HashMap<String, Vec<String>>,
+    ) -> Result<VolumeListResponse, HttpError> {
         let infos = self
             .volume_mgr
             .list_volumes()
             .map_err(|e| HttpError::internal(e.to_string()))?;
-        let volumes = infos
-            .iter()
-            .map(|info| self.volume_info_to_api(info))
-            .collect();
+        let containers = self
+            .state_db
+            .list_containers()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        let dangling_filter = filters.get("dangling").and_then(|v| parse_bool_filter(v));
+
+        let mut volumes = Vec::new();
+        for info in &infos {
+            let api_vol = self.volume_info_to_api(info);
+            let vname = &info.metadata.name;
+            let active = info.active_exclusive_owner.is_some()
+                || info.active_readonly_count > 0
+                || info.active_cow_sessions > 0;
+            let referenced = containers.iter().any(|c| {
+                c.mounts.iter().any(|m| {
+                    matches!(&m.kind, PersistedMountKind::NamedVolume { volume_name, .. } if volume_name == vname)
+                })
+            });
+            let is_dangling = !active && !referenced;
+
+            if let Some(want_dangling) = dangling_filter
+                && is_dangling != want_dangling
+            {
+                continue;
+            }
+            if let Some(names) = filters.get("name")
+                && !names.is_empty()
+                && !names.iter().any(|pat| matches_pattern(&api_vol.name, pat))
+            {
+                continue;
+            }
+            if let Some(drivers) = filters.get("driver")
+                && !drivers.is_empty()
+                && !drivers.iter().any(|d| api_vol.driver.eq_ignore_ascii_case(d))
+            {
+                continue;
+            }
+            if let Some(exprs) = filters.get("label")
+                && !exprs.is_empty()
+                && !matches_label_filters(api_vol.labels.as_ref(), exprs)
+            {
+                continue;
+            }
+            if let Some(neg_exprs) = filters.get("label!")
+                && !neg_exprs.is_empty()
+                && !matches_negated_label_filters(api_vol.labels.as_ref(), neg_exprs)
+            {
+                continue;
+            }
+
+            volumes.push(api_vol);
+        }
         Ok(VolumeListResponse {
             volumes,
             warnings: None,
@@ -938,7 +1164,13 @@ impl OskitEngine {
 
     fn handle_volume_create(&self, req: &HttpReq) -> Result<HttpResp, HttpError> {
         let create_req: VolumeCreateRequest = req.json_body()?;
-        let name = match create_req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let explicit_name = create_req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let is_anonymous = explicit_name.is_none();
+        let name = match explicit_name {
             Some(n) => n.to_string(),
             None => format!("vol-{}", &Uuid::new_v4().simple().to_string()[..16]),
         };
@@ -990,13 +1222,16 @@ impl OskitEngine {
             )
             .map_err(|e| HttpError::bad_request(e.to_string()))?;
 
-        let _ = self.state_db.put_volume(&PersistedVolumeRecord {
+        if let Err(e) = self.state_db.put_volume(&PersistedVolumeRecord {
             name: name.clone(),
             driver: create_req.driver.unwrap_or_else(|| "oskit".to_string()),
             labels: create_req.labels.unwrap_or_default(),
             options: create_req.driver_opts.unwrap_or_default(),
             created_rfc3339: now_rfc3339(),
-        });
+            anonymous: is_anonymous,
+        }) {
+            tracing::warn!(volume = %name, error = %e, "failed persisting volume metadata to state.db");
+        }
 
         self.emit_event(
             "volume",
@@ -1046,7 +1281,15 @@ impl OskitEngine {
         Ok(HttpResp::empty(204))
     }
 
-    fn handle_volumes_prune(&self) -> Result<HttpResp, HttpError> {
+    /// Docker API v1.42+ `POST /volumes/prune`:
+    /// - By default, prunes ONLY unreferenced **anonymous** volumes so named user volumes are never
+    ///   accidentally destroyed.
+    /// - Prunes unreferenced named volumes ONLY when `filters` contains `all=["true"]` or explicit
+    ///   `label` filters matching those volumes.
+    fn handle_volumes_prune(
+        &self,
+        filters: &HashMap<String, Vec<String>>,
+    ) -> Result<HttpResp, HttpError> {
         let infos = self
             .volume_mgr
             .list_volumes()
@@ -1055,6 +1298,14 @@ impl OskitEngine {
             .state_db
             .list_containers()
             .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        let prune_all = filters
+            .get("all")
+            .and_then(|v| parse_bool_filter(v))
+            .unwrap_or(false);
+        let has_label_filter = filters
+            .get("label")
+            .is_some_and(|v| !v.is_empty());
 
         let mut deleted = Vec::new();
         let mut reclaimed = 0i64;
@@ -1068,7 +1319,43 @@ impl OskitEngine {
                     matches!(&m.kind, PersistedMountKind::NamedVolume { volume_name, .. } if volume_name == vname)
                 })
             });
-            if !active && !referenced && self.volume_mgr.remove_volume(vname, false).is_ok() {
+            if active || referenced {
+                continue;
+            }
+
+            let labels: HashMap<String, String> = info
+                .metadata
+                .labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+
+            if let Some(exprs) = filters.get("label")
+                && !exprs.is_empty()
+                && !matches_label_filters(Some(&labels), exprs)
+            {
+                continue;
+            }
+            if let Some(neg_exprs) = filters.get("label!")
+                && !neg_exprs.is_empty()
+                && !matches_negated_label_filters(Some(&labels), neg_exprs)
+            {
+                continue;
+            }
+
+            let is_anonymous = self
+                .state_db
+                .get_volume(vname)
+                .ok()
+                .flatten()
+                .is_some_and(|rec| rec.anonymous);
+
+            // Protect named volumes unless `all=true` or matching `label` filter was explicitly provided.
+            if !is_anonymous && !prune_all && !has_label_filter {
+                continue;
+            }
+
+            if self.volume_mgr.remove_volume(vname, false).is_ok() {
                 reclaimed += info.allocated_bytes as i64;
                 let _ = self.state_db.remove_volume(vname);
                 self.emit_event("volume", "destroy", vname, HashMap::new());
@@ -1432,15 +1719,73 @@ impl OskitEngine {
         Ok(HttpResp::empty(204))
     }
 
-    async fn handle_networks_prune(&self) -> Result<HttpResp, HttpError> {
+    async fn handle_networks_prune(
+        &self,
+        filters: &HashMap<String, Vec<String>>,
+    ) -> Result<HttpResp, HttpError> {
+        let now_secs = now_unix_secs();
+        let until_ts = match filters.get("until").and_then(|v| v.last()) {
+            Some(raw) => Some(
+                parse_docker_timestamp_secs(raw, now_secs)
+                    .ok_or_else(|| HttpError::bad_request(format!("invalid `until` filter `{raw}`")))?,
+            ),
+            None => None,
+        };
+
         let infos = self.net_mgr.list_networks();
+        let persisted_list = self
+            .state_db
+            .list_networks()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+        let containers = self
+            .state_db
+            .list_containers()
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
         let mut deleted = Vec::new();
         for info in infos {
             if info.name == "bridge" || info.attached_vms > 0 {
                 continue;
             }
+            let referenced = containers.iter().any(|c| {
+                c.networks
+                    .values()
+                    .any(|ep| ep.network_name == info.name || ep.network_id == info.id)
+            });
+            if referenced {
+                continue;
+            }
+            let persisted = persisted_list.iter().find(|p| p.name == info.name || p.id == info.id);
+            let labels = persisted.map(|p| &p.labels);
+            if let Some(exprs) = filters.get("label")
+                && !exprs.is_empty()
+                && !matches_label_filters(labels, exprs)
+            {
+                continue;
+            }
+            if let Some(neg_exprs) = filters.get("label!")
+                && !neg_exprs.is_empty()
+                && !matches_negated_label_filters(labels, neg_exprs)
+            {
+                continue;
+            }
+            if let Some(u) = until_ts {
+                let created = persisted
+                    .and_then(|p| parse_rfc3339_to_unix_secs(&p.created_rfc3339))
+                    .unwrap_or(now_secs);
+                if created >= u {
+                    continue;
+                }
+            }
+
             if self.net_mgr.remove_network(&info.id).await.is_ok() {
                 let _ = self.state_db.remove_network(&info.id);
+                self.emit_event(
+                    "network",
+                    "destroy",
+                    &info.id,
+                    HashMap::from([("name".to_string(), info.name.clone())]),
+                );
                 deleted.push(info.name);
             }
         }
