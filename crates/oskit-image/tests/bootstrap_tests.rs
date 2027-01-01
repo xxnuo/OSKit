@@ -545,7 +545,7 @@ fn windows_bootstrap_amd64_and_arm64_generate_valid_seed_disks() {
         assert_eq!(&iso_bytes[17 * 2048 + 88..17 * 2048 + 91], b"%/E");
         assert!(
             iso_bytes
-                .windows(xml.as_bytes().len())
+                .windows(xml.len())
                 .any(|w| w == xml.as_bytes()),
             "Autounattend.xml payload missing inside autounattend-seed.iso"
         );

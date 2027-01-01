@@ -16,7 +16,10 @@
 ## 安装与环境自检
 
 ```bash
-# 编译单二进制（内置 oskit CLI 与 oskitd 守护进程）
+# 一键安装（Linux / macOS；Windows 使用 irm .../install.ps1 | iex）
+./install.sh
+
+# 或从源码编译单二进制（内置 oskit CLI 与 oskitd 守护进程）
 cargo build --release -p oskit
 
 # 检测宿主机硬件虚拟化、QEMU 运行时、Reflink 与网络能力
@@ -93,11 +96,11 @@ oskit manifest create registry.example.internal:5000/ci/base:latest \
 
 | 场景 | 命令示例 |
 |---|---|
-| 生命周期 | `oskit run` / `ps` / `exec` / `logs` / `stop` / `rm` |
+| 生命周期 | `oskit run` / `ps` / `exec` / `logs` / `stats` / `rename` / `stop` / `rm` |
 | 热快照管理 | `oskit warmup <image> --cpus 4 --memory-mib 4096` / `oskit snapshot ls\|prune` |
 | 存储与回收 | `oskit volume ls` / `oskit volume reclaim <name>` / `oskit storage reclaim` |
 | 网络配置 | `oskit network create -d tap-vhost fastnet`（Linux 可选内核旁路） |
-| 镜像提交 | `oskit commit <container> <tag>`（默认增量层，可选 `--squash`） |
+| 镜像与补全 | `oskit commit <container> <tag>` / `oskit completions <bash\|zsh\|fish\|powershell>` |
 
 ## 平台支持概览
 

@@ -553,11 +553,10 @@ impl InodeTable {
         } else {
             false
         };
-        if should_remove && let Some(removed) = self.by_ino.remove(&ino) {
-            if self.by_path.get(&removed.path) == Some(&ino) {
+        if should_remove && let Some(removed) = self.by_ino.remove(&ino)
+            && self.by_path.get(&removed.path) == Some(&ino) {
                 self.by_path.remove(&removed.path);
             }
-        }
     }
 }
 

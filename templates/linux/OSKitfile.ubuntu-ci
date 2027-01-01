@@ -1,8 +1,8 @@
 # Official OSKit Ubuntu 24.04 CI Runner Base Image Recipe
 # Supports linux/amd64 and linux/arm64 via multi-arch base image selection.
 
-ARG UBUNTU_TAG=24.04
-FROM ghcr.io/oskit/ubuntu:${UBUNTU_TAG}
+ARG BASE_IMAGE=oskit/linux-base:amd64
+FROM ${BASE_IMAGE}
 
 RESOURCES cpus=4 memory=8G disk=80G
 

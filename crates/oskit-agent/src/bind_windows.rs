@@ -512,17 +512,15 @@ impl DirSyncEngine {
 
                     // Detect same-second, same-size guest modifications via content hash.
                     let local_path = local_path_for(&self.root, &rel);
-                    if !guest_changed && g.size <= HASH_READ_LIMIT && b.content_hash.is_some() {
-                        if let Ok(bytes) = fs::read(&local_path) {
-                            if fnv1a_64(&bytes) != b.content_hash.unwrap_or(0) {
+                    if !guest_changed && g.size <= HASH_READ_LIMIT && b.content_hash.is_some()
+                        && let Ok(bytes) = fs::read(&local_path)
+                            && fnv1a_64(&bytes) != b.content_hash.unwrap_or(0) {
                                 guest_changed = true;
                             }
-                        }
-                    }
                     // Detect same-second, same-size host modifications for small files.
-                    if !host_changed && !guest_changed && h.size <= HOST_HASH_PROBE_LIMIT && b.content_hash.is_some() {
-                        if let Ok(hbytes) = self.read_host_file(&rel) {
-                            if fnv1a_64(&hbytes) != b.content_hash.unwrap_or(0) {
+                    if !host_changed && !guest_changed && h.size <= HOST_HASH_PROBE_LIMIT && b.content_hash.is_some()
+                        && let Ok(hbytes) = self.read_host_file(&rel)
+                            && fnv1a_64(&hbytes) != b.content_hash.unwrap_or(0) {
                                 write_local_atomic(&local_path, &hbytes, self.read_only)?;
                                 let lm = fs::metadata(&local_path).ok();
                                 self.baseline.insert(
@@ -539,8 +537,6 @@ impl DirSyncEngine {
                                 stats.pulled += 1;
                                 continue;
                             }
-                        }
-                    }
 
                     match (host_changed, guest_changed) {
                         (false, false) => {}

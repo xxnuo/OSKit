@@ -4,9 +4,12 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(not(target_os = "windows"))]
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
+#[cfg(not(target_os = "windows"))]
+use std::time::SystemTime;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -31,6 +34,7 @@ pub const MAX_CONCURRENT_UPSTREAM_DNS: usize = 128;
 /// Maximum number of upstream servers queried per single request.
 const MAX_UPSTREAM_SERVERS_PER_QUERY: usize = 8;
 /// Minimum interval between stat/probe checks on host DNS configuration.
+#[cfg(not(target_os = "windows"))]
 const UPSTREAM_CHECK_COOLDOWN: Duration = Duration::from_secs(2);
 /// Cache TTL for OS-command DNS discovery (macOS `scutil` / Windows `netsh`).
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -133,11 +137,10 @@ impl DnsRegistry {
             return;
         }
         let mut guard = self.inner.write().expect("DnsRegistry lock poisoned");
-        if let Some(entry) = guard.get_mut(network_id).and_then(|n| n.get_mut(vm_id)) {
-            if !entry.aliases.iter().any(|a| a == &norm) {
+        if let Some(entry) = guard.get_mut(network_id).and_then(|n| n.get_mut(vm_id))
+            && !entry.aliases.iter().any(|a| a == &norm) {
                 entry.aliases.push(norm);
             }
-        }
     }
 
     /// Removes a network alias for a VM in `network_id`.
@@ -521,11 +524,10 @@ pub fn parse_resolv_conf(content: &str, skip_ip: Ipv4Addr) -> Vec<SocketAddr> {
         let mut parts = line.split_whitespace();
         match parts.next() {
             Some("port") => {
-                if let Some(p) = parts.next().and_then(|s| s.parse::<u16>().ok()) {
-                    if p > 0 {
+                if let Some(p) = parts.next().and_then(|s| s.parse::<u16>().ok())
+                    && p > 0 {
                         port = p;
                     }
-                }
             }
             Some("nameserver") => {
                 let Some(token) = parts.next() else { continue };
@@ -533,13 +535,11 @@ pub fn parse_resolv_conf(content: &str, skip_ip: Ipv4Addr) -> Vec<SocketAddr> {
                     if !ip4.is_unspecified() && ip4 != skip_ip {
                         ips.push(IpAddr::V4(ip4));
                     }
-                } else if !token.contains('%') {
-                    if let Ok(ip6) = token.parse::<Ipv6Addr>() {
-                        if !ip6.is_unspecified() && !ip6.is_unicast_link_local() {
+                } else if !token.contains('%')
+                    && let Ok(ip6) = token.parse::<Ipv6Addr>()
+                        && !ip6.is_unspecified() && !ip6.is_unicast_link_local() {
                             ips.push(IpAddr::V6(ip6));
                         }
-                    }
-                }
             }
             _ => {}
         }
@@ -640,11 +640,13 @@ fn filter_skip_ip(servers: &[SocketAddr], skip_ip: Ipv4Addr) -> Vec<SocketAddr> 
 
 #[derive(Debug)]
 struct CachedUpstreams {
+    #[cfg(not(target_os = "windows"))]
     file_stamp: Option<(Option<SystemTime>, u64)>,
     last_checked: Instant,
     servers: Vec<SocketAddr>,
 }
 
+#[cfg(not(target_os = "windows"))]
 fn file_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok(), meta.len()))
@@ -765,7 +767,6 @@ pub fn load_host_upstreams(skip_ip: Ipv4Addr) -> Vec<SocketAddr> {
             }
             let out = filter_skip_ip(&servers, skip_ip);
             *guard = Some(CachedUpstreams {
-                file_stamp: None,
                 last_checked: now,
                 servers,
             });

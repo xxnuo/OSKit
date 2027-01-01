@@ -942,10 +942,8 @@ dependencies = [
 name = "oskit-client"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
  "bytes",
- "flate2",
  "futures-util",
  "libc",
  "serde",
@@ -953,15 +951,12 @@ dependencies = [
  "tar",
  "thiserror",
  "tokio",
- "tracing",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "oskit-image"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
  "bytes",
  "flate2",
@@ -986,18 +981,14 @@ dependencies = [
 name = "oskit-net"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bytes",
- "futures-util",
  "libc",
  "rand 0.8.8",
  "serde",
- "serde_json",
  "smoltcp",
  "thiserror",
  "tokio",
  "tracing",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1015,18 +1006,13 @@ dependencies = [
 name = "oskit-store"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "bytes",
  "flate2",
- "hex",
  "libc",
- "oskit-proto",
  "ruzstd",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
- "tokio",
  "tracing",
  "uuid",
  "windows-sys 0.59.0",
@@ -1036,12 +1022,10 @@ dependencies = [
 name = "oskit-vmm"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "block2",
  "bytes",
  "dispatch2",
  "flate2",
- "futures-util",
  "hex",
  "libc",
  "objc2",

@@ -857,21 +857,19 @@ fn parse_copy_or_add(line_no: usize, rest: &str, allow_from: bool) -> Result<Cop
 
 fn parse_shell_or_exec(rest: &str) -> ShellOrExec {
     let trimmed = rest.trim();
-    if trimmed.starts_with('[') {
-        if let Ok(vec) = serde_json::from_str::<Vec<String>>(trimmed) {
+    if trimmed.starts_with('[')
+        && let Ok(vec) = serde_json::from_str::<Vec<String>>(trimmed) {
             return ShellOrExec::Exec(vec);
         }
-    }
     ShellOrExec::Shell(trimmed.to_string())
 }
 
 fn parse_json_or_words(rest: &str) -> Vec<String> {
     let trimmed = rest.trim();
-    if trimmed.starts_with('[') {
-        if let Ok(vec) = serde_json::from_str::<Vec<String>>(trimmed) {
+    if trimmed.starts_with('[')
+        && let Ok(vec) = serde_json::from_str::<Vec<String>>(trimmed) {
             return vec;
         }
-    }
     split_shell_words(trimmed)
 }
 

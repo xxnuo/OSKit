@@ -671,7 +671,7 @@ pub fn read_gpt_header(image_path: &Path) -> Result<GptHeaderInfo> {
         first_start = u64::from_le_bytes(entries[32..40].try_into().unwrap());
         first_end = u64::from_le_bytes(entries[40..48].try_into().unwrap());
         let units: Vec<u16> = entries[56..128]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .take_while(|&u| u != 0)
             .collect();
@@ -838,7 +838,7 @@ fn compute_layout(root: &DirNode, opts: &FatSeedOptions) -> Result<FsLayout> {
             else {
                 continue;
             };
-            if cluster_count < FAT32_MIN_CLUSTERS || cluster_count > FAT32_MAX_CLUSTERS {
+            if !(FAT32_MIN_CLUSTERS..=FAT32_MAX_CLUSTERS).contains(&cluster_count) {
                 continue;
             }
             let needed = estimate_clusters(root, true, spc as u64 * SECTOR_SIZE);
@@ -876,8 +876,8 @@ fn solve_fat32_geometry(partition_sectors: u64, spc: u8) -> Option<(u32, u32)> {
     let numer = 4u128 * (avail as u128 + 2 * spc_u64 as u128);
     let denom = SECTOR_SIZE as u128 * spc_u64 as u128 + 8u128;
     let start_f = (numer / denom) as u64;
-    let mut fat_sectors = start_f.saturating_sub(2).max(1);
-    for _ in 0..32 {
+    let first_fat = start_f.saturating_sub(2).max(1);
+    for fat_sectors in first_fat..first_fat.saturating_add(32) {
         let data_sectors = partition_sectors.checked_sub(res + 2 * fat_sectors)?;
         let clusters = data_sectors / spc_u64;
         let needed_fat = ((clusters + 2) * 4).div_ceil(SECTOR_SIZE);
@@ -887,7 +887,6 @@ fn solve_fat32_geometry(partition_sectors: u64, spc: u8) -> Option<(u32, u32)> {
             }
             return Some((fat_sectors as u32, clusters as u32));
         }
-        fat_sectors += 1;
     }
     None
 }
@@ -1163,7 +1162,7 @@ fn encode_lfn_entries(name: &str, short_name: &[u8; 11]) -> Vec<u8> {
     let checksum = lfn_checksum(short_name);
     let mut units: Vec<u16> = name.encode_utf16().collect();
     units.push(0x0000);
-    while units.len() % 13 != 0 {
+    while !units.len().is_multiple_of(13) {
         units.push(0xFFFF);
     }
     let count = units.len() / 13;
@@ -1496,7 +1495,7 @@ fn read_dir_entries(
     let mut lfn_parts: Vec<(u8, [u16; 13])> = Vec::new();
     let mut lfn_expected_checksum: Option<u8> = None;
 
-    for chunk in raw.chunks_exact(32) {
+    for chunk in raw.as_chunks::<32>().0 {
         let first = chunk[0];
         if first == 0x00 {
             break;
@@ -1707,7 +1706,7 @@ pub fn build_iso9660_joliet_seed_image(
             lba: 0,
         });
     }
-    files.sort_by(|a, b| a.flat_name.to_ascii_uppercase().cmp(&b.flat_name.to_ascii_uppercase()));
+    files.sort_by_key(|a| a.flat_name.to_ascii_uppercase());
 
     // Reserve LBAs: 0..16 system, 16 PVD, 17 Joliet SVD, 18 Terminator,
     // 19 PVD L-path, 20 PVD M-path, 21 Joliet L-path, 22 Joliet M-path, 23.. PVD root dir.
@@ -1786,7 +1785,7 @@ pub fn build_iso9660_joliet_seed_image(
         vd[0] = 2;
         vd[1..6].copy_from_slice(b"CD001");
         vd[6] = 1;
-        for chunk in vd[8..72].chunks_exact_mut(2) {
+        for chunk in vd[8..72].as_chunks_mut::<2>().0 {
             chunk.copy_from_slice(&0x0020u16.to_be_bytes());
         }
         for (i, u) in volume_label.encode_utf16().take(16).enumerate() {
@@ -1955,9 +1954,9 @@ pub fn locate_iso9660_file_extents(iso_path: &Path, rel_path: &str) -> Result<Ve
                     continue;
                 }
 
-                let mut name = if is_joliet && id_len % 2 == 0 {
+                let mut name = if is_joliet && id_len.is_multiple_of(2) {
                     let u16s: Vec<u16> = raw_id
-                        .chunks_exact(2)
+                        .as_chunks::<2>().0.iter()
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
                     String::from_utf16_lossy(&u16s)
@@ -1987,11 +1986,10 @@ pub fn locate_iso9660_file_extents(iso_path: &Path, rel_path: &str) -> Result<Ve
                 if let Some((base, _ver)) = name.split_once(';') {
                     name = base.to_string();
                 }
-                if let Some(stripped) = name.strip_suffix('.') {
-                    if !want_part.ends_with('.') {
+                if let Some(stripped) = name.strip_suffix('.')
+                    && !want_part.ends_with('.') {
                         name = stripped.to_string();
                     }
-                }
 
                 if name.eq_ignore_ascii_case(want_part) {
                     if is_last && !is_dir {

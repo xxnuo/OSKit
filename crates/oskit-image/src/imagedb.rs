@@ -818,15 +818,14 @@ impl ImageDb {
         }
 
         for digest in blobs_to_delete {
-            if let Ok(path) = self.blob_path(&digest) {
-                if path.exists() {
+            if let Ok(path) = self.blob_path(&digest)
+                && path.exists() {
                     let freed = sparse_allocated_bytes(&path);
                     if fs::remove_file(&path).is_ok() {
                         report.removed_blobs += 1;
                         report.freed_bytes += freed;
                     }
                 }
-            }
         }
 
         Ok(report)
@@ -857,15 +856,14 @@ impl ImageDb {
         let mut report = PruneReport::default();
         let all = self.list()?;
         for rec in all {
-            if rec.tags.is_empty() {
-                if let Ok(rem) = self.remove(&rec.id, true) {
+            if rec.tags.is_empty()
+                && let Ok(rem) = self.remove(&rec.id, true) {
                     if let Some(id) = rem.removed_image_id {
                         report.removed_images.push(id);
                     }
                     report.removed_blobs += rem.removed_blobs;
                     report.freed_bytes += rem.freed_bytes;
                 }
-            }
         }
 
         // Collect live image IDs, image directory hexes, and referenced blob hexes.
@@ -1307,11 +1305,10 @@ fn resolve_image_id<T: ReadableTable<&'static str, &'static str>>(
         for item in images.iter().map_err(db_err)? {
             let (k, _) = item.map_err(db_err)?;
             let id = k.value();
-            if let Some(hex_part) = id.strip_prefix("sha256:") {
-                if hex_part.starts_with(needle) {
+            if let Some(hex_part) = id.strip_prefix("sha256:")
+                && hex_part.starts_with(needle) {
                     return Ok(Some(id.to_string()));
                 }
-            }
         }
     }
     Ok(None)

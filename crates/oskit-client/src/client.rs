@@ -843,6 +843,7 @@ impl OskitClient {
     }
 
     /// `POST /build` — build an image with optional `--squash` flattening.
+    #[allow(clippy::too_many_arguments)]
     pub async fn build_image_with_opts(
         &self,
         context_dir_or_tar: impl Into<TarInput>,

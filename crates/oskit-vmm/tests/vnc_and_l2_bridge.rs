@@ -58,7 +58,7 @@ fn parse_dhcp_msg_type_and_yiaddr(frame: &[u8]) -> Option<(u8, [u8; 4])> {
         return None;
     }
     let bootp = &udp[8..];
-    if bootp[0] != 2 || &bootp[236..240] != &[99, 130, 83, 99] {
+    if bootp[0] != 2 || bootp[236..240] != [99, 130, 83, 99] {
         return None;
     }
     let yiaddr = [bootp[16], bootp[17], bootp[18], bootp[19]];

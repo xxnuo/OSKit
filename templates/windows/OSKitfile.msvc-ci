@@ -1,18 +1,37 @@
 # Official OSKit Windows 11 MSVC CI Runner Base Image Recipe
 # Intended for private/internal OCI registries after bootstrapping from an authorized ISO.
 
-ARG WIN_TAG=11
-FROM local-registry:5000/oskit/windows:${WIN_TAG}
+ARG BASE_IMAGE=oskit/windows-base:amd64
+ARG INSTALL_ONLINE_TOOLS=1
+ARG OFFLINE_TOOLS_DIR=
+FROM ${BASE_IMAGE}
 
 RESOURCES cpus=4 memory=8G disk=80G
 
 LABEL org.opencontainers.image.title="OSKit Windows 11 MSVC CI" \
       io.oskit.template="windows/msvc-ci"
 
-RUN powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \
-    "New-Item -ItemType Directory -Force -Path C:\workspace, C:\cache\cargo, C:\cache\rustup | Out-Null; \
+RUN powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \
+    "$ErrorActionPreference = 'Stop'; \
+     New-Item -ItemType Directory -Force -Path C:\workspace, C:\cache\cargo, C:\cache\rustup | Out-Null; \
      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-     Write-Host 'Install Visual Studio Build Tools, Git, and Rust toolchain via winget/offline bundle'"
+     if ('${OFFLINE_TOOLS_DIR}' -and (Test-Path '${OFFLINE_TOOLS_DIR}')) { \
+       Get-ChildItem -Path '${OFFLINE_TOOLS_DIR}' -Filter '*.exe' | ForEach-Object { \
+         Start-Process -FilePath $_.FullName -ArgumentList '/quiet /norestart' -Wait \
+       }; \
+     } elseif ('${INSTALL_ONLINE_TOOLS}' -eq '1') { \
+       if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { \
+         throw 'winget is not available; set INSTALL_ONLINE_TOOLS=0 or provide OFFLINE_TOOLS_DIR' \
+       }; \
+       $pkgs = @( \
+         'Git.Git', \
+         'Microsoft.VisualStudio.2022.BuildTools', \
+         'Rustlang.Rustup' \
+       ); \
+       foreach ($id in $pkgs) { \
+         winget install --id $id --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity; \
+       }; \
+     }"
 
 ENV CARGO_HOME=C:\cache\cargo \
     RUSTUP_HOME=C:\cache\rustup

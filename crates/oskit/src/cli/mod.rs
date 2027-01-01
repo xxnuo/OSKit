@@ -2,6 +2,7 @@
 //! `oskit compose`, and OSKit VM extension subcommands.
 
 pub mod autostart;
+pub mod completions;
 pub mod ext_handlers;
 pub mod handlers;
 pub mod service;
@@ -11,8 +12,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
+use crate::cli::completions::CompletionShell;
 use crate::paths::OskitPaths;
 
 #[derive(Debug, Parser)]
@@ -254,6 +256,11 @@ pub enum Commands {
     Doctor {
         #[arg(long)]
         json: bool,
+    },
+    /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `powershell`).
+    Completions {
+        #[arg(value_enum)]
+        shell: CompletionShell,
     },
 }
 
@@ -874,5 +881,10 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         Commands::Registry(sub) => ext_handlers::cmd_registry(&paths, host_override, sub).await,
         Commands::Storage(sub) => ext_handlers::cmd_storage(&paths, host_override, sub).await,
         Commands::Doctor { json } => ext_handlers::cmd_doctor(&paths, host_override, json).await,
+        Commands::Completions { shell } => {
+            let script = completions::generate_completions(shell, &Cli::command());
+            print!("{script}");
+            Ok(0)
+        }
     }
 }

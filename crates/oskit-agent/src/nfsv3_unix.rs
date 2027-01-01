@@ -1481,8 +1481,7 @@ impl NfsState {
         let budget = maxcount.max(512);
         let start_len = w.buf.len();
         let mut eof = true;
-        let mut emitted = 0usize;
-        for entry in all.iter().filter(|e| e.cookie > cookie) {
+        for (emitted, entry) in all.iter().filter(|e| e.cookie > cookie).enumerate() {
             let name_padded = (entry.name.len() + 3) & !3;
             let approx = if plus {
                 4 + 8 + 4 + name_padded + 8 + 4 + 84 + 4 + 12
@@ -1501,7 +1500,6 @@ impl NfsState {
                 w.put_post_op_attr(entry.attr.as_ref().map(|a| (a, entry.fh)), self.fsid);
                 w.put_post_op_fh((entry.fh != 0).then_some(entry.fh));
             }
-            emitted += 1;
         }
         w.put_bool(false);
         w.put_bool(eof);
@@ -1667,11 +1665,10 @@ impl NfsLoopbackServer {
                                             Ok(Some(m)) => m,
                                             Ok(None) | Err(_) => break,
                                         };
-                                        if let Some(reply) = st.dispatch_rpc(&msg) {
-                                            if write_rpc_record(&mut stream, &reply).is_err() {
+                                        if let Some(reply) = st.dispatch_rpc(&msg)
+                                            && write_rpc_record(&mut stream, &reply).is_err() {
                                                 break;
                                             }
-                                        }
                                     }
                                 });
                         }

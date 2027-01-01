@@ -171,11 +171,11 @@ impl StateDb {
         let txn = self.db.begin_write()?;
         let removed = {
             let mut tbl = txn.open_table(TABLE_CONTAINERS)?;
-            let val = tbl
+            
+            tbl
                 .remove(id)?
                 .map(|g| serde_json::from_str::<PersistedContainer>(g.value()))
-                .transpose()?;
-            val
+                .transpose()?
         };
         txn.commit()?;
         Ok(removed)
@@ -266,11 +266,11 @@ impl StateDb {
         let txn = self.db.begin_write()?;
         let removed = {
             let mut tbl = txn.open_table(TABLE_NETWORKS)?;
-            let val = tbl
+            
+            tbl
                 .remove(id)?
                 .map(|g| serde_json::from_str::<PersistedNetwork>(g.value()))
-                .transpose()?;
-            val
+                .transpose()?
         };
         txn.commit()?;
         Ok(removed)

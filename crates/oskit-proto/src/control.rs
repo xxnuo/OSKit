@@ -112,6 +112,7 @@ pub struct Tier2RootfsSpec {
 
 /// First-frame instance reconfiguration payload sent after SharedRam snapshot restore.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default)]
 pub struct InitInstanceRequest {
     pub entropy_seed: [u8; 32],
     #[serde(default)]
@@ -132,21 +133,6 @@ pub struct InitInstanceRequest {
     pub tier2_rootfs: Option<Tier2RootfsSpec>,
 }
 
-impl Default for InitInstanceRequest {
-    fn default() -> Self {
-        Self {
-            entropy_seed: [0u8; 32],
-            hostname: None,
-            network: None,
-            mounts: Vec::new(),
-            bind_mounts: Vec::new(),
-            env: Vec::new(),
-            unix_time_ns: None,
-            root_disk_resize: false,
-            tier2_rootfs: None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct InitInstanceResponse {

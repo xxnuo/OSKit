@@ -288,11 +288,11 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) ->
 /// Computes the RFC 1071 Internet checksum over `data`.
 pub fn ip_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for pair in &mut chunks {
-        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for pair in chunks {
+        sum += u16::from_be_bytes(*pair) as u32;
     }
-    if let Some(&rem) = chunks.remainder().first() {
+    if let Some(&rem) = remainder.first() {
         sum += (rem as u32) << 8;
     }
     while (sum >> 16) != 0 {
@@ -310,11 +310,11 @@ pub fn transport_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8])
     sum += u16::from_be_bytes([dst[2], dst[3]]) as u32;
     sum += proto as u32;
     sum += payload.len() as u32;
-    let mut chunks = payload.chunks_exact(2);
-    for pair in &mut chunks {
-        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    let (chunks, remainder) = payload.as_chunks::<2>();
+    for pair in chunks {
+        sum += u16::from_be_bytes(*pair) as u32;
     }
-    if let Some(&rem) = chunks.remainder().first() {
+    if let Some(&rem) = remainder.first() {
         sum += (rem as u32) << 8;
     }
     while (sum >> 16) != 0 {

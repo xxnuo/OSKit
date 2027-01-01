@@ -579,8 +579,8 @@ impl GatewayRunner {
                 self.handle_udp(frame, guest_mac, src_ip, dst_ip, l4).await;
             }
             IPPROTO_ICMP => {
-                if self.policy.is_gateway_or_host_alias(dst_ip) {
-                    if let Some(reply) = build_icmp_echo_reply(
+                if self.policy.is_gateway_or_host_alias(dst_ip)
+                    && let Some(reply) = build_icmp_echo_reply(
                         guest_mac,
                         self.gw_mac,
                         dst_ip.octets(),
@@ -589,7 +589,6 @@ impl GatewayRunner {
                     ) {
                         self.emit_to_switch(reply);
                     }
-                }
             }
             IPPROTO_TCP => {
                 self.handle_tcp(frame, l3, ihl, guest_mac, src_ip, dst_ip, l4)
@@ -612,13 +611,12 @@ impl GatewayRunner {
         }
         // 1. DHCPv4 (< 1 ms fast path).
         if let Some((dhcp_payload, req_mac)) = extract_dhcp_from_frame(full_frame) {
-            if let Some(lease) = self.directory.lookup_lease(&req_mac) {
-                if let Some(reply) =
+            if let Some(lease) = self.directory.lookup_lease(&req_mac)
+                && let Some(reply) =
                     handle_dhcp_payload(dhcp_payload, req_mac, self.gw_mac, &lease)
                 {
                     self.emit_to_switch(reply);
                 }
-            }
             return;
         }
 

@@ -1801,6 +1801,7 @@ pub(crate) async fn connect_qmp_with_child_check(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect_agent_with_child_check(
     endpoint: &AgentSerialEndpoint,
     vsock_cid: Option<u32>,

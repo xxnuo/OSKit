@@ -920,6 +920,7 @@ fn dir_sync_engine_bidirectional_and_readonly() {
     let mut perms = fs::metadata(ro_guest_tmp.path().join("host_new.txt"))
         .unwrap()
         .permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     fs::set_permissions(ro_guest_tmp.path().join("host_new.txt"), perms).unwrap();
     fs::write(ro_guest_tmp.path().join("host_new.txt"), b"tampered!").unwrap();

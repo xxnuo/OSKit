@@ -97,7 +97,7 @@ pub async fn cmd_volume(
             } else if is_json_format(format.as_deref()) {
                 println!("{}", serde_json::to_string_pretty(&resp.volumes)?);
             } else {
-                println!("{:<14} {}", "DRIVER", "VOLUME NAME");
+                println!("{:<14} VOLUME NAME", "DRIVER");
                 for v in resp.volumes {
                     println!("{:<14} {}", v.driver, v.name);
                 }
@@ -199,7 +199,7 @@ pub async fn cmd_network(
             } else if is_json_format(format.as_deref()) {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else {
-                println!("{:<16} {:<24} {:<12} {}", "NETWORK ID", "NAME", "DRIVER", "SCOPE");
+                println!("{:<16} {:<24} {:<12} SCOPE", "NETWORK ID", "NAME", "DRIVER");
                 for n in list {
                     println!(
                         "{:<16} {:<24} {:<12} {}",
@@ -367,7 +367,7 @@ pub async fn cmd_system(
                 println!("{}", serde_json::to_string_pretty(&df)?);
                 return Ok(0);
             }
-            println!("{:<18} {:<10} {}", "TYPE", "TOTAL", "SIZE");
+            println!("{:<18} {:<10} SIZE", "TYPE", "TOTAL");
             println!(
                 "{:<18} {:<10} {}",
                 "Images",
@@ -680,8 +680,8 @@ pub async fn cmd_snapshot(
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else {
                 println!(
-                    "{:<18} {:<30} {:<6} {:<10} {:<12} {}",
-                    "SNAPSHOT ID", "IMAGE", "CPUS", "RAM(MiB)", "DISK SIZE", "PLATFORM"
+                    "{:<18} {:<30} {:<6} {:<10} {:<12} PLATFORM",
+                    "SNAPSHOT ID", "IMAGE", "CPUS", "RAM(MiB)", "DISK SIZE"
                 );
                 for s in list {
                     let plat = format!(
@@ -983,8 +983,8 @@ pub async fn cmd_image(
                     }
                     let target_tag =
                         tag.unwrap_or_else(|| format!("oskit/windows-base:{target_arch}"));
-                    if let Some(ready_disk) = disk {
-                        if !prepare_only {
+                    if let Some(ready_disk) = disk
+                        && !prepare_only {
                             let resp = invoke_import_local(
                                 paths,
                                 host_override,
@@ -1008,7 +1008,6 @@ pub async fn cmd_image(
                             }
                             return Ok(0);
                         }
-                    }
 
                     let resolved_work_dir = work_dir
                         .unwrap_or_else(|| paths.root.join("bootstrap").join(format!("windows-{target_arch}")));
@@ -1103,8 +1102,8 @@ pub async fn cmd_image(
                     }
                     let target_tag =
                         tag.unwrap_or_else(|| format!("oskit/macos-base:{target_arch}"));
-                    if let Some(ready_disk) = disk {
-                        if !prepare_only {
+                    if let Some(ready_disk) = disk
+                        && !prepare_only {
                             let resp = invoke_import_local(
                                 paths,
                                 host_override,
@@ -1125,7 +1124,6 @@ pub async fn cmd_image(
                             }
                             return Ok(0);
                         }
-                    }
 
                     let preset = macos_version
                         .unwrap_or_else(|| "sequoia".to_string())
@@ -2043,6 +2041,7 @@ async fn run_linux_qemu_bootstrap(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_windows_qemu_with_qmp_supervisor(
     qemu_bin: &Path,
     args: &[String],
@@ -2095,7 +2094,7 @@ async fn run_windows_qemu_with_qmp_supervisor(
             tokio::select! {
                 _ = tick.tick() => {
                     loop_ticks = loop_ticks.wrapping_add(1);
-                    if loop_ticks % 20 == 0 {
+                    if loop_ticks.is_multiple_of(20) {
                         let _ = qmp
                             .execute(
                                 "screendump",
@@ -2247,11 +2246,10 @@ async fn run_macos_amd64_qemu_bootstrap(
         .build()
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     // Remove `-nic none` emitted when `networks` is empty since we attached `-netdev user,id=instnet`.
-    if let Some(pos) = args.iter().position(|a| a == "-nic") {
-        if pos + 1 < args.len() && args[pos + 1] == "none" {
+    if let Some(pos) = args.iter().position(|a| a == "-nic")
+        && pos + 1 < args.len() && args[pos + 1] == "none" {
             args.drain(pos..=pos + 1);
         }
-    }
 
     run_qemu_bootstrap_until_exit(
         &qemu_bin,

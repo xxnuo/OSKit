@@ -92,21 +92,20 @@ pub fn start_pid1_reaper(stop: Arc<AtomicBool>) {
             // Blocking waitpid(-1, ..., 0) wakes immediately on kernel SIGCHLD without hrtimer/nanosleep jitter.
             let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
             if pid > 0 {
-                if let Some((lock, cvar)) = PID1_REAPER.get() {
-                    if let Ok(mut st) = lock.lock() {
+                if let Some((lock, cvar)) = PID1_REAPER.get()
+                    && let Ok(mut st) = lock.lock() {
                         st.active_children = st.active_children.saturating_sub(1);
                         st.reaped.insert(pid, status);
                         cvar.notify_all();
                     }
-                }
             } else {
                 let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if err == libc::EINTR {
                     continue;
                 }
                 // ECHILD: block on futex Condvar (zero timer/nanosleep) until a child is spawned.
-                if let Some((lock, cvar)) = PID1_REAPER.get() {
-                    if let Ok(mut st) = lock.lock() {
+                if let Some((lock, cvar)) = PID1_REAPER.get()
+                    && let Ok(mut st) = lock.lock() {
                         while st.active_children == 0 && !stop.load(Ordering::Relaxed) {
                             st = match cvar.wait(st) {
                                 Ok(g) => g,
@@ -114,7 +113,6 @@ pub fn start_pid1_reaper(stop: Arc<AtomicBool>) {
                             };
                         }
                     }
-                }
             }
         }
     });
@@ -352,7 +350,7 @@ fn grow_gpt_or_mbr_partition_in_stream<F: Read + Write + Seek>(
         let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap()) as usize;
         let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
 
-        if num_entries == 0 || entry_size < 128 || entry_size > 1024 {
+        if num_entries == 0 || !(128..=1024).contains(&entry_size) {
             return Err(format!(
                 "unsupported GPT entry layout ({num_entries} x {entry_size})"
             ));
@@ -730,13 +728,12 @@ fn resize_linux_block_and_fs(
     mount_point: &str,
     warnings: &mut Vec<String>,
 ) -> bool {
-    if let Some((parent_disk, part_num)) = split_linux_partition_device(dev) {
-        if let Err(e) = grow_linux_partition(&parent_disk, part_num) {
+    if let Some((parent_disk, part_num)) = split_linux_partition_device(dev)
+        && let Err(e) = grow_linux_partition(&parent_disk, part_num) {
             warnings.push(format!(
                 "grow partition {dev} ({parent_disk} #{part_num}) failed: {e}"
             ));
         }
-    }
     let res = match fstype {
         "ext4" | "ext3" | "ext2" => {
             if let Some(bin) =
@@ -783,7 +780,7 @@ fn parse_macos_root_apfs_disks(info_text: &str) -> (Option<String>, Option<Strin
         if container_disk.is_none()
             && let Some(rest) = trimmed.strip_prefix("Part of Whole:")
         {
-            let tok = rest.trim().split_whitespace().next().unwrap_or("");
+            let tok = rest.split_whitespace().next().unwrap_or("");
             let dev = tok.strip_prefix("/dev/").unwrap_or(tok);
             if is_macos_whole_disk_name(dev) {
                 container_disk = Some(dev.to_string());
@@ -791,7 +788,7 @@ fn parse_macos_root_apfs_disks(info_text: &str) -> (Option<String>, Option<Strin
         } else if physical_whole.is_none()
             && let Some(rest) = trimmed.strip_prefix("APFS Physical Store:")
         {
-            let tok = rest.trim().split_whitespace().next().unwrap_or("");
+            let tok = rest.split_whitespace().next().unwrap_or("");
             let dev = tok.strip_prefix("/dev/").unwrap_or(tok);
             if let Some(after_disk) = dev.strip_prefix("disk") {
                 let num_end = after_disk
@@ -1225,11 +1222,10 @@ pub(super) fn impl_setup_tier2_rootfs(
                 )
             })
             .unwrap_or(-1);
-        if proc_rc != 0 {
-            if let Err(e) = linux_bind_mount("/proc", &chroot_proc, true) {
+        if proc_rc != 0
+            && let Err(e) = linux_bind_mount("/proc", &chroot_proc, true) {
                 warnings.push(e);
             }
-        }
 
         for (src, rel, rec) in [
             ("/sys", "sys", true),
@@ -1238,11 +1234,10 @@ pub(super) fn impl_setup_tier2_rootfs(
             ("/dev/shm", "dev/shm", false),
         ] {
             let dst = format!("{TIER2_CHROOT_DIR}/{rel}");
-            if Path::new(src).exists() {
-                if let Err(e) = linux_bind_mount(src, &dst, rec) {
+            if Path::new(src).exists()
+                && let Err(e) = linux_bind_mount(src, &dst, rec) {
                     warnings.push(e);
                 }
-            }
         }
 
         sync_file_into_chroot("/etc/resolv.conf", &format!("{TIER2_CHROOT_DIR}/etc/resolv.conf"));
@@ -1499,20 +1494,18 @@ fn configure_network(net: &NetConfig, warnings: &mut Vec<String>) -> bool {
                     ok = false;
                 }
             }
-            if let Some(ref ip_cidr) = net.ip_cidr {
-                if let Err(e) = run_cmd("ip", &["addr", "replace", ip_cidr, "dev", &iface]) {
+            if let Some(ref ip_cidr) = net.ip_cidr
+                && let Err(e) = run_cmd("ip", &["addr", "replace", ip_cidr, "dev", &iface]) {
                     warnings.push(e);
                     ok = false;
                 }
-            }
-            if let Some(ref gw) = net.gateway {
-                if let Err(e) =
+            if let Some(ref gw) = net.gateway
+                && let Err(e) =
                     run_cmd("ip", &["route", "replace", "default", "via", gw, "dev", &iface])
                 {
                     warnings.push(e);
                     ok = false;
                 }
-            }
         }
         if !net.dns.is_empty() {
             let content: String = net
@@ -1962,11 +1955,10 @@ fn try_linux_mount(dev: &str, spec: &MountSpec) -> Result<(), String> {
         cmd.args(["-o", &opts.join(",")]);
     }
     cmd.args([dev, &spec.target]);
-    if let Ok(st) = cmd.status() {
-        if st.success() {
+    if let Ok(st) = cmd.status()
+        && st.success() {
             return Ok(());
         }
-    }
     Err(last_err)
 }
 
@@ -2711,8 +2703,8 @@ fn decode_wait_status(status: libc::c_int) -> (i32, Option<i32>) {
 impl ProcessWaiter for UnixWaiter {
     fn wait(self: Box<Self>) -> (i32, Option<i32>) {
         #[cfg(target_os = "linux")]
-        if let Some((lock, cvar)) = PID1_REAPER.get() {
-            if let Ok(mut st) = lock.lock() {
+        if let Some((lock, cvar)) = PID1_REAPER.get()
+            && let Ok(mut st) = lock.lock() {
                 loop {
                     if let Some(status) = st.reaped.remove(&self.pid) {
                         return decode_wait_status(status);
@@ -2723,7 +2715,6 @@ impl ProcessWaiter for UnixWaiter {
                     };
                 }
             }
-        }
         let mut status: libc::c_int = 0;
         loop {
             let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
@@ -2821,11 +2812,10 @@ fn resolve_executable(
 }
 
 fn resolve_user_ids(user: &str, chroot_root: Option<&str>) -> io::Result<(libc::uid_t, libc::gid_t)> {
-    if let Some((uid_s, gid_s)) = user.split_once(':') {
-        if let (Ok(u), Ok(g)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
+    if let Some((uid_s, gid_s)) = user.split_once(':')
+        && let (Ok(u), Ok(g)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
             return Ok((u, g));
         }
-    }
     if let Ok(u) = user.parse::<u32>() {
         return Ok((u, u));
     }
@@ -2929,7 +2919,7 @@ pub(super) fn impl_spawn_exec(
     if req.tty {
         let mut master: libc::c_int = -1;
         let mut slave: libc::c_int = -1;
-        let mut ws = libc::winsize {
+        let ws = libc::winsize {
             ws_row: req.rows.max(1),
             ws_col: req.cols.max(1),
             ws_xpixel: 0,
@@ -2941,7 +2931,7 @@ pub(super) fn impl_spawn_exec(
                 &mut slave,
                 ptr::null_mut(),
                 ptr::null_mut(),
-                &mut ws,
+                &ws,
             )
         };
         if rc != 0 {
@@ -3029,13 +3019,12 @@ pub(super) fn impl_spawn_exec(
                 }
             }
 
-            if let Some(ref dir) = chdir_cstr {
-                if libc::chdir(dir.as_ptr()) != 0 {
+            if let Some(ref dir) = chdir_cstr
+                && libc::chdir(dir.as_ptr()) != 0 {
                     let errno = (*__errno_location_compat()).to_le_bytes();
                     libc::write(err_fd, errno.as_ptr().cast(), 4);
                     libc::_exit(127);
                 }
-            }
 
             if let Some((uid, gid)) = uid_gid {
                 let cur_uid = libc::geteuid();
@@ -3084,12 +3073,11 @@ pub(super) fn impl_spawn_exec(
     }
 
     #[cfg(target_os = "linux")]
-    if let Some((lock, cvar)) = PID1_REAPER.get() {
-        if let Ok(mut st) = lock.lock() {
+    if let Some((lock, cvar)) = PID1_REAPER.get()
+        && let Ok(mut st) = lock.lock() {
             st.active_children += 1;
             cvar.notify_all();
         }
-    }
 
     let signal: Arc<dyn SignalControl> = Arc::new(UnixSignal { pid });
     let waiter: Box<dyn ProcessWaiter> = Box::new(UnixWaiter { pid });

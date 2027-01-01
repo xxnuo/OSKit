@@ -411,22 +411,20 @@ pub fn decompress_zstd_chunk_to_sparse<R: Read>(
     io::copy(&mut hashing, &mut io::sink())?;
     let (compressed_digest, _) = hashing.finalize();
 
-    if let Some(expected) = expected_compressed_digest {
-        if compressed_digest != expected {
+    if let Some(expected) = expected_compressed_digest
+        && compressed_digest != expected {
             return Err(ImageError::DigestMismatch {
                 expected: expected.to_string(),
                 actual: compressed_digest,
             });
         }
-    }
-    if let Some(expected) = expected_raw_sha256 {
-        if raw_digest != expected {
+    if let Some(expected) = expected_raw_sha256
+        && raw_digest != expected {
             return Err(ImageError::DigestMismatch {
                 expected: expected.to_string(),
                 actual: raw_digest,
             });
         }
-    }
     Ok((raw_digest, raw_bytes))
 }
 
@@ -942,14 +940,13 @@ fn unpack_boot_tar_zstd_with_limit<R: Read>(
         digest
     };
 
-    if let Some(expected) = expected_digest {
-        if digest != expected {
+    if let Some(expected) = expected_digest
+        && digest != expected {
             return Err(ImageError::DigestMismatch {
                 expected: expected.to_string(),
                 actual: digest,
             });
         }
-    }
 
     fs::create_dir_all(dest_dir)?;
     let dest_root = fs::canonicalize(dest_dir)?;

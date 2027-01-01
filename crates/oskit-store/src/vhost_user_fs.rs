@@ -609,8 +609,7 @@ mod unix_impl {
             }
             let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             if page_size <= 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
+                return Err(io::Error::other(
                     "failed to query OS page size",
                 ));
             }
@@ -2029,7 +2028,7 @@ mod unix_impl {
                     updates.push((ino, p.clone(), format!("{new_path}/{rest}")));
                 }
             }
-            for &(_, ref old_p, _) in &updates {
+            for (_, old_p, _) in &updates {
                 self.by_path.remove(old_p);
             }
             for (ino, _, new_p) in updates {

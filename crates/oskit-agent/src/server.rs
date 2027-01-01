@@ -62,6 +62,12 @@ impl AgentState {
     }
 }
 
+impl Default for AgentState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct FrameWriter {
     inner: Mutex<Option<Box<dyn Write + Send>>>,
 }
@@ -416,8 +422,8 @@ pub fn serve_connection(
                         Some(Session::Exec(s)) => s.pty.clone(),
                         _ => None,
                     });
-                    if let Some(pty) = pty {
-                        if let Err(e) = pty.resize(rs.cols, rs.rows) {
+                    if let Some(pty) = pty
+                        && let Err(e) = pty.resize(rs.cols, rs.rows) {
                             writer.send_error(
                                 Opcode::ResizePty,
                                 hdr.stream_id,
@@ -425,7 +431,6 @@ pub fn serve_connection(
                                 e.to_string(),
                             );
                         }
-                    }
                 }
                 Err(e) => writer.send_error(Opcode::ResizePty, hdr.stream_id, 22, e.to_string()),
             },
@@ -435,8 +440,8 @@ pub fn serve_connection(
                         Some(Session::Exec(s)) => Some(Arc::clone(&s.signal)),
                         _ => None,
                     });
-                    if let Some(ctl) = ctl {
-                        if let Err(e) = ctl.send_signal(sig.signal) {
+                    if let Some(ctl) = ctl
+                        && let Err(e) = ctl.send_signal(sig.signal) {
                             writer.send_error(
                                 Opcode::Signal,
                                 hdr.stream_id,
@@ -444,7 +449,6 @@ pub fn serve_connection(
                                 e.to_string(),
                             );
                         }
-                    }
                 }
                 Err(e) => writer.send_error(Opcode::Signal, hdr.stream_id, 22, e.to_string()),
             },
@@ -562,19 +566,17 @@ pub fn serve_connection(
         for (_, session) in map.drain() {
             match session {
                 Session::Exec(s) => {
-                    if let Ok(mut tx) = s.stdin_tx.lock() {
-                        if let Some(ch) = tx.take() {
+                    if let Ok(mut tx) = s.stdin_tx.lock()
+                        && let Some(ch) = tx.take() {
                             let _ = ch.send(StdinMsg::Close);
                         }
-                    }
                     let _ = s.signal.send_signal(9);
                 }
                 Session::ArchivePut(s) => {
-                    if let Ok(mut tx) = s.tx.lock() {
-                        if let Some(ch) = tx.take() {
+                    if let Ok(mut tx) = s.tx.lock()
+                        && let Some(ch) = tx.take() {
                             let _ = ch.send(ArchiveMsg::End);
                         }
-                    }
                 }
             }
         }
@@ -861,11 +863,10 @@ fn handle_archive_put_end(stream_id: u64, writer: &Arc<FrameWriter>, sessions: &
         return;
     };
 
-    if let Ok(mut tx_opt) = session.tx.lock() {
-        if let Some(tx) = tx_opt.take() {
+    if let Ok(mut tx_opt) = session.tx.lock()
+        && let Some(tx) = tx_opt.take() {
             let _ = tx.send(ArchiveMsg::End);
         }
-    }
     let worker = session.worker.lock().ok().and_then(|mut w| w.take());
     match worker {
         Some(handle) => match handle.join() {

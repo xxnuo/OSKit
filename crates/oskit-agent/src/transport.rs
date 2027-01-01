@@ -163,11 +163,10 @@ mod unix {
         {
             let content = fs::read_to_string("/proc/cmdline").ok()?;
             for tok in content.split_whitespace() {
-                if let Some(val) = tok.strip_prefix("oskit.port=") {
-                    if let Ok(port) = val.parse::<u32>() {
+                if let Some(val) = tok.strip_prefix("oskit.port=")
+                    && let Ok(port) = val.parse::<u32>() {
                         return Some(port);
                     }
-                }
             }
             None
         }
@@ -413,11 +412,10 @@ mod unix {
             let named = format!("/dev/virtio-ports/{VIRTIO_SERIAL_NAME}");
             for candidate in [named.as_str(), "/dev/vport0p1"] {
                 let p = Path::new(candidate);
-                if p.exists() {
-                    if let Ok(t) = open_virtio_serial(p) {
+                if p.exists()
+                    && let Ok(t) = open_virtio_serial(p) {
                         return Ok(t);
                     }
-                }
             }
         }
 

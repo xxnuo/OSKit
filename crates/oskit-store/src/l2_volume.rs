@@ -877,7 +877,7 @@ impl VolumeManager {
                 return Err((err, session));
             }
         };
-        let _meta_lock = match OsFileLock::try_lock_exclusive(&meta_lock_path) {
+        let _meta_lock = match OsFileLock::lock_exclusive(&meta_lock_path) {
             Ok(lock) => lock,
             Err(e) => {
                 let err = StoreError::VolumeConflict {

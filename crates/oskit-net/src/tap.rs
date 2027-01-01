@@ -167,11 +167,10 @@ fn check_cap_net_admin() -> bool {
     const CAP_NET_ADMIN_BIT: u32 = 12;
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
-            if let Some(hex) = line.strip_prefix("CapEff:") {
-                if let Ok(mask) = u64::from_str_radix(hex.trim(), 16) {
+            if let Some(hex) = line.strip_prefix("CapEff:")
+                && let Ok(mask) = u64::from_str_radix(hex.trim(), 16) {
                     return (mask & (1u64 << CAP_NET_ADMIN_BIT)) != 0;
                 }
-            }
         }
     }
     unsafe { libc::geteuid() == 0 }

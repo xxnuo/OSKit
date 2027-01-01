@@ -92,14 +92,13 @@ impl ImageRef {
             });
         }
 
-        if let Some(ref t) = tag {
-            if t.is_empty() || t.contains('/') {
+        if let Some(ref t) = tag
+            && (t.is_empty() || t.contains('/')) {
                 return Err(ImageError::InvalidReference {
                     input: input.to_string(),
                     reason: format!("invalid tag '{t}'"),
                 });
             }
-        }
 
         let repository = if registry == DEFAULT_REGISTRY && !repository.contains('/') {
             format!("{DEFAULT_NAMESPACE}/{repository}")
@@ -230,18 +229,15 @@ pub fn validate_digest(digest: &str) -> Result<()> {
 /// Strips port from a host string (handling `[::1]:5000` and `host:port`).
 pub fn strip_port(host: &str) -> &str {
     let trimmed = host.trim();
-    if let Some(after_open) = trimmed.strip_prefix('[') {
-        if let Some((ip, _)) = after_open.split_once(']') {
+    if let Some(after_open) = trimmed.strip_prefix('[')
+        && let Some((ip, _)) = after_open.split_once(']') {
             return ip;
         }
-    }
-    if trimmed.matches(':').count() == 1 {
-        if let Some((h, port)) = trimmed.rsplit_once(':') {
-            if port.chars().all(|c| c.is_ascii_digit()) {
+    if trimmed.matches(':').count() == 1
+        && let Some((h, port)) = trimmed.rsplit_once(':')
+            && port.chars().all(|c| c.is_ascii_digit()) {
                 return h;
             }
-        }
-    }
     trimmed
 }
 

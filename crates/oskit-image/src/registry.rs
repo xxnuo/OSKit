@@ -1541,11 +1541,10 @@ pub fn load_docker_config_auths() -> HashMap<String, String> {
         return out;
     };
     for (host, entry) in auths {
-        if let Some(auth) = entry.get("auth").and_then(|v| v.as_str()) {
-            if !auth.is_empty() {
+        if let Some(auth) = entry.get("auth").and_then(|v| v.as_str())
+            && !auth.is_empty() {
                 out.insert(host.trim().to_ascii_lowercase(), auth.to_string());
             }
-        }
     }
     out
 }

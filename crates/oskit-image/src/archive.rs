@@ -619,8 +619,7 @@ fn import_uncompressed_tar<R: Read>(db: &ImageDb, reader: R) -> Result<ArchiveIm
         }
 
         // Phase 1: Validate all referenced manifests and blobs before mutating `db`.
-        let mut to_import: Vec<(String, OciImageManifest, Vec<u8>, Vec<u8>, Vec<String>)> =
-            Vec::new();
+        let mut to_import: Vec<StagedOciManifest> = Vec::new();
         let mut active_indexes: BTreeSet<String> = BTreeSet::new();
         collect_oci_index_manifests(
             db,
@@ -678,6 +677,9 @@ fn import_uncompressed_tar<R: Read>(db: &ImageDb, reader: R) -> Result<ArchiveIm
     ))
 }
 
+type StagedOciManifest = (String, OciImageManifest, Vec<u8>, Vec<u8>, Vec<String>);
+
+#[allow(clippy::too_many_arguments)]
 fn collect_oci_index_manifests(
     db: &ImageDb,
     index: &OciImageIndex,
@@ -686,7 +688,7 @@ fn collect_oci_index_manifests(
     tags_by_config_hex: &BTreeMap<String, Vec<String>>,
     depth: usize,
     active_indexes: &mut BTreeSet<String>,
-    out: &mut Vec<(String, OciImageManifest, Vec<u8>, Vec<u8>, Vec<String>)>,
+    out: &mut Vec<StagedOciManifest>,
 ) -> Result<()> {
     if depth > MAX_OCI_INDEX_DEPTH {
         return Err(ImageError::InvalidManifest(format!(

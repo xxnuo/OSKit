@@ -475,16 +475,15 @@ pub async fn serve_connection<H: RequestHandler>(io: BoxIo, handler: Arc<H>) {
             return;
         }
 
-        if head.expects_continue && head.framing != BodyFraming::None && !head.http10 {
-            if stream
+        if head.expects_continue && head.framing != BodyFraming::None && !head.http10
+            && (stream
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                 .await
                 .is_err()
-                || stream.flush().await.is_err()
+                || stream.flush().await.is_err())
             {
                 return;
             }
-        }
 
         let is_stream_upload = is_streaming_upload_route(&head.method, &head.path);
 

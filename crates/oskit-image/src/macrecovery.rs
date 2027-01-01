@@ -1758,8 +1758,8 @@ fn patch_recovery_chunk_in_place(buf: &mut [u8]) -> Result<(usize, usize, usize)
     }
 
     // 1. Pristine Sequoia 15 `rc.cdrom.sh` (`#!/bin/sh\n` .. `bs-early-tasks "$1"\n`).
-    if let Some(marker_pos) = find_subslice(buf, SEQUOIA_RC_MARKER) {
-        if let Some(start) = buf[..marker_pos]
+    if let Some(marker_pos) = find_subslice(buf, SEQUOIA_RC_MARKER)
+        && let Some(start) = buf[..marker_pos]
             .windows(SEQUOIA_RC_START.len())
             .rposition(|w| w == SEQUOIA_RC_START)
             && let Some(rel_end) = find_subslice(&buf[marker_pos..], SEQUOIA_RC_END)
@@ -1772,7 +1772,6 @@ fn patch_recovery_chunk_in_place(buf: &mut [u8]) -> Result<(usize, usize, usize)
                 return Ok((rc_hits, rec_hits, rec_seen));
             }
         }
-    }
 
     // 2. Pre-patched Sequoia 15 `rc.cdrom.sh` (`#!/bin/sh\nif [ ! -e /tmp/.rc_cdrom_done ];then ` .. `\0`).
     if let Some(start) = find_subslice(buf, PREPATCHED_SEQUOIA_PREFIX)

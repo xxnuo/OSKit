@@ -171,7 +171,7 @@ fn try_decode_chunked(data: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
 }
 
-fn query_val<'a>(query: &'a str, key: &str) -> Option<String> {
+fn query_val(query: &str, key: &str) -> Option<String> {
     for kv in query.split('&') {
         if let Some((k, v)) = kv.split_once('=')
             && k == key
@@ -187,15 +187,14 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(hex_s) = std::str::from_utf8(&b[i + 1..i + 3])
+        if b[i] == b'%' && i + 2 < b.len()
+            && let Ok(hex_s) = std::str::from_utf8(&b[i + 1..i + 3])
                 && let Ok(val) = u8::from_str_radix(hex_s, 16)
             {
                 out.push(val);
                 i += 3;
                 continue;
             }
-        }
         out.push(b[i]);
         i += 1;
     }
@@ -263,8 +262,8 @@ fn handle_registry_req(
         }
     }
 
-    if let Some((repo, _)) = rest.split_once("/blobs/uploads") {
-        if method == "POST" {
+    if let Some((repo, _)) = rest.split_once("/blobs/uploads")
+        && method == "POST" {
             st.upload_seq += 1;
             let uid = format!("up-{}", st.upload_seq);
             st.uploads.insert(uid.clone(), Vec::new());
@@ -275,7 +274,6 @@ fn handle_registry_req(
                 b"",
             );
         }
-    }
 
     if let Some((_, digest)) = rest.split_once("/blobs/") {
         let key = percent_decode(digest);

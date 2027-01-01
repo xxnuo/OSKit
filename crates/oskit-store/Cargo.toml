@@ -6,19 +6,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-oskit-proto = { workspace = true, features = ["tokio"] }
-anyhow = { workspace = true }
 thiserror = { workspace = true }
-bytes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
 tracing = { workspace = true }
-sha2 = { workspace = true }
-hex = { workspace = true }
 uuid = { workspace = true }
 flate2 = { workspace = true }
 ruzstd = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

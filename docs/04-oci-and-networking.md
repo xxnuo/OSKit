@@ -99,7 +99,7 @@
 语法直观对齐 `Dockerfile`，专为完整操作系统扩展了 `RESOURCES` 与 `WARMUP` 指令：
 
 ```dockerfile
-FROM ghcr.io/oskit/ubuntu:24.04
+FROM oskit/linux-base:amd64
 
 # 指定构建期与未来运行期的推荐默认硬件规格
 RESOURCES cpus=4 memory=8G disk=80G
@@ -130,8 +130,8 @@ WARMUP SNAPSHOT
 ### 2.2 交互式定制：`oskit commit`
 
 对于某些必须在图形界面或复杂交互安装器下配置的软件（例如特定版本的 Xcode 组件、Windows 专有驱动或闭源编译 SDK）：
-1. 启动交互式定制实例（可选开启本地 VNC 端口排障查看画面）：`oskit run -it --name win-sdk --vnc 127.0.0.1:5900 ghcr.io/oskit/windows:11 pwsh`
-2. 安装调试完毕后执行：`oskit commit win-sdk ghcr.io/myorg/runner-win-msvc:2026`
+1. 启动交互式定制实例（可选开启本地 VNC 端口排障查看画面）：`oskit run -it --name win-sdk --vnc 127.0.0.1:5900 oskit/windows-base:amd64 pwsh`
+2. 安装调试完毕后执行：`oskit commit win-sdk 127.0.0.1:5000/ci/runner-win-msvc:2026`
 3. OSKit 自动调用 `oskit-agent` 执行 `fstrim`/文件静默刷盘，提取增量块生成全新 OCI 镜像。
 
 ### 2.3 三大操作系统基准镜像制备与合规策略
@@ -140,7 +140,7 @@ WARMUP SNAPSHOT
 |---|---|---|
 | **Linux** | `amd64`, `arm64` | 官方提供自动化脚本从 Ubuntu 24.04 / Debian 13 / Alpine 云镜像注入定制 6.18 极速内核与 `oskit-agent`，可直接公开发布至公开 OCI Registry |
 | **Windows** | `amd64`, `arm64` | 提供 `oskit image bootstrap windows` 一键构建器：自动拉取微软官方评估版/正式版 ISO（支持传入企业自有授权 ISO），自动合成无人值守 `autounattend.xml`、注入签名 `virtio-win` 全套驱动与 `oskit-agent` 服务、关闭 Defender/SysMain/动画与 TPM 阻断，生成的镜像推送到团队**私有** OCI Registry 内部复用 |
-| **macOS** | `amd64`, `arm64` | **严守零 Apple 版权文件公开发布红线**（延续 `anymacfs` 合规准则）：OSKit 公开仓库仅分发开源构建配方、`OpenCore` 引导配置与 `oskit-agent`；用户或内网构建机执行 `oskit image bootstrap macos --version sequoia` 直接从 Apple 官方 CDN 下载并做 ChunkList 签名校验（`macos/amd64` 构建 Q35+AppleSMC 镜像，`macos/arm64` 在 Mac 上通过官方 `.ipsw` 构建 VZ 镜像），产物仅存入本机或团队**内网私有** OCI Registry |
+| **macOS** | `amd64`, `arm64` | **严守零 Apple 版权文件公开发布红线**（延续 `anymacfs` 合规准则）：OSKit 公开仓库仅分发开源构建配方、`OpenCore` / `Ambrosia` 引导配置与 `oskit-agent`；用户或内网构建机执行 `oskit image bootstrap macos --arch arm64 --ipsw <UniversalMac_Restore.ipsw>`（或 `--arch amd64 --version sequoia`）直接从 Apple 官方 `.ipsw` / CDN 获取并校验完整性。其中 `macos/amd64` 构建 Q35+AppleSMC 镜像；**`macos/arm64` 已支持全部 6 类宿主机免真 Mac 离线制盘与通用 `vmapple + Ambrosia` 引导**（`darwin/arm64` 宿主机同时保留原生 Apple VZ 双擎），产物仅存入本机或团队**内网私有** OCI Registry |
 
 ---
 

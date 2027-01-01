@@ -531,13 +531,12 @@ fn read_mux_file_streaming(
                 _ => {}
             }
         }
-        if let Some(until_ms) = opts.until_ms {
-            if let Some(ts) = timestamp_ms
+        if let Some(until_ms) = opts.until_ms
+            && let Some(ts) = timestamp_ms
                 && ts > until_ms
             {
                 continue;
             }
-        }
 
         let data = Bytes::from(payload);
 

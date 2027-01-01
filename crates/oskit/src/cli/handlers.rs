@@ -264,8 +264,8 @@ pub async fn cmd_ps(
     }
 
     println!(
-        "{:<14} {:<26} {:<22} {:<16} {}",
-        "CONTAINER ID", "IMAGE", "COMMAND", "STATUS", "NAMES"
+        "{:<14} {:<26} {:<22} {:<16} NAMES",
+        "CONTAINER ID", "IMAGE", "COMMAND", "STATUS"
     );
     for c in list {
         let short_id = &c.id[..c.id.len().min(12)];
@@ -668,8 +668,8 @@ pub async fn cmd_images(
     }
 
     println!(
-        "{:<34} {:<16} {:<16} {}",
-        "REPOSITORY", "TAG", "IMAGE ID", "SIZE"
+        "{:<34} {:<16} {:<16} SIZE",
+        "REPOSITORY", "TAG", "IMAGE ID"
     );
     for img in list {
         let short_id = short_digest(&img.id);

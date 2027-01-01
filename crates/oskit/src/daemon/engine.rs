@@ -686,11 +686,10 @@ impl OskitEngine {
         let secs = now_unix_secs();
         let nanos = now_unix_nanos();
         let from = attributes.get("image").cloned();
-        if obj_type == "container" && !attributes.contains_key("name") {
-            if let Ok(Some(c)) = self.state_db.find_container(actor_id) {
+        if obj_type == "container" && !attributes.contains_key("name")
+            && let Ok(Some(c)) = self.state_db.find_container(actor_id) {
                 attributes.insert("name".to_string(), c.name);
             }
-        }
         let ev = EventMessage {
             r#type: obj_type.to_string(),
             action: action.to_string(),
@@ -1105,7 +1104,7 @@ impl OskitEngine {
             cmd.arg("-L")
                 .arg(share)
                 .args(["-machine", "none", "-accel", "rootstock,check=26.6.2"]);
-            return cmd.output().is_ok_and(|o| o.status.success());
+            cmd.output().is_ok_and(|o| o.status.success())
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
@@ -1566,7 +1565,7 @@ impl OskitEngine {
             open_stdin: create_req.open_stdin,
             stdin_once: create_req.stdin_once,
             env: Some(merged_env),
-            cmd: create_req.cmd.clone().or_else(|| {
+            cmd: create_req.cmd.clone().or({
                 if effective_cmd.is_empty() {
                     None
                 } else {
@@ -2250,15 +2249,14 @@ impl OskitEngine {
                     .ok()
                     .flatten()
                     .is_some_and(|pn| pn.driver.eq_ignore_ascii_case("tap-vhost"));
-            if net_is_tap {
-                if let Err(e) = ensure_tap_vhost_available() {
+            if net_is_tap
+                && let Err(e) = ensure_tap_vhost_available() {
                     for net in &attached_networks {
                         net.detach_vm(&container.id).await;
                     }
                     self.finalize_volume_leases(volume_leases, false);
                     return Err(HttpError::bad_request(e.to_string()));
                 }
-            }
             let short_id = container.id[..12].to_string();
             if !aliases.contains(&short_id) {
                 aliases.push(short_id);
@@ -5055,8 +5053,7 @@ impl OskitEngine {
             let (mut rd, mut wr) = tokio::io::split(io);
             let stdin_tx = handle.stdin_tx.take();
 
-            let stdin_pump = if let Some(tx) = stdin_tx {
-                Some(tokio::spawn(async move {
+            let stdin_pump = stdin_tx.map(|tx| tokio::spawn(async move {
                     let mut buf = [0u8; 8192];
                     loop {
                         match rd.read(&mut buf).await {
@@ -5068,10 +5065,7 @@ impl OskitEngine {
                             }
                         }
                     }
-                }))
-            } else {
-                None
-            };
+                }));
 
             let mut out_open = true;
             let mut resize_open = true;
@@ -5730,7 +5724,7 @@ fn event_matches_filters(
         }
         let ok = match k.as_str() {
             "type" => vals.iter().any(|v| ev.r#type.eq_ignore_ascii_case(v)),
-            "event" => vals.iter().any(|v| ev.action == *v),
+            "event" => vals.contains(&ev.action),
             "container" => {
                 let actor = ev.actor.as_ref();
                 vals.iter().any(|v| {

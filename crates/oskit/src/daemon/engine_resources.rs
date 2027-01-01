@@ -44,6 +44,12 @@ use uuid::Uuid;
 use crate::api_types::{
     ImagePruneResponse, LocalImageImportRequest, LocalImageImportResponse, NetworkPruneResponse,
 };
+
+type RunningVmVolumeEntry = (
+    String,
+    Arc<crate::daemon::engine::ActiveContainerRuntime>,
+    Vec<(String, VolumeMountMode)>,
+);
 use crate::daemon::builder::{
     BuildRequestParams, export_instance_disk_to_raw, run_build_pipeline,
 };
@@ -2683,11 +2689,7 @@ impl OskitEngine {
         let mut details = Vec::new();
 
         // 1. Trigger online `trim_fs` + `sync_fs` (5s timeout) on running VMs first.
-        let running_vms: Vec<(
-            String,
-            Arc<crate::daemon::engine::ActiveContainerRuntime>,
-            Vec<(String, VolumeMountMode)>,
-        )> = {
+        let running_vms: Vec<RunningVmVolumeEntry> = {
             let guard = self.running.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .iter()
@@ -2783,11 +2785,7 @@ impl OskitEngine {
     async fn reclaim_single_volume(
         &self,
         vol_name: &str,
-        running_vms: &[(
-            String,
-            Arc<crate::daemon::engine::ActiveContainerRuntime>,
-            Vec<(String, VolumeMountMode)>,
-        )],
+        running_vms: &[RunningVmVolumeEntry],
     ) -> Result<(u64, String), HttpError> {
         let active_excl = running_vms.iter().find_map(|(_, rt, vols)| {
             vols.iter()

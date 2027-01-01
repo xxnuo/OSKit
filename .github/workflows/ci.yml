@@ -1,0 +1,244 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Check, Clippy & Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch QEMU submodule history for patch verification
+        run: git submodule update --init --depth 50 QEMU
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting of changed Rust files
+        if: github.event_name == 'pull_request'
+        run: |
+          CHANGED_RS="$(git diff --name-only --diff-filter=ACMR "${{ github.event.pull_request.base.sha }}"..."${{ github.sha }}" -- '*.rs' || true)"
+          if [ -n "$CHANGED_RS" ]; then
+            echo "$CHANGED_RS" | xargs rustfmt --edition 2024 --check
+          fi
+
+      - name: Verify install.sh syntax
+        run: bash -n install.sh
+
+      - name: Verify QEMU custom patches match submodule
+        run: python3 qemu-custom/scripts/sync-patches.py --verify
+
+      - name: Clippy workspace (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace (non-KVM / CI-safe suite)
+        run: |
+          cargo test --workspace -- \
+            --skip e2e_real_kvm_daemon_cold_warm_snapshot_exec_cp_and_cow_volume \
+            --skip real_kvm_fuse_bind_mount_cold_warm_ro_and_escape \
+            --skip daemon_virtiofs_bind_options_mount_real_virtiofs_on_kvm \
+            --skip real_kvm_vhost_user_fs_virtiofs_mount_rw_and_ro \
+            --skip real_qemu_qmp_smoke_and_shared_ram_snapshot_blockdev_reopen_e2e \
+            --skip real_oskit_qemu_vnc_rfb_handshake \
+            --skip cli_bootstrap_windows_amd64_and_arm64_prepare_only_seed_disks \
+            --skip cli_bootstrap_macos_amd64_and_arm64_prepare_only_seed_disks
+
+  cross-check:
+    name: Cross-Target Compile Check (Linux ARM64 & Windows x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cross C toolchains (for zstd-sys)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            mingw-w64
+
+      - name: Setup Rust toolchain with cross targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu,x86_64-pc-windows-gnu
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check aarch64-unknown-linux-gnu
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo check --workspace --target aarch64-unknown-linux-gnu
+
+      - name: Check x86_64-pc-windows-gnu
+        env:
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: cargo check --workspace --target x86_64-pc-windows-gnu
+
+  cross-check-macos:
+    name: Compile Check (macOS 15)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace on macOS
+        run: cargo check --workspace
+
+  release-build-unix:
+    name: Release Build (${{ matrix.slug }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check-and-test, cross-check, cross-check-macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cc: ""
+          - slug: linux-arm64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            cc: aarch64-linux-gnu-gcc
+          - slug: darwin-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            cc: ""
+          - slug: darwin-amd64
+            os: macos-15
+            target: x86_64-apple-darwin
+            cc: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux ARM64 cross compiler
+        if: matrix.slug == 'linux-arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build oskit release archive
+        env:
+          CC_aarch64_unknown_linux_gnu: ${{ matrix.cc }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.cc }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          cargo build --release -p oskit --target "${{ matrix.target }}"
+          BUNDLE="oskit-runtime-${{ matrix.slug }}-${VER}"
+          mkdir -p "dist/${BUNDLE}/bin"
+          cp "target/${{ matrix.target }}/release/oskit" "dist/${BUNDLE}/bin/oskit"
+          chmod 0755 "dist/${BUNDLE}/bin/oskit"
+          cp LICENSE README.md "dist/${BUNDLE}/"
+          tar -czf "dist/${BUNDLE}.tar.gz" -C dist "${BUNDLE}"
+          rm -rf "dist/${BUNDLE}"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.slug }}
+          path: dist/*.tar.gz
+
+  release-build-windows:
+    name: Release Build (windows-amd64)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check-and-test, cross-check, cross-check-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 zip
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build oskit.exe release archive
+        env:
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          cargo build --release -p oskit --target x86_64-pc-windows-gnu
+          BUNDLE="oskit-runtime-windows-amd64-${VER}"
+          mkdir -p "dist/${BUNDLE}/bin"
+          cp "target/x86_64-pc-windows-gnu/release/oskit.exe" "dist/${BUNDLE}/bin/oskit.exe"
+          cp LICENSE README.md "dist/${BUNDLE}/"
+          (cd dist && zip -rq "${BUNDLE}.zip" "${BUNDLE}")
+          rm -rf "dist/${BUNDLE}"
+
+      - name: Upload Windows release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-amd64
+          path: dist/*.zip
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-build-unix, release-build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-dist
+        run: |
+          sha256sum oskit-runtime-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-dist/oskit-runtime-*
+            release-dist/SHA256SUMS

@@ -74,7 +74,8 @@ async fn daemon_virtiofs_bind_options_mount_real_virtiofs_on_kvm() {
     let _: LocalImageImportResponse =
         serde_json::from_slice(&imp_resp.read_all_bytes().await.unwrap()).unwrap();
 
-    let cases: [(&str, HostConfig, Option<HashMap<String, String>>); 3] = [
+    type VirtiofsCase<'a> = (&'a str, HostConfig, Option<HashMap<String, String>>);
+    let cases: [VirtiofsCase<'_>; 3] = [
         (
             "vfs-opt",
             HostConfig {

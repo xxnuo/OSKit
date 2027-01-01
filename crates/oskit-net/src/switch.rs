@@ -641,13 +641,12 @@ impl VirtualNetwork {
             })
         };
         if let Some((tx, actual_mac)) = target {
-            if let Some(mac) = actual_mac {
-                if mac != dst_mac && frame.len() >= 6 {
+            if let Some(mac) = actual_mac
+                && mac != dst_mac && frame.len() >= 6 {
                     let mut buf = Vec::from(frame.as_ref());
                     buf[0..6].copy_from_slice(&mac);
                     frame = Bytes::from(buf);
                 }
-            }
             if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame) {
                 self.record_drop();
             }
@@ -741,11 +740,10 @@ impl Drop for VirtualNetwork {
     fn drop(&mut self) {
         self.port_forwards.shutdown_all_sync();
         let _ = self.gateway.shutdown_tx.send(true);
-        if let Ok(mut guard) = self.gateway_forwarder.lock() {
-            if let Some(h) = guard.take() {
+        if let Ok(mut guard) = self.gateway_forwarder.lock()
+            && let Some(h) = guard.take() {
                 h.abort();
             }
-        }
         self.dns_registry.remove_network(&self.id);
         if let Ok(mut table) = self.ports.write() {
             table.ports.clear();

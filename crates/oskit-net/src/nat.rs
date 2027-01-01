@@ -310,13 +310,12 @@ impl UdpNatEngine {
             guest_port,
             client_addr,
         };
-        if let Some(&vp) = self.inbound_to_vport.get(&key) {
-            if let Some(entry) = self.inbound_by_vport.get_mut(&(guest_ip, vp)) {
+        if let Some(&vp) = self.inbound_to_vport.get(&key)
+            && let Some(entry) = self.inbound_by_vport.get_mut(&(guest_ip, vp)) {
                 entry.last_active = Instant::now();
                 entry.host_socket = host_socket;
                 return Some(vp);
             }
-        }
         if self.inbound_by_vport.len() >= MAX_INBOUND_UDP_MAPPINGS {
             trace!(
                 limit = MAX_INBOUND_UDP_MAPPINGS,

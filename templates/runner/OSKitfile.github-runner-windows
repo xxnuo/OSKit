@@ -34,7 +34,6 @@ ENV RUNNER_INSTALL_DIR='C:\actions-runner' \
     NPM_CONFIG_CACHE='C:\cache\npm' \
     SCCACHE_DIR='C:\cache\sccache' \
     UV_CACHE_DIR='C:\cache\uv' \
-    HOMEBREW_CACHE='C:\cache\homebrew' \
     ACTIONS_RUNNER_HOOK_JOB_STARTED='C:\oskit-runner\job-started-hook.cmd'
 
 WORKDIR C:\workspace

@@ -500,8 +500,8 @@ impl Qcow2Reader {
                     "qcow2 L1 table truncated".to_string(),
                 ));
             }
-            for chunk in raw.chunks_exact(8) {
-                l1_entries.push(u64::from_be_bytes(chunk.try_into().unwrap()));
+            for chunk in raw.as_chunks::<8>().0 {
+                l1_entries.push(u64::from_be_bytes(*chunk));
             }
         }
 

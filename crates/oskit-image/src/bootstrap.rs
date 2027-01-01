@@ -1482,8 +1482,10 @@ fn read_wim_xml_at_offset(
     f.seek(SeekFrom::Start(xml_pos)).ok()?;
     f.read_exact(&mut raw_xml).ok()?;
     let u16s: Vec<u16> = raw_xml
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     let slice = if u16s.first() == Some(&0xFEFF) {
         &u16s[1..]

@@ -3,7 +3,7 @@
 在 `OSKit` 核心虚拟化、极速存储、跨平台热快照、Kiri 同级 Docker Engine API (v1.48) 与 OCI 镜像能力完备后，我们将全面重构 `RunnerKit`，在真实的 Self-Hosted GitHub Actions 场景（Linux KVM + macOS / Windows / ARM64 异构闲置真机联调）中充分验证底座。
 
 > [!NOTE]
-> **范围边界决策**：当前阶段 100% 聚焦打磨 **OSKit 虚拟化底座** 与 **RunnerKit v2 纯 Rust 守护进程调度/缓存底座**；可视化 Web 监控面板明确划入下一阶段（二期）开发，一期通过守护进程结构化状态接口（`runnerkit status --json`）与实时流日志命令（`runnerkit logs -f`）满足全部运维可观测需求。
+> **当前落地状态**：OSKit 虚拟化底座与 RunnerKit v2 纯 Rust 守护进程调度/双层缓存底座均已落地；同时内嵌暗色 SSE 集群 Web 监控面板（支持多机 Fleet Hub / Worker 聚合、实时任务流日志与资源水位监控）已随 RunnerKit v2 一并实现，与 CLI 结构化状态接口（`runnerkit status --json`）及实时流日志命令（`runnerkit logs -f`）共享同一套控制与观测接口。
 
 ---
 
@@ -19,7 +19,7 @@
 | **环境定制与分发** | `linux-*.Dockerfile` 与 `tart` 初始化 bash 脚本通过 `include_str!` 硬编码进 Rust 二进制，改一个工具版本需重编 RunnerKit | **全面解耦至 OSKit OCI 镜像（`OSKitfile`）**：Runner Pool 直接绑定 OCI 镜像 tag（如 `ghcr.io/myorg/rk-win-rust:1.2`），支持团队任意二开、版本回滚与多机自动同步拉取 |
 | **编译缓存体系** | 按 `cache/slot-<n>` 硬隔离，4 并发就要存 4 份重复的 Rust/Gradle/Android SDK 缓存；且不支持加速官方 `actions/cache` 步骤 | **双层极速缓存**：**L1** 基于 OSKit Named Block Volume `cow` 模式多槽位零冗余共享工具链；**L2** 内置本地局域网级 **`actions/cache` 兼容缓存服务端**，经 `host.oskit.internal` 达数 GB/s 吞吐 |
 | **异常生命周期可靠性** | 先申请 `generate-jitconfig` 再克隆 VM/等 SSH，超时即在 GitHub 残留僵尸 runner；满槽或网络抖动误入 300s 冷却锁死重试；强杀残留孤儿 VM | **持久化 `redb` 任务状态机**：资源就绪后再申请 JIT 配置并在 `< 1.5s` 快照恢复后立即消费；精确区分“满槽等待”、“瞬时错误退避重试”与“已消费”；启动时自动清扫孤儿实例 |
-| **可观测性与运维接口** | 仅支持简单读取服务存活与静态日志尾行，无结构化运行时指标与历史任务记录 | **一期提供 `redb` 任务审计记录 + 结构化 `runnerkit status --json` / `logs -f` 实时流与本地状态 Socket**（Web 监控面板留待下一阶段接入该接口） |
+| **可观测性与运维接口** | 仅支持简单读取服务存活与静态日志尾行，无结构化运行时指标与历史任务记录 | **提供 `redb` 任务审计记录 + 结构化 `runnerkit status --json` / `logs -f` 实时流、本地状态 Socket，以及已随 RunnerKit v2 落地的内嵌暗色 SSE 集群 Web 监控面板** |
 
 ---
 
@@ -112,14 +112,14 @@ toolchain_volume = "rk-toolchain-macos-amd64"
    - `runnerkitd` 内置兼容 GitHub Actions Cache API（REST + v2 Twirp Blob 分块上传下载协议）的高速本地缓存服务，存储在宿主机 NVMe `~/.runnerkit/actions-cache/`（带 LRU 水位自动淘汰）。
    - VM 启动时自动注入本地高速端点配置，通过 `oskit-net` `MTU 9000` `host.oskit.internal` 通道传输，实测缓存保存与恢复速度可达公网的 **10x ~ 30x**。
 
-### 2.3 CLI 可观测接口与二期面板预留
+### 2.3 CLI 可观测接口与内嵌 SSE Web 监控面板
 
-- **一期（当前底座阶段）**：不引入任何前端/UI 复杂度，在 `runnerkitd` 内部将宿主机负载、各 Pool 活跃槽位、历史 Job 耗时明细、L1/L2 缓存空间与命中率写入 `redb` 并通过本地控制 Socket 暴露给 CLI：
+- **CLI 与控制 Socket 接口**：在 `runnerkitd` 内部将宿主机负载、各 Pool 活跃槽位、历史 Job 耗时明细、L1/L2 缓存空间与命中率写入 `redb` 并通过本地控制 Socket 暴露给 CLI：
   - `runnerkit status [--json]`：输出实时节点预算、各 Pool 槽位占用、快照就绪态与缓存命中统计；
   - `runnerkit jobs [--limit 50] [--json]`：查看近期任务排队耗时、VM 热启动耗时与执行结果；
   - `runnerkit logs --job <job_id> -f`：实时流式跟踪正在构建的 VM 内部输出；
   - `runnerkit cache status | prune`：查看与清理 L1 工具链卷与 L2 本地 `actions/cache` 存储。
-- **二期预留（下一阶段）**：待底座在多平台真机上彻底跑稳后，直接复用上述守护进程控制协议扩展可视化监控与多机聚合面板。
+- **内嵌暗色 SSE 集群 Web 监控面板（已落地）**：随 RunnerKit v2 一并实现，通过 `[dashboard]` 配置启用，支持单机及 Fleet Hub / Worker 多机异构集群聚合视图、实时 SSE 状态推送、流式任务日志追踪与安全访问控制。
 
 ---
 

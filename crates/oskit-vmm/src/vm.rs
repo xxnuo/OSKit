@@ -2263,15 +2263,17 @@ fn guest_bind_mounts(mounts: &[HostBindMountAttachment]) -> Vec<GuestBindMountSp
         .collect()
 }
 
+type ColdBindMounts = (
+    HashMap<u32, Arc<HostFsServer>>,
+    Vec<(VhostUserFsDescriptor, Arc<HostFsServer>)>,
+    Vec<MountSpec>,
+);
+
 fn prepare_cold_bind_mounts(
     mounts: &[HostBindMountAttachment],
     instance_dir: &Path,
     instances_dir: &Path,
-) -> VmmResult<(
-    HashMap<u32, Arc<HostFsServer>>,
-    Vec<(VhostUserFsDescriptor, Arc<HostFsServer>)>,
-    Vec<MountSpec>,
-)> {
+) -> VmmResult<ColdBindMounts> {
     let mut fs_servers = HashMap::new();
     let mut vhost_specs = Vec::new();
     let mut guest_mounts = Vec::new();

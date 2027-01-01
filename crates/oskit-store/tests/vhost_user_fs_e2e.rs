@@ -271,7 +271,7 @@ mod unix_e2e {
 
         let mut cmsg_buf: Vec<u64>;
         if !fds.is_empty() {
-            let fd_bytes = fds.len() * std::mem::size_of::<RawFd>();
+            let fd_bytes = std::mem::size_of_val(fds);
             let space = unsafe { libc::CMSG_SPACE(fd_bytes as _) as usize };
             cmsg_buf = vec![0u64; space.div_ceil(8)];
             msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
