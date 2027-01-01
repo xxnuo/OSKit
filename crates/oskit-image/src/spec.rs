@@ -843,7 +843,7 @@ pub(crate) fn ensure_components_confined(dest_root: &Path, rel: &Path) -> Result
 }
 
 /// Validates a tar symlink target relative to `entry_rel` so it cannot escape `dest_root`.
-fn validate_symlink_target(entry_rel: &Path, target: &Path) -> Result<()> {
+pub(crate) fn validate_symlink_target(entry_rel: &Path, target: &Path) -> Result<()> {
     if target.is_absolute()
         || target
             .components()

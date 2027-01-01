@@ -41,9 +41,15 @@ pub struct QemuRuntimePaths {
     pub qemu_aarch64: Option<ResolvedQemuBinary>,
     pub uefi_x86_64: Option<UefiFirmwarePair>,
     pub uefi_aarch64: Option<UefiFirmwarePair>,
+    #[serde(default)]
+    pub mobile_kernel_x86_64: Option<PathBuf>,
+    #[serde(default)]
+    pub mobile_kernel_aarch64: Option<PathBuf>,
     pub share_dir: Option<PathBuf>,
     searched_bins: Vec<String>,
     searched_firmware: Vec<String>,
+    #[serde(default)]
+    searched_mobile_kernels: Vec<String>,
 }
 
 impl QemuRuntimePaths {
@@ -132,6 +138,24 @@ impl QemuRuntimePaths {
         let uefi_x86_64 = discover_uefi_pair(Arch::Amd64, &fw_dirs, &mut searched_firmware);
         let uefi_aarch64 = discover_uefi_pair(Arch::Arm64, &fw_dirs, &mut searched_firmware);
 
+        let mut searched_mobile_kernels = Vec::new();
+        let mobile_kernel_x86_64 = discover_mobile_kernel(
+            Arch::Amd64,
+            env_runtime_dir,
+            user_home,
+            workspace_dir,
+            &[qemu_x86_64.as_ref(), qemu_aarch64.as_ref()],
+            &mut searched_mobile_kernels,
+        );
+        let mobile_kernel_aarch64 = discover_mobile_kernel(
+            Arch::Arm64,
+            env_runtime_dir,
+            user_home,
+            workspace_dir,
+            &[qemu_x86_64.as_ref(), qemu_aarch64.as_ref()],
+            &mut searched_mobile_kernels,
+        );
+
         let has_custom_bin = qemu_x86_64.as_ref().is_some_and(|b| b.is_customized)
             || qemu_aarch64.as_ref().is_some_and(|b| b.is_customized);
         let share_dir = if has_custom_bin {
@@ -152,9 +176,12 @@ impl QemuRuntimePaths {
             qemu_aarch64,
             uefi_x86_64,
             uefi_aarch64,
+            mobile_kernel_x86_64,
+            mobile_kernel_aarch64,
             share_dir,
             searched_bins,
             searched_firmware,
+            searched_mobile_kernels,
         }
     }
 
@@ -177,6 +204,19 @@ impl QemuRuntimePaths {
         slot.ok_or_else(|| PlatformError::UefiFirmwareNotFound {
             arch,
             searched: self.searched_firmware.clone(),
+        })
+    }
+
+    /// Returns the discovered `mobile` Linux kernel (`oskit-vmlinuz-mobile-{x86_64,aarch64}`)
+    /// for `arch`, or an actionable error instructing how to build it.
+    pub fn mobile_kernel_for(&self, arch: Arch) -> Result<&PathBuf, PlatformError> {
+        let slot = match arch {
+            Arch::Amd64 => self.mobile_kernel_x86_64.as_ref(),
+            Arch::Arm64 => self.mobile_kernel_aarch64.as_ref(),
+        };
+        slot.ok_or_else(|| PlatformError::MobileKernelNotFound {
+            arch,
+            searched: self.searched_mobile_kernels.clone(),
         })
     }
 
@@ -443,6 +483,65 @@ fn system_firmware_dirs() -> &'static [&'static str] {
     }
 }
 
+fn discover_mobile_kernel(
+    arch: Arch,
+    env_runtime_dir: Option<&Path>,
+    user_home: Option<&Path>,
+    workspace_dir: Option<&Path>,
+    resolved_bins: &[Option<&ResolvedQemuBinary>],
+    searched: &mut Vec<String>,
+) -> Option<PathBuf> {
+    let filename = format!("oskit-vmlinuz-mobile-{}", arch.qemu_suffix());
+    let mut dirs = Vec::new();
+    let mut push_dir = |d: PathBuf| {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+
+    if let Some(rt) = env_runtime_dir {
+        push_dir(rt.join("share").join("kernels"));
+        push_dir(rt.join("kernels"));
+    }
+    if let Some(adj) = adjacent_exe_runtime_root() {
+        push_dir(adj.join("share").join("kernels"));
+        push_dir(adj.join("kernels"));
+    }
+    if let Some(home) = user_home {
+        push_dir(home.join(".oskit").join("runtime").join("share").join("kernels"));
+        push_dir(
+            home.join(".oskit")
+                .join("runtime")
+                .join("current")
+                .join("share")
+                .join("kernels"),
+        );
+    }
+    if let Some(ws) = workspace_dir {
+        for anc in ws.ancestors().take(4) {
+            push_dir(anc.join(".tmp").join("runtime").join("share").join("kernels"));
+            push_dir(anc.join(".tmp").join("kernels"));
+        }
+    }
+    for bin in resolved_bins.iter().flatten() {
+        if let Some(bin_dir) = bin.path.parent()
+            && let Some(prefix) = bin_dir.parent()
+        {
+            push_dir(prefix.join("share").join("kernels"));
+            push_dir(prefix.join("kernels"));
+        }
+    }
+
+    for dir in dirs {
+        let cand = dir.join(&filename);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        searched.push(cand.display().to_string());
+    }
+    None
+}
+
 fn discover_uefi_pair(
     arch: Arch,
     dirs: &[PathBuf],
@@ -679,5 +778,58 @@ fn probe_hvf_available() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_tmp_dir(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/scratch/test-binary-mobile")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn mobile_kernel_discovery_checks_runtime_and_workspace_tmp_kernels() {
+        let dir = test_tmp_dir("mobile-kernels");
+        let rt = dir.join("rt");
+        let ws = dir.join("ws");
+
+        // 1. Discovers x86_64 from `<rt>/share/kernels/` and aarch64 from `<ws>/.tmp/kernels/`.
+        let k_x64 = rt.join("share/kernels/oskit-vmlinuz-mobile-x86_64");
+        let k_arm = ws.join(".tmp/kernels/oskit-vmlinuz-mobile-aarch64");
+        fs::create_dir_all(k_x64.parent().unwrap()).unwrap();
+        fs::create_dir_all(k_arm.parent().unwrap()).unwrap();
+        fs::write(&k_x64, b"x64-mobile").unwrap();
+        fs::write(&k_arm, b"arm64-mobile").unwrap();
+
+        let paths =
+            QemuRuntimePaths::discover_with_options(Some(&rt), None, Some(&ws), None, false);
+        assert_eq!(paths.mobile_kernel_x86_64.as_deref(), Some(k_x64.as_path()));
+        assert_eq!(
+            paths.mobile_kernel_aarch64.as_deref(),
+            Some(k_arm.as_path())
+        );
+        assert_eq!(paths.mobile_kernel_for(Arch::Amd64).unwrap(), &k_x64);
+        assert_eq!(paths.mobile_kernel_for(Arch::Arm64).unwrap(), &k_arm);
+
+        // 2. Missing kernel returns clear build hint.
+        let empty = dir.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let miss =
+            QemuRuntimePaths::discover_with_options(Some(&empty), None, Some(&empty), None, false);
+        let err = miss.mobile_kernel_for(Arch::Amd64).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("./kernel-custom/scripts/build-kernels.sh --variant mobile"),
+            "missing build hint: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

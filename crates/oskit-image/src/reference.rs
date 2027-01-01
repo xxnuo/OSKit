@@ -315,12 +315,15 @@ impl FromStr for Platform {
     }
 }
 
-/// Normalizes OS names (`macos`/`osx` -> `darwin`, `win32`/`win` -> `windows`).
+/// Normalizes OS names (`macos`/`osx` -> `darwin`, `win32`/`win` -> `windows`, `ohos` -> `openharmony`).
 pub fn normalize_os(os: &str) -> String {
     match os.trim().to_ascii_lowercase().as_str() {
         "macos" | "darwin" | "osx" | "apple" => "darwin".to_string(),
         "win" | "win32" | "win64" | "windows" => "windows".to_string(),
         "linux" => "linux".to_string(),
+        "android" => "android".to_string(),
+        "openharmony" | "ohos" => "openharmony".to_string(),
+        "ios" => "ios".to_string(),
         other => other.to_string(),
     }
 }

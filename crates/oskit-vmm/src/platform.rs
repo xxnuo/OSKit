@@ -54,10 +54,12 @@ pub const fn clamp_tcg_vcpus(requested: u32) -> u32 {
 pub enum ExecutionTier {
     /// Tier 1: Same-architecture native hardware virtualization (`KVM` / `HVF` / `WHPX` / `AppleVz`).
     Tier1Native,
-    /// Tier 2: Same-architecture 4KB Linux micro-VM + user-mode binary translator (`Rosetta 2` / `FEX` / `Rootstock-user`).
+    /// Tier 2: Same-architecture 4KB Linux micro-VM + user-mode binary translator (`Rosetta 2` / `FEX` / `Rootstock-user` / `Digitalis`).
     Tier2UserspaceMicroVm,
     /// Tier 3: Cross-architecture full-system execution (`Rootstock` KVM hardware paging or `MTTCG` + `SharedRam`).
     Tier3FullSystem,
+    /// Out-of-process External Provider runtime (e.g. `oskit-provider-simctl` / `oskit-provider-idroid`).
+    ExternalProvider,
 }
 
 /// User-configurable execution tier selection policy (`--tier auto|1|2|3` or `io.oskit.tier`).
@@ -135,6 +137,21 @@ pub enum PlatformError {
 
     #[error("UEFI firmware for target architecture '{arch}' not found (searched: {searched:?})")]
     UefiFirmwareNotFound { arch: Arch, searched: Vec<String> },
+
+    #[error(
+        "mobile Linux kernel for architecture '{arch}' (`oskit-vmlinuz-mobile-{suffix}`) not found (searched: {searched:?}); build it with: ./kernel-custom/scripts/build-kernels.sh --variant mobile",
+        suffix = arch.qemu_suffix()
+    )]
+    MobileKernelNotFound { arch: Arch, searched: Vec<String> },
+
+    #[error(
+        "guest platform {guest} on host {host} requires an out-of-process External Provider plugin (cannot be launched directly inside QEMU): {hint}"
+    )]
+    ExternalProviderRequired {
+        host: HostPlatform,
+        guest: GuestPlatform,
+        hint: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -190,6 +207,9 @@ pub enum GuestOs {
     Linux,
     Windows,
     Macos,
+    Android,
+    OpenHarmony,
+    Ios,
 }
 
 impl GuestOs {
@@ -198,6 +218,9 @@ impl GuestOs {
             Self::Linux => "linux",
             Self::Windows => "windows",
             Self::Macos => "macos",
+            Self::Android => "android",
+            Self::OpenHarmony => "openharmony",
+            Self::Ios => "ios",
         }
     }
 
@@ -206,7 +229,20 @@ impl GuestOs {
             Self::Linux => "linux",
             Self::Windows => "windows",
             Self::Macos => "darwin",
+            Self::Android => "android",
+            Self::OpenHarmony => "openharmony",
+            Self::Ios => "ios",
         }
+    }
+
+    /// Returns `true` for mobile operating systems (`Android`, `OpenHarmony`, `Ios`).
+    pub const fn is_mobile(self) -> bool {
+        matches!(self, Self::Android | Self::OpenHarmony | Self::Ios)
+    }
+
+    /// Returns `true` for mobile guests that run inside OSKit's `mobile` Linux 6.18 micro-VM.
+    pub const fn uses_mobile_linux_kernel(self) -> bool {
+        matches!(self, Self::Android | Self::OpenHarmony)
     }
 }
 
@@ -304,7 +340,8 @@ impl FromStr for HostPlatform {
     }
 }
 
-/// Six supported guest VM platforms (`{linux, windows, macos} × {amd64, arm64}`).
+/// Supported guest platforms: 6 core desktop/server platforms (`{linux, windows, macos} × {amd64, arm64}`)
+/// plus 6 mobile platforms (`android/{amd64,arm64}`, `openharmony/{arm64,amd64}`, `ios/{arm64,simulator}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GuestPlatform {
@@ -314,9 +351,16 @@ pub enum GuestPlatform {
     WindowsArm64,
     MacosAmd64,
     MacosArm64,
+    AndroidAmd64,
+    AndroidArm64,
+    OpenHarmonyArm64,
+    OpenHarmonyAmd64,
+    IosArm64,
+    IosSimulator,
 }
 
 impl GuestPlatform {
+    /// Core 6 desktop/server guest platforms (preserved unchanged for 6×6 matrix compatibility).
     pub const ALL: [Self; 6] = [
         Self::LinuxAmd64,
         Self::LinuxArm64,
@@ -326,18 +370,61 @@ impl GuestPlatform {
         Self::MacosArm64,
     ];
 
+    /// All 6 mobile guest platforms.
+    pub const ALL_MOBILE: [Self; 6] = [
+        Self::AndroidAmd64,
+        Self::AndroidArm64,
+        Self::OpenHarmonyArm64,
+        Self::OpenHarmonyAmd64,
+        Self::IosArm64,
+        Self::IosSimulator,
+    ];
+
+    /// All 12 supported guest platforms (desktop/server + mobile).
+    pub const ALL_WITH_MOBILE: [Self; 12] = [
+        Self::LinuxAmd64,
+        Self::LinuxArm64,
+        Self::WindowsAmd64,
+        Self::WindowsArm64,
+        Self::MacosAmd64,
+        Self::MacosArm64,
+        Self::AndroidAmd64,
+        Self::AndroidArm64,
+        Self::OpenHarmonyArm64,
+        Self::OpenHarmonyAmd64,
+        Self::IosArm64,
+        Self::IosSimulator,
+    ];
+
+    pub fn parse(s: &str) -> Result<Self, PlatformError> {
+        s.parse()
+    }
+
     pub const fn os(self) -> GuestOs {
         match self {
             Self::LinuxAmd64 | Self::LinuxArm64 => GuestOs::Linux,
             Self::WindowsAmd64 | Self::WindowsArm64 => GuestOs::Windows,
             Self::MacosAmd64 | Self::MacosArm64 => GuestOs::Macos,
+            Self::AndroidAmd64 | Self::AndroidArm64 => GuestOs::Android,
+            Self::OpenHarmonyArm64 | Self::OpenHarmonyAmd64 => GuestOs::OpenHarmony,
+            Self::IosArm64 | Self::IosSimulator => GuestOs::Ios,
         }
     }
 
     pub const fn arch(self) -> Arch {
         match self {
-            Self::LinuxAmd64 | Self::WindowsAmd64 | Self::MacosAmd64 => Arch::Amd64,
-            Self::LinuxArm64 | Self::WindowsArm64 | Self::MacosArm64 => Arch::Arm64,
+            Self::LinuxAmd64
+            | Self::WindowsAmd64
+            | Self::MacosAmd64
+            | Self::AndroidAmd64
+            | Self::OpenHarmonyAmd64 => Arch::Amd64,
+            Self::LinuxArm64
+            | Self::WindowsArm64
+            | Self::MacosArm64
+            | Self::AndroidArm64
+            | Self::OpenHarmonyArm64
+            | Self::IosArm64
+            | Self::IosSimulator => Arch::Arm64,
         }
     }
 
@@ -349,6 +436,12 @@ impl GuestPlatform {
             Self::WindowsArm64 => "windows/arm64",
             Self::MacosAmd64 => "macos/amd64",
             Self::MacosArm64 => "macos/arm64",
+            Self::AndroidAmd64 => "android/amd64",
+            Self::AndroidArm64 => "android/arm64",
+            Self::OpenHarmonyArm64 => "openharmony/arm64",
+            Self::OpenHarmonyAmd64 => "openharmony/amd64",
+            Self::IosArm64 => "ios/arm64",
+            Self::IosSimulator => "ios/simulator",
         }
     }
 
@@ -360,6 +453,35 @@ impl GuestPlatform {
             Self::WindowsArm64 => "windows/arm64",
             Self::MacosAmd64 => "darwin/amd64",
             Self::MacosArm64 => "darwin/arm64",
+            Self::AndroidAmd64 => "android/amd64",
+            Self::AndroidArm64 => "android/arm64",
+            Self::OpenHarmonyArm64 => "openharmony/arm64",
+            Self::OpenHarmonyAmd64 => "openharmony/amd64",
+            Self::IosArm64 => "ios/arm64",
+            Self::IosSimulator => "ios/simulator",
+        }
+    }
+
+    /// Returns `true` if this guest platform must be managed via an out-of-process External Provider
+    /// plugin (`ios/arm64`, `ios/simulator`) instead of launching directly inside QEMU.
+    pub const fn requires_external_provider(self) -> bool {
+        matches!(self, Self::IosArm64 | Self::IosSimulator)
+    }
+
+    /// Returns `true` for guests running inside a Linux kernel micro-VM (`Linux`, `Android`, `OpenHarmony`).
+    pub const fn is_linux_family(self) -> bool {
+        matches!(
+            self.os(),
+            GuestOs::Linux | GuestOs::Android | GuestOs::OpenHarmony
+        )
+    }
+
+    /// Returns the `InitInstanceRequest::mobile_mode` string for in-tree mobile Linux guests.
+    pub const fn mobile_mode(self) -> Option<&'static str> {
+        match self.os() {
+            GuestOs::Android => Some("android"),
+            GuestOs::OpenHarmony => Some("openharmony"),
+            _ => None,
         }
     }
 
@@ -369,10 +491,10 @@ impl GuestPlatform {
         half.min(4)
     }
 
-    /// Recommended default guest RAM in MiB (`4096` for Linux, `6144` for Windows/macOS).
+    /// Recommended default guest RAM in MiB (`4096` for Linux and mobile OSes, `6144` for Windows/macOS).
     pub const fn default_memory_mib(self) -> u64 {
         match self.os() {
-            GuestOs::Linux => 4096,
+            GuestOs::Linux | GuestOs::Android | GuestOs::OpenHarmony | GuestOs::Ios => 4096,
             GuestOs::Windows | GuestOs::Macos => 6144,
         }
     }
@@ -400,6 +522,16 @@ impl FromStr for GuestPlatform {
             "macos/arm64" | "macos/aarch64" | "darwin/arm64" | "darwin/aarch64" => {
                 Ok(Self::MacosArm64)
             }
+            "android/amd64" | "android/x86_64" => Ok(Self::AndroidAmd64),
+            "android/arm64" | "android/aarch64" => Ok(Self::AndroidArm64),
+            "openharmony/arm64" | "openharmony/aarch64" | "ohos/arm64" | "ohos/aarch64" => {
+                Ok(Self::OpenHarmonyArm64)
+            }
+            "openharmony/amd64" | "openharmony/x86_64" | "ohos/amd64" | "ohos/x86_64" => {
+                Ok(Self::OpenHarmonyAmd64)
+            }
+            "ios/arm64" | "ios/aarch64" => Ok(Self::IosArm64),
+            "ios/simulator" | "ios/sim" => Ok(Self::IosSimulator),
             _ => Err(PlatformError::ParsePlatform(s.to_string())),
         }
     }
@@ -421,7 +553,7 @@ pub enum MacosArm64Policy {
     PreferRootstock,
 }
 
-/// Hardware hypervisor or software translation engine selected for a `(Host, Guest)` pair.
+/// Hardware hypervisor, software translation engine, or out-of-process external provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AccelBackend {
@@ -431,15 +563,19 @@ pub enum AccelBackend {
     AppleVz,
     Rootstock,
     Mttcg { tb_size_mib: u32 },
+    ExternalProvider,
 }
 
 impl AccelBackend {
     pub const fn is_native(self) -> bool {
-        !matches!(self, Self::Mttcg { .. } | Self::Rootstock)
+        !matches!(
+            self,
+            Self::Mttcg { .. } | Self::Rootstock | Self::ExternalProvider
+        )
     }
 
     pub const fn is_qemu(self) -> bool {
-        !matches!(self, Self::AppleVz)
+        !matches!(self, Self::AppleVz | Self::ExternalProvider)
     }
 
     pub const fn label(self) -> &'static str {
@@ -450,6 +586,7 @@ impl AccelBackend {
             Self::AppleVz => "apple-vz",
             Self::Rootstock => "rootstock",
             Self::Mttcg { .. } => "mttcg",
+            Self::ExternalProvider => "external-provider",
         }
     }
 
@@ -463,7 +600,7 @@ impl AccelBackend {
                 migration_on: false,
             } => Some("whpx".to_string()),
             Self::Hvf => Some("hvf".to_string()),
-            Self::AppleVz => None,
+            Self::AppleVz | Self::ExternalProvider => None,
             Self::Rootstock => Some("rootstock".to_string()),
             Self::Mttcg { tb_size_mib } => {
                 Some(format!("tcg,thread=multi,tb-size={tb_size_mib}"))
@@ -491,12 +628,33 @@ impl AccelPlan {
         Self::resolve_with_policy(host, guest, MacosArm64Policy::Reject)
     }
 
-    /// Resolves the 6×6 support matrix with an explicit `macos/arm64` fallback policy.
+    /// Resolves the host/guest support matrix with an explicit `macos/arm64` fallback policy.
     pub fn resolve_with_policy(
         host: HostPlatform,
         guest: GuestPlatform,
         policy: MacosArm64Policy,
     ) -> Result<Self, PlatformError> {
+        if guest.requires_external_provider() {
+            let hint = match guest {
+                GuestPlatform::IosSimulator => {
+                    "install an external provider such as `oskit-provider-simctl` (macOS Xcode CoreSimulator)"
+                }
+                GuestPlatform::IosArm64 => {
+                    "install an out-of-process arm64 provider such as `oskit-provider-idroid` (GPL-3.0 external repo)"
+                }
+                _ => "install a compatible `oskit-provider-*` plugin",
+            };
+            return Ok(Self {
+                host,
+                requested_guest: guest,
+                effective_guest: guest,
+                backend: AccelBackend::ExternalProvider,
+                cpu_arg: "external-provider".to_string(),
+                fallback_note: Some(hint.to_string()),
+                tier_override: Some(ExecutionTier::ExternalProvider),
+            });
+        }
+
         let (effective_guest, fallback_note) = if guest == GuestPlatform::MacosArm64 {
             match policy {
                 MacosArm64Policy::Reject => {
@@ -581,8 +739,9 @@ impl AccelPlan {
         })
     }
 
-    /// Resolves the 3-tier execution plan (`Tier1Native`, `Tier2UserspaceMicroVm`, or `Tier3FullSystem`)
-    /// taking into account explicit `tier_policy` and whether the workload requires a full guest kernel.
+    /// Resolves the 3-tier execution plan (`Tier1Native`, `Tier2UserspaceMicroVm`, `Tier3FullSystem`,
+    /// or `ExternalProvider`) taking into account explicit `tier_policy` and whether the workload
+    /// requires a full guest kernel.
     pub fn resolve_with_tier(
         host: HostPlatform,
         guest: GuestPlatform,
@@ -590,6 +749,21 @@ impl AccelPlan {
         tier_policy: TierPolicy,
         requires_full_kernel: bool,
     ) -> Result<Self, PlatformError> {
+        if guest.requires_external_provider() {
+            return match tier_policy {
+                TierPolicy::Auto => Self::resolve_with_policy(host, guest, macos_policy),
+                explicit => Err(PlatformError::TierUnsupported {
+                    host,
+                    guest,
+                    tier: explicit,
+                    reason: format!(
+                        "guest platform '{guest}' is routed via an out-of-process External Provider plugin, not QEMU Tier {}",
+                        explicit.as_str()
+                    ),
+                }),
+            };
+        }
+
         match tier_policy {
             TierPolicy::Tier1 => {
                 let plan = Self::resolve_with_policy(host, guest, macos_policy)?;
@@ -604,12 +778,12 @@ impl AccelPlan {
                 Ok(plan)
             }
             TierPolicy::Tier2 => {
-                if guest.os() != GuestOs::Linux {
+                if !guest.is_linux_family() {
                     return Err(PlatformError::TierUnsupported {
                         host,
                         guest,
                         tier: TierPolicy::Tier2,
-                        reason: "Tier 2 userspace translation micro-VM only supports Linux guests"
+                        reason: "Tier 2 userspace translation micro-VM only supports Linux, Android, and OpenHarmony guests"
                             .to_string(),
                     });
                 }
@@ -645,7 +819,7 @@ impl AccelPlan {
                 })
             }
             TierPolicy::Auto => {
-                if guest.os() == GuestOs::Linux
+                if guest.is_linux_family()
                     && host.arch() != guest.arch()
                     && !requires_full_kernel
                 {
@@ -657,9 +831,37 @@ impl AccelPlan {
     }
 
     fn build_tier2_microvm_plan(host: HostPlatform, requested_guest: GuestPlatform) -> Self {
-        let effective_guest = match host.arch() {
-            Arch::Amd64 => GuestPlatform::LinuxAmd64,
-            Arch::Arm64 => GuestPlatform::LinuxArm64,
+        let (effective_guest, fallback_note) = match (requested_guest.os(), host.arch()) {
+            (GuestOs::Android, Arch::Amd64) => (
+                GuestPlatform::AndroidAmd64,
+                Some(
+                    "cross-arch android/arm64 routed to same-arch android/amd64 mobile micro-VM (Tier 2 Digitalis NativeBridge)"
+                        .to_string(),
+                ),
+            ),
+            (GuestOs::Android, Arch::Arm64) => (
+                GuestPlatform::AndroidArm64,
+                Some(
+                    "cross-arch android/amd64 routed to same-arch android/arm64 mobile micro-VM (Tier 2)"
+                        .to_string(),
+                ),
+            ),
+            (GuestOs::OpenHarmony, Arch::Amd64) => (
+                GuestPlatform::OpenHarmonyAmd64,
+                Some(
+                    "cross-arch openharmony/arm64 routed to same-arch openharmony/amd64 mobile micro-VM (Tier 2)"
+                        .to_string(),
+                ),
+            ),
+            (GuestOs::OpenHarmony, Arch::Arm64) => (
+                GuestPlatform::OpenHarmonyArm64,
+                Some(
+                    "cross-arch openharmony/amd64 routed to same-arch openharmony/arm64 mobile micro-VM (Tier 2)"
+                        .to_string(),
+                ),
+            ),
+            (_, Arch::Amd64) => (GuestPlatform::LinuxAmd64, None),
+            (_, Arch::Arm64) => (GuestPlatform::LinuxArm64, None),
         };
         let backend = match host.os() {
             HostOs::Linux => AccelBackend::Kvm,
@@ -673,7 +875,7 @@ impl AccelPlan {
             effective_guest,
             backend,
             cpu_arg,
-            fallback_note: None,
+            fallback_note,
             tier_override: Some(ExecutionTier::Tier2UserspaceMicroVm),
         }
     }
@@ -686,6 +888,10 @@ impl AccelPlan {
         matches!(self.backend, AccelBackend::AppleVz)
     }
 
+    pub const fn uses_external_provider(&self) -> bool {
+        matches!(self.backend, AccelBackend::ExternalProvider)
+    }
+
     pub const fn execution_tier(&self) -> ExecutionTier {
         if let Some(tier) = self.tier_override {
             return tier;
@@ -696,6 +902,7 @@ impl AccelPlan {
             | AccelBackend::Hvf
             | AccelBackend::AppleVz => ExecutionTier::Tier1Native,
             AccelBackend::Rootstock | AccelBackend::Mttcg { .. } => ExecutionTier::Tier3FullSystem,
+            AccelBackend::ExternalProvider => ExecutionTier::ExternalProvider,
         }
     }
 }
@@ -794,49 +1001,92 @@ fn build_cpu_arg(backend: AccelBackend, guest: GuestPlatform) -> String {
         (_, GuestPlatform::MacosAmd64) => MACOS_AMD64_CPU_FEATURES.to_string(),
 
         // Cross-architecture MTTCG reduced-overhead CPU models.
-        (AccelBackend::Mttcg { .. }, GuestPlatform::LinuxAmd64) => {
-            MTTCG_AMD64_CPU_MODEL.to_string()
-        }
+        (
+            AccelBackend::Mttcg { .. },
+            GuestPlatform::LinuxAmd64
+            | GuestPlatform::AndroidAmd64
+            | GuestPlatform::OpenHarmonyAmd64,
+        ) => MTTCG_AMD64_CPU_MODEL.to_string(),
         (AccelBackend::Mttcg { .. }, GuestPlatform::WindowsAmd64) => {
             format!("{MTTCG_AMD64_CPU_MODEL},{hv_suffix}")
         }
-        (AccelBackend::Mttcg { .. }, GuestPlatform::LinuxArm64 | GuestPlatform::WindowsArm64) => {
-            MTTCG_ARM64_CPU_MODEL.to_string()
-        }
+        (
+            AccelBackend::Mttcg { .. },
+            GuestPlatform::LinuxArm64
+            | GuestPlatform::WindowsArm64
+            | GuestPlatform::AndroidArm64
+            | GuestPlatform::OpenHarmonyArm64
+            | GuestPlatform::IosArm64
+            | GuestPlatform::IosSimulator,
+        ) => MTTCG_ARM64_CPU_MODEL.to_string(),
         (AccelBackend::Mttcg { .. }, GuestPlatform::MacosArm64) => {
             MTTCG_MACOS_ARM64_CPU_MODEL.to_string()
         }
         (AccelBackend::Rootstock, _) => "max".to_string(),
 
         // Same-architecture native acceleration.
-        (AccelBackend::Kvm, GuestPlatform::LinuxAmd64) => "host,migratable=on".to_string(),
+        (
+            AccelBackend::Kvm,
+            GuestPlatform::LinuxAmd64
+            | GuestPlatform::AndroidAmd64
+            | GuestPlatform::OpenHarmonyAmd64,
+        ) => "host,migratable=on".to_string(),
         (AccelBackend::Kvm, GuestPlatform::WindowsAmd64) => {
             format!("host,migratable=on,{hv_suffix}")
         }
-        (AccelBackend::Kvm, GuestPlatform::LinuxArm64 | GuestPlatform::MacosArm64) => {
-            "host".to_string()
-        }
+        (
+            AccelBackend::Kvm,
+            GuestPlatform::LinuxArm64
+            | GuestPlatform::MacosArm64
+            | GuestPlatform::AndroidArm64
+            | GuestPlatform::OpenHarmonyArm64
+            | GuestPlatform::IosArm64
+            | GuestPlatform::IosSimulator,
+        ) => "host".to_string(),
         (AccelBackend::Kvm, GuestPlatform::WindowsArm64) => windows_arm64_kvm_cpu_arg(),
 
-        (AccelBackend::Whpx { .. }, GuestPlatform::LinuxAmd64) => "host".to_string(),
+        (
+            AccelBackend::Whpx { .. },
+            GuestPlatform::LinuxAmd64
+            | GuestPlatform::AndroidAmd64
+            | GuestPlatform::OpenHarmonyAmd64,
+        ) => "host".to_string(),
         (AccelBackend::Whpx { .. }, GuestPlatform::WindowsAmd64) => {
             format!("host,{hv_suffix}")
         }
         (
             AccelBackend::Whpx { .. },
-            GuestPlatform::LinuxArm64 | GuestPlatform::WindowsArm64 | GuestPlatform::MacosArm64,
+            GuestPlatform::LinuxArm64
+            | GuestPlatform::WindowsArm64
+            | GuestPlatform::MacosArm64
+            | GuestPlatform::AndroidArm64
+            | GuestPlatform::OpenHarmonyArm64
+            | GuestPlatform::IosArm64
+            | GuestPlatform::IosSimulator,
         ) => "host".to_string(),
 
-        (AccelBackend::Hvf, GuestPlatform::LinuxAmd64) => "host,-invtsc".to_string(),
+        (
+            AccelBackend::Hvf,
+            GuestPlatform::LinuxAmd64
+            | GuestPlatform::AndroidAmd64
+            | GuestPlatform::OpenHarmonyAmd64,
+        ) => "host,-invtsc".to_string(),
         (AccelBackend::Hvf, GuestPlatform::WindowsAmd64) => {
             format!("host,-invtsc,{hv_suffix}")
         }
         (
             AccelBackend::Hvf,
-            GuestPlatform::LinuxArm64 | GuestPlatform::WindowsArm64 | GuestPlatform::MacosArm64,
+            GuestPlatform::LinuxArm64
+            | GuestPlatform::WindowsArm64
+            | GuestPlatform::MacosArm64
+            | GuestPlatform::AndroidArm64
+            | GuestPlatform::OpenHarmonyArm64
+            | GuestPlatform::IosArm64
+            | GuestPlatform::IosSimulator,
         ) => "host".to_string(),
 
         (AccelBackend::AppleVz, _) => "apple-silicon-vz".to_string(),
+        (AccelBackend::ExternalProvider, _) => "external-provider".to_string(),
     }
 }
 
@@ -857,4 +1107,189 @@ fn windows_arm64_kvm_cpu_arg() -> String {
         }
     }
     "host".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_guest_platforms_parse_display_and_metadata() {
+        let cases = [
+            (
+                "android/amd64",
+                GuestPlatform::AndroidAmd64,
+                GuestOs::Android,
+                Arch::Amd64,
+                "android",
+                false,
+                Some("android"),
+            ),
+            (
+                "android/arm64",
+                GuestPlatform::AndroidArm64,
+                GuestOs::Android,
+                Arch::Arm64,
+                "android",
+                false,
+                Some("android"),
+            ),
+            (
+                "openharmony/arm64",
+                GuestPlatform::OpenHarmonyArm64,
+                GuestOs::OpenHarmony,
+                Arch::Arm64,
+                "openharmony",
+                false,
+                Some("openharmony"),
+            ),
+            (
+                "openharmony/amd64",
+                GuestPlatform::OpenHarmonyAmd64,
+                GuestOs::OpenHarmony,
+                Arch::Amd64,
+                "openharmony",
+                false,
+                Some("openharmony"),
+            ),
+            (
+                "ios/arm64",
+                GuestPlatform::IosArm64,
+                GuestOs::Ios,
+                Arch::Arm64,
+                "ios",
+                true,
+                None,
+            ),
+            (
+                "ios/simulator",
+                GuestPlatform::IosSimulator,
+                GuestOs::Ios,
+                Arch::Arm64,
+                "ios",
+                true,
+                None,
+            ),
+        ];
+
+        for (raw, expected, os, arch, os_str, ext_provider, mobile_mode) in cases {
+            let parsed = GuestPlatform::parse(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), raw);
+            assert_eq!(parsed.os(), os);
+            assert_eq!(parsed.os().as_str(), os_str);
+            assert_eq!(parsed.arch(), arch);
+            assert_eq!(parsed.default_memory_mib(), 4096);
+            assert_eq!(parsed.requires_external_provider(), ext_provider);
+            assert_eq!(parsed.mobile_mode(), mobile_mode);
+        }
+
+        // Aliases
+        assert_eq!(
+            GuestPlatform::parse("android-x86_64").unwrap(),
+            GuestPlatform::AndroidAmd64
+        );
+        assert_eq!(
+            GuestPlatform::parse("android/aarch64").unwrap(),
+            GuestPlatform::AndroidArm64
+        );
+        assert_eq!(
+            GuestPlatform::parse("ohos/arm64").unwrap(),
+            GuestPlatform::OpenHarmonyArm64
+        );
+        assert_eq!(
+            GuestPlatform::parse("ios/sim").unwrap(),
+            GuestPlatform::IosSimulator
+        );
+    }
+
+    #[test]
+    fn mobile_three_tier_and_external_provider_dispatch() {
+        // 1. Same-arch Android & OpenHarmony -> Tier 1 Native HV.
+        let and_native = AccelPlan::resolve_with_tier(
+            HostPlatform::LinuxAmd64,
+            GuestPlatform::AndroidAmd64,
+            MacosArm64Policy::Reject,
+            TierPolicy::Auto,
+            false,
+        )
+        .unwrap();
+        assert_eq!(and_native.backend, AccelBackend::Kvm);
+        assert_eq!(and_native.execution_tier(), ExecutionTier::Tier1Native);
+        assert_eq!(and_native.effective_guest, GuestPlatform::AndroidAmd64);
+
+        let ohos_native = AccelPlan::resolve_with_tier(
+            HostPlatform::DarwinArm64,
+            GuestPlatform::OpenHarmonyArm64,
+            MacosArm64Policy::Reject,
+            TierPolicy::Auto,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ohos_native.backend, AccelBackend::Hvf);
+        assert_eq!(ohos_native.execution_tier(), ExecutionTier::Tier1Native);
+        assert_eq!(ohos_native.effective_guest, GuestPlatform::OpenHarmonyArm64);
+
+        // 2. Cross-arch `android/arm64` on `amd64` host under Auto / Tier2 -> Tier 2 same-arch
+        //    `android/amd64` mobile micro-VM (Digitalis NativeBridge route).
+        for policy in [TierPolicy::Auto, TierPolicy::Tier2] {
+            let plan = AccelPlan::resolve_with_tier(
+                HostPlatform::LinuxAmd64,
+                GuestPlatform::AndroidArm64,
+                MacosArm64Policy::Reject,
+                policy,
+                false,
+            )
+            .unwrap();
+            assert_eq!(plan.requested_guest, GuestPlatform::AndroidArm64);
+            assert_eq!(plan.effective_guest, GuestPlatform::AndroidAmd64);
+            assert_eq!(plan.backend, AccelBackend::Kvm);
+            assert_eq!(plan.execution_tier(), ExecutionTier::Tier2UserspaceMicroVm);
+        }
+
+        // 3. `openharmony/arm64` on `amd64` host -> Tier 2 under Auto (normal) and Tier 3 when
+        //    full guest kernel is required or explicit Tier3.
+        let ohos_t2 = AccelPlan::resolve_with_tier(
+            HostPlatform::LinuxAmd64,
+            GuestPlatform::OpenHarmonyArm64,
+            MacosArm64Policy::Reject,
+            TierPolicy::Auto,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ohos_t2.execution_tier(), ExecutionTier::Tier2UserspaceMicroVm);
+        assert_eq!(ohos_t2.effective_guest, GuestPlatform::OpenHarmonyAmd64);
+
+        let ohos_t3 = AccelPlan::resolve_with_tier(
+            HostPlatform::LinuxAmd64,
+            GuestPlatform::OpenHarmonyArm64,
+            MacosArm64Policy::Reject,
+            TierPolicy::Auto,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ohos_t3.execution_tier(), ExecutionTier::Tier3FullSystem);
+        assert_eq!(ohos_t3.effective_guest, GuestPlatform::OpenHarmonyArm64);
+        assert!(matches!(ohos_t3.backend, AccelBackend::Mttcg { .. }));
+
+        // 4. `ios/arm64` and `ios/simulator` -> ExternalProvider (never QEMU).
+        for ios_guest in [GuestPlatform::IosArm64, GuestPlatform::IosSimulator] {
+            let plan = AccelPlan::resolve(HostPlatform::DarwinArm64, ios_guest).unwrap();
+            assert!(plan.uses_external_provider());
+            assert!(!plan.backend.is_qemu());
+            assert_eq!(plan.execution_tier(), ExecutionTier::ExternalProvider);
+
+            // Explicit QEMU tiers must be rejected for iOS.
+            assert!(
+                AccelPlan::resolve_with_tier(
+                    HostPlatform::LinuxAmd64,
+                    ios_guest,
+                    MacosArm64Policy::Reject,
+                    TierPolicy::Tier1,
+                    false,
+                )
+                .is_err()
+            );
+        }
+    }
 }

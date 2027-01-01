@@ -13,6 +13,7 @@ pub mod args;
 pub mod binary;
 pub mod error;
 pub mod platform;
+pub mod provider;
 pub mod qmp;
 pub mod snapshot;
 pub mod vm;
@@ -37,6 +38,13 @@ pub use platform::{
     MAX_MTTCG_VCPUS, MTTCG_AMD64_CPU_MODEL, MTTCG_ARM64_CPU_MODEL, MTTCG_MACOS_ARM64_CPU_MODEL,
     MacosArm64Policy, PlatformError, TierPolicy, clamp_tcg_vcpus, format_macos_smp_arg,
 };
+pub use provider::{
+    DEFAULT_PROVIDER_DISCOVERY_TIMEOUT, DEFAULT_PROVIDER_RPC_TIMEOUT, DiscoveredProvider,
+    ExternalProviderClient, ExternalProviderRegistry, PROVIDER_BINARY_PREFIX, ProviderCapabilities,
+    ProviderError, ProviderExecRequest, ProviderExecResult, ProviderForwardRequest,
+    ProviderForwardResult, ProviderInstanceCreateRequest, ProviderInstanceInfo, ProviderMountSpec,
+    ProviderPortMapping,
+};
 pub use qmp::{DEFAULT_QMP_RPC_TIMEOUT, QmpClient, QmpError, QmpEvent, QmpStatus, QmpVersion};
 pub use snapshot::{
     ARM64_PFLASH_SIZE_BYTES, AttachedVolumeSpec, FORK_META_FILENAME, LiveForkOpts,
@@ -50,7 +58,8 @@ pub use snapshot::{
 pub use vm::{
     BootKind, HostBindMountAttachment, PersistedVmRecord, RunningVm, StaleCleanupReport,
     StandbyVm, TIER2_ROOT_SERIAL, TIER2_TRANSLATOR_GUEST_DIR, Tier2MicroVmConfig, VmManager,
-    VmManagerConfig, VmMetrics, VmSpec, VmState, is_vm_process_alive, read_process_start_token,
+    VmManagerConfig, VmMetrics, VmSpec, VmState, generate_mobile_serial, is_vm_process_alive,
+    read_process_start_token,
 };
 #[cfg(unix)]
 pub use vz_macos::spawn_dgram_to_stream_l2_bridge;

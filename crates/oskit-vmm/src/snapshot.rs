@@ -480,6 +480,8 @@ pub struct RestoreSnapshotRequest {
     pub hostname: Option<String>,
     pub guest_net_config: Option<NetConfig>,
     pub env: Vec<(String, String)>,
+    pub mobile_mode: Option<String>,
+    pub mobile_serial: Option<String>,
     pub wait_for_agent: bool,
     pub agent_timeout: Duration,
     pub qmp_timeout: Duration,
@@ -762,10 +764,7 @@ impl SnapshotManager {
                     "guest OP_PREPARE_SNAPSHOT completed"
                 );
                 drop(agent);
-                let settle_ms = if matches!(
-                    req.plan.effective_guest,
-                    GuestPlatform::LinuxAmd64 | GuestPlatform::LinuxArm64
-                ) {
+                let settle_ms = if req.plan.effective_guest.is_linux_family() {
                     4
                 } else {
                     60
@@ -1276,6 +1275,8 @@ impl SnapshotManager {
                         unix_time_ns: Some(now_unix_nanos()),
                         root_disk_resize: effective_resize,
                         tier2_rootfs: req.tier2_rootfs.clone(),
+                        mobile_mode: req.mobile_mode.clone(),
+                        mobile_serial: req.mobile_serial.clone(),
                     };
                     let init_resp = client
                         .init_instance(&init_req)

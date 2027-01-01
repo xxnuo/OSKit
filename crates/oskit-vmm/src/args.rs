@@ -724,6 +724,12 @@ impl QemuCommandBuilder {
                 "AccelBackend::AppleVz must be launched via AppleVzMacDriver, not QEMU".to_string(),
             ));
         }
+        if self.plan.uses_external_provider() {
+            return Err(VmmError::InvalidConfig(format!(
+                "guest platform '{}' requires an out-of-process External Provider plugin, not QEMU",
+                self.plan.requested_guest
+            )));
+        }
 
         let mut args = Vec::with_capacity(96);
 
@@ -983,7 +989,7 @@ impl QemuCommandBuilder {
             args.push(machine);
 
             match self.plan.backend {
-                AccelBackend::Kvm | AccelBackend::AppleVz => {}
+                AccelBackend::Kvm | AccelBackend::AppleVz | AccelBackend::ExternalProvider => {}
                 AccelBackend::Hvf => {
                     args.push("-accel".to_string());
                     args.push("hvf,kernel-irqchip=on".to_string());
@@ -1015,7 +1021,8 @@ impl QemuCommandBuilder {
             AccelBackend::Whpx { .. }
             | AccelBackend::Rootstock
             | AccelBackend::Mttcg { .. }
-            | AccelBackend::AppleVz => None,
+            | AccelBackend::AppleVz
+            | AccelBackend::ExternalProvider => None,
         };
 
         match self.plan.effective_guest.arch() {
@@ -1158,8 +1165,12 @@ impl QemuCommandBuilder {
                 initrd,
                 cmdline,
             } => {
-                if self.plan.effective_guest == GuestPlatform::LinuxAmd64
-                    && self.vnc.is_none()
+                if matches!(
+                    self.plan.effective_guest,
+                    GuestPlatform::LinuxAmd64
+                        | GuestPlatform::AndroidAmd64
+                        | GuestPlatform::OpenHarmonyAmd64
+                ) && self.vnc.is_none()
                     && self
                         .share_dir
                         .as_ref()

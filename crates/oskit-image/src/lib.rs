@@ -17,14 +17,16 @@ pub use archive::{
     ArchiveExportReport, ArchiveImportReport, export_image_tar, import_image_tar,
 };
 pub use bootstrap::{
-    DEFAULT_LINUX_DISTRO_DISK_BYTES, DEFAULT_MACOS_DISK_BYTES, DEFAULT_VIRTIO_WIN_ISO_URL,
-    DEFAULT_WINDOWS_ADMIN_PASSWORD, DEFAULT_WINDOWS_DISK_BYTES, LinuxBootstrapMode,
-    LinuxBootstrapOpts, LinuxBootstrapWorkspace, MacosAmd64BootstrapOpts,
-    MacosAmd64BootstrapWorkspace, MacosArm64BootstrapOpts, MacosArm64BootstrapWorkspace,
-    MacosIpswMetadata, WindowsBootstrapOpts, WindowsBootstrapWorkspace, download_virtio_win_iso,
+    AndroidBootstrapOpts, DEFAULT_LINUX_DISTRO_DISK_BYTES, DEFAULT_MACOS_DISK_BYTES,
+    DEFAULT_MOBILE_DISK_BYTES, DEFAULT_VIRTIO_WIN_ISO_URL, DEFAULT_WINDOWS_ADMIN_PASSWORD,
+    DEFAULT_WINDOWS_DISK_BYTES, LinuxBootstrapMode, LinuxBootstrapOpts, LinuxBootstrapWorkspace,
+    MacosAmd64BootstrapOpts, MacosAmd64BootstrapWorkspace, MacosArm64BootstrapOpts,
+    MacosArm64BootstrapWorkspace, MacosIpswMetadata, OpenHarmonyBootstrapOpts,
+    WindowsBootstrapOpts, WindowsBootstrapWorkspace, bootstrap_android_image,
+    bootstrap_openharmony_image, download_virtio_win_iso, generate_android_entry_script,
     generate_macos_agent_install_script, generate_macos_esp_autorun_script,
-    inspect_macos_ipsw_metadata, prepare_linux_bootstrap, prepare_macos_amd64_bootstrap,
-    prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
+    generate_openharmony_entry_script, inspect_macos_ipsw_metadata, prepare_linux_bootstrap,
+    prepare_macos_amd64_bootstrap, prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
 };
 pub use chunker::{
     DEFAULT_CHUNK_SIZE, DEFAULT_PULL_CONCURRENCY, DELTA_QCOW2_CLUSTER_BITS,

@@ -8,6 +8,8 @@ use oskit_proto::{
     TrimFsResponse,
 };
 
+#[cfg(target_os = "linux")]
+pub mod mobile_linux;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

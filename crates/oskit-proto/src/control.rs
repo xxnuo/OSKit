@@ -131,6 +131,12 @@ pub struct InitInstanceRequest {
     pub root_disk_resize: bool,
     #[serde(default)]
     pub tier2_rootfs: Option<Tier2RootfsSpec>,
+    /// Optional mobile guest runtime mode (`"android"` or `"openharmony"`).
+    #[serde(default)]
+    pub mobile_mode: Option<String>,
+    /// Optional mobile device serial number (e.g. for Android `ro.serialno` / `adb` or OpenHarmony).
+    #[serde(default)]
+    pub mobile_serial: Option<String>,
 }
 
 
@@ -150,6 +156,15 @@ pub struct InitInstanceResponse {
     pub bind_mounted: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Whether the inner mobile runtime (Android `adbd` / OpenHarmony `hdcd`) reported ready.
+    #[serde(default)]
+    pub mobile_ready: bool,
+    /// Guest-local endpoint reported by the mobile runtime (e.g. `"tcp://127.0.0.1:5555"`).
+    #[serde(default)]
+    pub mobile_endpoint: Option<String>,
+    /// Probed mobile kernel capabilities inside the guest (e.g. `binderfs`, `vkms`, `uinput`, `dma_heap`, `erofs`, `memfd`).
+    #[serde(default)]
+    pub mobile_capabilities: Vec<String>,
 }
 
 /// `OP_EXEC_START` request to launch a process inside the guest.
@@ -431,6 +446,8 @@ mod tests {
                 fs_type: Some("ext4".into()),
                 read_only: false,
             }),
+            mobile_mode: Some("android".into()),
+            mobile_serial: Some("OSKIT0123456789AB".into()),
         };
         assert_eq!(
             decode_json::<InitInstanceRequest>(&encode_json(&init).unwrap()).unwrap(),
@@ -441,6 +458,8 @@ mod tests {
         let legacy_init: InitInstanceRequest = decode_json(legacy_init_json.as_bytes()).unwrap();
         assert!(!legacy_init.root_disk_resize);
         assert!(legacy_init.tier2_rootfs.is_none());
+        assert!(legacy_init.mobile_mode.is_none());
+        assert!(legacy_init.mobile_serial.is_none());
 
         let init_resp = InitInstanceResponse {
             entropy_injected: true,
@@ -452,11 +471,27 @@ mod tests {
             mounted: vec!["/dev/vdb -> /cache".into()],
             bind_mounted: vec!["/work".into()],
             warnings: Vec::new(),
+            mobile_ready: true,
+            mobile_endpoint: Some("tcp://127.0.0.1:5555".into()),
+            mobile_capabilities: vec![
+                "binderfs".into(),
+                "vkms".into(),
+                "uinput".into(),
+                "dma_heap".into(),
+                "erofs".into(),
+                "memfd".into(),
+            ],
         };
         assert_eq!(
             decode_json::<InitInstanceResponse>(&encode_json(&init_resp).unwrap()).unwrap(),
             init_resp
         );
+
+        let legacy_resp_json = r#"{"entropy_injected":true,"hostname_set":true,"network_configured":false,"clock_set":true}"#;
+        let legacy_resp: InitInstanceResponse = decode_json(legacy_resp_json.as_bytes()).unwrap();
+        assert!(!legacy_resp.mobile_ready);
+        assert!(legacy_resp.mobile_endpoint.is_none());
+        assert!(legacy_resp.mobile_capabilities.is_empty());
 
         let exec = ExecStartRequest {
             cmd: vec!["/bin/sh".into(), "-c".into(), "echo hi".into()],

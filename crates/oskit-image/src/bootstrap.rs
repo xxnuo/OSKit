@@ -3,29 +3,39 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::chunker::SparseWriter;
+use crate::chunker::{PackOptions, SparseWriter};
 use crate::error::{ImageError, Result};
 use crate::fat_seed::{
     DEFAULT_MIN_DISK_BYTES, FatSeedOptions, FatSeedReport, PartitionScheme, SeedEntry,
     build_fat32_seed_image, build_iso9660_joliet_seed_image, extract_iso9660_file_to_path,
     locate_iso9660_file_extents, write_bytes_atomic,
 };
+use crate::imagedb::{ImageDb, ImageRecord, LocalImportRequest};
 use crate::macrecovery::{
     ChunklistReport, OpenCoreOpts, discover_cached_opencore_x64_dir,
     generate_macos_agent_launchdaemon_plist, generate_opencore_config_plist,
     verify_apple_chunklist, xml_escape,
 };
-use crate::reference::normalize_arch;
+use crate::reference::{ImageRef, normalize_arch};
+use crate::spec::{
+    BootMode, MEDIA_TYPE_OCI_LAYER_GZIP, MEDIA_TYPE_OCI_LAYER_TAR, MEDIA_TYPE_OCI_LAYER_ZSTD,
+    VmDefaultsConfig, VmImageConfig, apply_container_layer_to_dir, ensure_components_confined,
+    sanitize_archive_path, validate_symlink_target,
+};
 
 /// Default sparse base disk size for Linux distro / cloud-image / ISO guests (`16 GiB`).
 pub const DEFAULT_LINUX_DISTRO_DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Default sparse root disk size for Android & OpenHarmony mobile guests (`8 GiB`).
+pub const DEFAULT_MOBILE_DISK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MIN_MOBILE_DISK_BYTES: u64 = 4 * 1024 * 1024;
 /// Default Windows Administrator / local `oskit` password satisfying Windows 11 & Windows Server 2022/2025 complexity policies.
 pub const DEFAULT_WINDOWS_ADMIN_PASSWORD: &str = "Oskit@2026!";
 /// Official Fedora stable `virtio-win.iso` download URL.
@@ -1834,9 +1844,701 @@ try {
     .to_string()
 }
 
+/// Inputs for [`bootstrap_android_image`].
+#[derive(Debug, Clone)]
+pub struct AndroidBootstrapOpts {
+    /// Target architecture (`"amd64"` or `"arm64"`, aliases normalized).
+    pub arch: String,
+    /// Target image tag (e.g. `"oskit/android:15-amd64"`).
+    pub tag: String,
+    /// Optional local unpacked open-source Android rootfs directory (AOSP / Redroid / LineageOS).
+    pub rootfs_dir: Option<PathBuf>,
+    /// Optional local open-source Android rootfs tar archive (`.tar`, `.tar.gz`/`.tgz`, `.tar.zst`).
+    pub rootfs_tar: Option<PathBuf>,
+    /// Optional local external NativeBridge overlay directory (e.g. open-source Digitalis or user-supplied local overlay),
+    /// copied into `/oskit/android-overlay/nativebridge`.
+    pub native_bridge_dir: Option<PathBuf>,
+    /// Virtual disk size for sparse ext4 `base.raw` (`0` uses [`DEFAULT_MOBILE_DISK_BYTES`]).
+    pub disk_size_bytes: u64,
+    /// Prebuilt `oskit-agent` Linux binary matching `arch`, injected into `/sbin/oskit-agent`.
+    pub agent_binary: PathBuf,
+}
+
+impl AndroidBootstrapOpts {
+    /// Creates default Android bootstrap options for `arch`, `tag`, and `agent_binary`.
+    pub fn new(
+        arch: impl Into<String>,
+        tag: impl Into<String>,
+        agent_binary: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            arch: arch.into(),
+            tag: tag.into(),
+            rootfs_dir: None,
+            rootfs_tar: None,
+            native_bridge_dir: None,
+            disk_size_bytes: DEFAULT_MOBILE_DISK_BYTES,
+            agent_binary: agent_binary.into(),
+        }
+    }
+}
+
+/// Inputs for [`bootstrap_openharmony_image`].
+#[derive(Debug, Clone)]
+pub struct OpenHarmonyBootstrapOpts {
+    /// Target architecture (`"arm64"` or `"amd64"`, aliases normalized).
+    pub arch: String,
+    /// Target image tag (e.g. `"oskit/openharmony:5.0-arm64"`).
+    pub tag: String,
+    /// Optional local unpacked OpenHarmony standard-system rootfs directory.
+    pub rootfs_dir: Option<PathBuf>,
+    /// Optional local OpenHarmony rootfs tar archive (`.tar`, `.tar.gz`/`.tgz`, `.tar.zst`).
+    pub rootfs_tar: Option<PathBuf>,
+    /// Virtual disk size for sparse ext4 `base.raw` (`0` uses [`DEFAULT_MOBILE_DISK_BYTES`]).
+    pub disk_size_bytes: u64,
+    /// Prebuilt `oskit-agent` Linux binary matching `arch`, injected into `/sbin/oskit-agent`.
+    pub agent_binary: PathBuf,
+}
+
+impl OpenHarmonyBootstrapOpts {
+    /// Creates default OpenHarmony bootstrap options for `arch`, `tag`, and `agent_binary`.
+    pub fn new(
+        arch: impl Into<String>,
+        tag: impl Into<String>,
+        agent_binary: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            arch: arch.into(),
+            tag: tag.into(),
+            rootfs_dir: None,
+            rootfs_tar: None,
+            disk_size_bytes: DEFAULT_MOBILE_DISK_BYTES,
+            agent_binary: agent_binary.into(),
+        }
+    }
+}
+
+/// Generates the default Android guest entrypoint hook (`/oskit/android-entry.sh`).
+pub fn generate_android_entry_script() -> String {
+    r#"#!/bin/sh
+set -eu
+
+PATH=/system/bin:/system/xbin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+# Ensure binderfs and binder device symlinks are ready for Android IPC.
+mkdir -p /dev/binderfs /dev/shm /run /data /oskit/android-overlay
+if [ ! -e /dev/binderfs/binder-control ]; then
+    mount -t binder binder /dev/binderfs 2>/dev/null || true
+fi
+for dev in binder hwbinder vndbinder; do
+    if [ -e "/dev/binderfs/${dev}" ] && [ ! -e "/dev/${dev}" ]; then
+        ln -sf "/dev/binderfs/${dev}" "/dev/${dev}" 2>/dev/null || true
+    fi
+done
+
+# Resolve per-instance Android serial number injected by oskit-agent.
+SERIAL="${OSKIT_MOBILE_SERIAL:-}"
+if [ -z "${SERIAL}" ] && [ -r /run/oskit-mobile-serial ]; then
+    SERIAL="$(tr -d '\r\n' < /run/oskit-mobile-serial 2>/dev/null || true)"
+fi
+if [ -z "${SERIAL}" ]; then
+    SERIAL="oskit-android-$(hostname 2>/dev/null || echo 0001)"
+fi
+export OSKIT_MOBILE_SERIAL="${SERIAL}"
+export ANDROID_SERIAL="${SERIAL}"
+
+# Expose optional external NativeBridge overlay directory when present.
+if [ -d /oskit/android-overlay/nativebridge ]; then
+    export OSKIT_ANDROID_NATIVE_BRIDGE_DIR="/oskit/android-overlay/nativebridge"
+fi
+
+# Configure ADB over TCP 5555 when setprop/adbd are available.
+if command -v setprop >/dev/null 2>&1; then
+    setprop ro.serialno "${SERIAL}" 2>/dev/null || true
+    setprop service.adb.tcp.port 5555 2>/dev/null || true
+    setprop persist.adb.tcp.port 5555 2>/dev/null || true
+fi
+
+if [ -x /init ]; then
+    exec /init \
+        "androidboot.serialno=${SERIAL}" \
+        "androidboot.selinux=permissive" \
+        "service.adb.tcp.port=5555"
+fi
+
+if command -v adbd >/dev/null 2>&1; then
+    exec adbd --root_seclabel=u:r:su:s0
+fi
+
+echo "[oskit-android-entry] ready (serial=${SERIAL}, adb_port=5555)"
+exec /bin/sh
+"#
+    .to_string()
+}
+
+/// Generates the default OpenHarmony guest entrypoint hook (`/oskit/ohos-entry.sh`).
+pub fn generate_openharmony_entry_script() -> String {
+    r#"#!/bin/sh
+set -eu
+
+PATH=/system/bin:/bin:/sbin:/usr/sbin:/usr/bin
+export PATH
+
+mkdir -p /dev/binderfs /dev/shm /run /data /oskit
+if [ ! -e /dev/binderfs/binder-control ]; then
+    mount -t binder binder /dev/binderfs 2>/dev/null || true
+fi
+
+SERIAL="${OSKIT_MOBILE_SERIAL:-}"
+if [ -z "${SERIAL}" ] && [ -r /run/oskit-mobile-serial ]; then
+    SERIAL="$(tr -d '\r\n' < /run/oskit-mobile-serial 2>/dev/null || true)"
+fi
+if [ -z "${SERIAL}" ]; then
+    SERIAL="oskit-ohos-$(hostname 2>/dev/null || echo 0001)"
+fi
+export OSKIT_MOBILE_SERIAL="${SERIAL}"
+export HDC_SERVER_PORT="${HDC_SERVER_PORT:-8710}"
+
+if command -v param >/dev/null 2>&1; then
+    param set persist.hdc.mode tcp 2>/dev/null || true
+    param set persist.hdc.port 8710 2>/dev/null || true
+    param set const.product.serial "${SERIAL}" 2>/dev/null || true
+fi
+
+if [ -x /bin/init ]; then
+    exec /bin/init
+elif [ -x /init ]; then
+    exec /init
+fi
+
+if command -v hdcd >/dev/null 2>&1; then
+    exec hdcd -t -p 8710
+fi
+
+echo "[oskit-ohos-entry] ready (serial=${SERIAL}, hdc_port=8710)"
+exec /bin/sh
+"#
+    .to_string()
+}
+
+/// Builds a sparse ext4 root disk from an open-source Android rootfs directory and/or tar archive,
+/// injects `oskit-agent` (`/sbin/oskit-agent`), `/oskit/android-entry.sh`, and optional local
+/// `native_bridge_dir` overlay (`/oskit/android-overlay/nativebridge`), then imports it into [`ImageDb`].
+pub fn bootstrap_android_image(db: &ImageDb, opts: &AndroidBootstrapOpts) -> Result<ImageRecord> {
+    let arch = normalize_arch(&opts.arch);
+    if arch != "amd64" && arch != "arm64" {
+        return Err(ImageError::InvalidPlatform(format!(
+            "android bootstrap supports amd64/arm64, got '{arch}'"
+        )));
+    }
+    let tag_ref = ImageRef::parse(&opts.tag)?;
+    let disk_size_bytes = resolve_mobile_disk_size(opts.disk_size_bytes)?;
+
+    validate_mobile_inputs(
+        opts.rootfs_dir.as_deref(),
+        opts.rootfs_tar.as_deref(),
+        &opts.agent_binary,
+    )?;
+    if let Some(ref nb_dir) = opts.native_bridge_dir
+        && !nb_dir.is_dir()
+    {
+        return Err(ImageError::ContextPathNotFound(nb_dir.clone()));
+    }
+
+    let work_dir = db
+        .staging_dir()
+        .join(format!("android-bootstrap-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&work_dir)?;
+    let _guard = TempDirGuard::new(work_dir.clone());
+
+    let staging_rootfs = work_dir.join("rootfs");
+    fs::create_dir_all(&staging_rootfs)?;
+    let staging_root = fs::canonicalize(&staging_rootfs)?;
+
+    stage_mobile_rootfs(
+        &staging_root,
+        opts.rootfs_dir.as_deref(),
+        opts.rootfs_tar.as_deref(),
+        &opts.agent_binary,
+    )?;
+
+    ensure_entry_script(
+        &staging_root,
+        "oskit/android-entry.sh",
+        &generate_android_entry_script(),
+    )?;
+
+    if let Some(ref nb_dir) = opts.native_bridge_dir {
+        let overlay_dst = ensure_confined_dir(&staging_root, "oskit/android-overlay/nativebridge")?;
+        copy_tree_confined(nb_dir, &overlay_dst)?;
+    }
+
+    let raw_path = work_dir.join("base.raw");
+    build_sparse_ext4_root_disk(&staging_root, &raw_path, disk_size_bytes, "oskit-android")?;
+
+    let mut config = VmImageConfig::default_for("android", &arch);
+    config.os = "android".to_string();
+    config.architecture = arch.clone();
+    config.boot.mode = BootMode::DirectKernel;
+    config.boot.machine = Some(if arch == "arm64" {
+        "virt".to_string()
+    } else {
+        "q35".to_string()
+    });
+    config.boot.kernel_filename = Some("vmlinuz".to_string());
+    config.boot.initrd_filename = None;
+    let console = if arch == "arm64" { "ttyAMA0" } else { "ttyS0" };
+    config.boot.cmdline = Some(format!(
+        "console={console} root=/dev/vda rootfstype=ext4 rw rootwait init=/sbin/oskit-agent androidboot.selinux=permissive quiet loglevel=3 random.trust_cpu=on"
+    ));
+    config.defaults = VmDefaultsConfig {
+        cpus: 4,
+        memory_mib: 4096,
+        disk_gb: disk_size_bytes.div_ceil(1024 * 1024 * 1024).max(1),
+    };
+    config.runtime.exposed_ports = vec!["5555/tcp".to_string()];
+    config.runtime.entrypoint = vec!["/oskit/android-entry.sh".to_string()];
+    config
+        .runtime
+        .labels
+        .insert("io.oskit.mobile.mode".to_string(), "android".to_string());
+    config
+        .runtime
+        .labels
+        .insert("io.oskit.mobile.adb_port".to_string(), "5555".to_string());
+    if opts.native_bridge_dir.is_some() {
+        config.runtime.labels.insert(
+            "io.oskit.android.native_bridge".to_string(),
+            "custom".to_string(),
+        );
+    }
+
+    db.import_local_raw_image(LocalImportRequest {
+        tag: tag_ref,
+        config,
+        raw_path,
+        boot_dir: None,
+        pack_options: PackOptions::default(),
+        seal_readonly: true,
+    })
+}
+
+/// Builds a sparse ext4 root disk from an OpenHarmony standard-system rootfs directory and/or
+/// tar archive, injects `oskit-agent` (`/sbin/oskit-agent`) and `/oskit/ohos-entry.sh`, then
+/// imports it into [`ImageDb`].
+pub fn bootstrap_openharmony_image(
+    db: &ImageDb,
+    opts: &OpenHarmonyBootstrapOpts,
+) -> Result<ImageRecord> {
+    let arch = normalize_arch(&opts.arch);
+    if arch != "amd64" && arch != "arm64" {
+        return Err(ImageError::InvalidPlatform(format!(
+            "openharmony bootstrap supports arm64/amd64, got '{arch}'"
+        )));
+    }
+    let tag_ref = ImageRef::parse(&opts.tag)?;
+    let disk_size_bytes = resolve_mobile_disk_size(opts.disk_size_bytes)?;
+
+    validate_mobile_inputs(
+        opts.rootfs_dir.as_deref(),
+        opts.rootfs_tar.as_deref(),
+        &opts.agent_binary,
+    )?;
+
+    let work_dir = db
+        .staging_dir()
+        .join(format!("openharmony-bootstrap-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&work_dir)?;
+    let _guard = TempDirGuard::new(work_dir.clone());
+
+    let staging_rootfs = work_dir.join("rootfs");
+    fs::create_dir_all(&staging_rootfs)?;
+    let staging_root = fs::canonicalize(&staging_rootfs)?;
+
+    stage_mobile_rootfs(
+        &staging_root,
+        opts.rootfs_dir.as_deref(),
+        opts.rootfs_tar.as_deref(),
+        &opts.agent_binary,
+    )?;
+
+    ensure_entry_script(
+        &staging_root,
+        "oskit/ohos-entry.sh",
+        &generate_openharmony_entry_script(),
+    )?;
+
+    let raw_path = work_dir.join("base.raw");
+    build_sparse_ext4_root_disk(&staging_root, &raw_path, disk_size_bytes, "oskit-ohos")?;
+
+    let mut config = VmImageConfig::default_for("openharmony", &arch);
+    config.os = "openharmony".to_string();
+    config.architecture = arch.clone();
+    config.boot.mode = BootMode::DirectKernel;
+    config.boot.machine = Some(if arch == "arm64" {
+        "virt".to_string()
+    } else {
+        "q35".to_string()
+    });
+    config.boot.kernel_filename = Some("vmlinuz".to_string());
+    config.boot.initrd_filename = None;
+    let console = if arch == "arm64" { "ttyAMA0" } else { "ttyS0" };
+    config.boot.cmdline = Some(format!(
+        "console={console} root=/dev/vda rootfstype=ext4 rw rootwait init=/sbin/oskit-agent quiet loglevel=3 random.trust_cpu=on"
+    ));
+    config.defaults = VmDefaultsConfig {
+        cpus: 4,
+        memory_mib: 4096,
+        disk_gb: disk_size_bytes.div_ceil(1024 * 1024 * 1024).max(1),
+    };
+    config.runtime.exposed_ports = vec!["8710/tcp".to_string()];
+    config.runtime.entrypoint = vec!["/oskit/ohos-entry.sh".to_string()];
+    config.runtime.labels.insert(
+        "io.oskit.mobile.mode".to_string(),
+        "openharmony".to_string(),
+    );
+    config
+        .runtime
+        .labels
+        .insert("io.oskit.mobile.hdc_port".to_string(), "8710".to_string());
+
+    db.import_local_raw_image(LocalImportRequest {
+        tag: tag_ref,
+        config,
+        raw_path,
+        boot_dir: None,
+        pack_options: PackOptions::default(),
+        seal_readonly: true,
+    })
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn resolve_mobile_disk_size(requested: u64) -> Result<u64> {
+    if requested == 0 {
+        return Ok(DEFAULT_MOBILE_DISK_BYTES);
+    }
+    if requested < MIN_MOBILE_DISK_BYTES {
+        return Err(ImageError::InvalidManifest(format!(
+            "mobile root disk size must be at least {MIN_MOBILE_DISK_BYTES} bytes, got {requested}"
+        )));
+    }
+    Ok(requested)
+}
+
+fn validate_mobile_inputs(
+    rootfs_dir: Option<&Path>,
+    rootfs_tar: Option<&Path>,
+    agent_binary: &Path,
+) -> Result<()> {
+    if rootfs_dir.is_none() && rootfs_tar.is_none() {
+        return Err(ImageError::InvalidManifest(
+            "at least one of rootfs_dir or rootfs_tar must be provided".to_string(),
+        ));
+    }
+    if let Some(dir) = rootfs_dir
+        && !dir.is_dir()
+    {
+        return Err(ImageError::ContextPathNotFound(dir.to_path_buf()));
+    }
+    if let Some(tar_path) = rootfs_tar
+        && !tar_path.is_file()
+    {
+        return Err(ImageError::ContextPathNotFound(tar_path.to_path_buf()));
+    }
+    if !agent_binary.is_file() {
+        return Err(ImageError::ContextPathNotFound(agent_binary.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn detect_tar_media_type(tar_path: &Path) -> Result<&'static str> {
+    let mut f = File::open(tar_path)?;
+    let mut magic = [0u8; 4];
+    let n = f.read(&mut magic)?;
+    if n >= 2 && magic[0] == 0x1F && magic[1] == 0x8B {
+        Ok(MEDIA_TYPE_OCI_LAYER_GZIP)
+    } else if n >= 4 && magic == [0x28, 0xB5, 0x2F, 0xFD] {
+        Ok(MEDIA_TYPE_OCI_LAYER_ZSTD)
+    } else {
+        Ok(MEDIA_TYPE_OCI_LAYER_TAR)
+    }
+}
+
+fn stage_mobile_rootfs(
+    staging_root: &Path,
+    rootfs_dir: Option<&Path>,
+    rootfs_tar: Option<&Path>,
+    agent_binary: &Path,
+) -> Result<()> {
+    if let Some(tar_path) = rootfs_tar {
+        let media_type = detect_tar_media_type(tar_path)?;
+        apply_container_layer_to_dir(tar_path, media_type, staging_root)?;
+    }
+    if let Some(dir_path) = rootfs_dir {
+        copy_tree_confined(dir_path, staging_root)?;
+    }
+
+    for base_dir in ["sbin", "oskit", "dev", "proc", "sys", "tmp", "run", "data"] {
+        let _ = ensure_confined_dir(staging_root, base_dir)?;
+    }
+
+    inject_agent_binary(staging_root, agent_binary)?;
+    Ok(())
+}
+
+fn ensure_confined_dir(rootfs_root: &Path, rel_str: &str) -> Result<PathBuf> {
+    let rel = sanitize_archive_path(Path::new(rel_str))?;
+    ensure_components_confined(rootfs_root, &rel)?;
+    let full = rootfs_root.join(&rel);
+    if let Ok(meta) = fs::symlink_metadata(&full) {
+        if meta.file_type().is_symlink() {
+            return Err(ImageError::UnsafeArchivePath(rel.display().to_string()));
+        }
+        if !meta.is_dir() {
+            return Err(ImageError::InvalidManifest(format!(
+                "expected directory at '{}' inside rootfs",
+                rel.display()
+            )));
+        }
+    } else {
+        fs::create_dir_all(&full)?;
+    }
+    Ok(full)
+}
+
+fn inject_agent_binary(rootfs_root: &Path, agent_binary: &Path) -> Result<()> {
+    let rel = Path::new("sbin/oskit-agent");
+    ensure_components_confined(rootfs_root, rel)?;
+    let dst = rootfs_root.join(rel);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&dst)
+        && meta.file_type().is_symlink()
+    {
+        fs::remove_file(&dst)?;
+    }
+    fs::copy(agent_binary, &dst)?;
+    set_executable_mode(&dst, 0o755)?;
+    Ok(())
+}
+
+fn ensure_entry_script(rootfs_root: &Path, rel_path: &str, default_content: &str) -> Result<()> {
+    let rel = sanitize_archive_path(Path::new(rel_path))?;
+    ensure_components_confined(rootfs_root, &rel)?;
+    let dst = rootfs_root.join(&rel);
+    match fs::symlink_metadata(&dst) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                let link_target = fs::read_link(&dst)?;
+                validate_symlink_target(&rel, &link_target)?;
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&dst, default_content.as_bytes())?;
+    set_executable_mode(&dst, 0o755)?;
+    Ok(())
+}
+
+fn set_executable_mode(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+    Ok(())
+}
+
+fn copy_tree_confined(src_root: &Path, dst_root: &Path) -> Result<()> {
+    fs::create_dir_all(dst_root)?;
+    let canonical_dst = fs::canonicalize(dst_root)?;
+    copy_tree_confined_inner(src_root, src_root, &canonical_dst)
+}
+
+fn copy_tree_confined_inner(src_base: &Path, cur_src: &Path, dst_root: &Path) -> Result<()> {
+    for entry_res in fs::read_dir(cur_src)? {
+        let entry = entry_res?;
+        let src_path = entry.path();
+        let raw_rel = src_path
+            .strip_prefix(src_base)
+            .map_err(|_| ImageError::UnsafeArchivePath(src_path.display().to_string()))?;
+        let rel = sanitize_archive_path(raw_rel)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        ensure_components_confined(dst_root, parent_rel)?;
+
+        let meta = fs::symlink_metadata(&src_path)?;
+        let dst_path = dst_root.join(&rel);
+        if meta.file_type().is_symlink() {
+            let link_target = fs::read_link(&src_path)?;
+            validate_symlink_target(&rel, &link_target)?;
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if fs::symlink_metadata(&dst_path).is_ok() {
+                let _ = fs::remove_file(&dst_path);
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&link_target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(ImageError::UnsafeArchivePath(format!(
+                    "symlinks are unsupported on this host: {} -> {}",
+                    rel.display(),
+                    link_target.display()
+                )));
+            }
+        } else if meta.is_dir() {
+            if let Ok(existing) = fs::symlink_metadata(&dst_path)
+                && existing.file_type().is_symlink()
+            {
+                return Err(ImageError::UnsafeArchivePath(rel.display().to_string()));
+            }
+            fs::create_dir_all(&dst_path)?;
+            copy_tree_confined_inner(src_base, &src_path, dst_root)?;
+        } else if meta.is_file() {
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if let Ok(existing) = fs::symlink_metadata(&dst_path)
+                && existing.file_type().is_symlink()
+            {
+                fs::remove_file(&dst_path)?;
+            }
+            fs::copy(&src_path, &dst_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let src_mode = meta.permissions().mode() & 0o777;
+                fs::set_permissions(&dst_path, fs::Permissions::from_mode(src_mode))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_ext4_mkfs_tool() -> Option<(&'static str, PathBuf)> {
+    let candidates = ["mkfs.ext4", "mke2fs"];
+    let fallback_dirs = [
+        "/sbin",
+        "/usr/sbin",
+        "/opt/homebrew/opt/e2fsprogs/sbin",
+        "/usr/local/opt/e2fsprogs/sbin",
+    ];
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            for name in candidates {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some((name, p));
+                }
+            }
+        }
+    }
+    for dir in fallback_dirs {
+        for name in candidates {
+            let p = Path::new(dir).join(name);
+            if p.is_file() {
+                return Some((name, p));
+            }
+        }
+    }
+    None
+}
+
+fn build_sparse_ext4_root_disk(
+    staging_rootfs: &Path,
+    raw_path: &Path,
+    disk_size_bytes: u64,
+    volume_label: &str,
+) -> Result<()> {
+    SparseWriter::create(raw_path, disk_size_bytes)?.sync_all()?;
+    let Some((tool_name, tool_path)) = find_ext4_mkfs_tool() else {
+        return Err(ImageError::ExternalTool {
+            tool: "mkfs.ext4".to_string(),
+            message: "neither mkfs.ext4 nor mke2fs found in PATH or standard e2fsprogs locations"
+                .to_string(),
+        });
+    };
+
+    let mut cmd = Command::new(&tool_path);
+    if tool_name == "mke2fs" {
+        cmd.arg("-t").arg("ext4");
+    }
+    cmd.arg("-F")
+        .arg("-d")
+        .arg(staging_rootfs)
+        .arg("-L")
+        .arg(volume_label)
+        .arg("-m")
+        .arg("0")
+        .arg("-E")
+        .arg("root_owner=0:0,lazy_itable_init=1,nodiscard")
+        .arg(raw_path);
+
+    let output = cmd.output().map_err(|e| ImageError::ExternalTool {
+        tool: tool_name.to_string(),
+        message: format!("failed to spawn {tool_name}: {e}"),
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(ImageError::ExternalTool {
+            tool: tool_name.to_string(),
+            message: format!(
+                "exit {}: {}{}",
+                output.status,
+                stderr.trim(),
+                if stdout.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", stdout.trim())
+                }
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_wim_xml_language_and_edition;
+    use super::{
+        AndroidBootstrapOpts, OpenHarmonyBootstrapOpts, bootstrap_android_image,
+        bootstrap_openharmony_image, parse_wim_xml_language_and_edition,
+    };
+    use crate::error::ImageError;
+    use crate::imagedb::ImageDb;
+    use crate::spec::BootMode;
 
     #[test]
     fn wim_xml_extracts_default_language_and_pro_index() {
@@ -1956,6 +2658,274 @@ mod tests {
         std::fs::write(&ipsw, &zip).unwrap();
         let err = super::inspect_macos_ipsw_metadata(&ipsw);
         assert!(err.is_err(), "33 MiB deflate bomb in Restore.plist must be rejected");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mobile_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-image")
+            .join(format!("{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_ext4_magic(raw_path: &std::path::Path) -> u16 {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(raw_path).unwrap();
+        f.seek(SeekFrom::Start(1024 + 56)).unwrap();
+        let mut buf = [0u8; 2];
+        f.read_exact(&mut buf).unwrap();
+        u16::from_le_bytes(buf)
+    }
+
+    fn debugfs_cat(raw_path: &std::path::Path, guest_path: &str) -> Option<String> {
+        let out = std::process::Command::new("debugfs")
+            .arg("-R")
+            .arg(format!("cat {guest_path}"))
+            .arg(raw_path)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn android_bootstrap_dir_and_native_bridge_overlay_imports_ext4() {
+        let dir = mobile_test_dir("android-dir-nb");
+        let db = ImageDb::open(dir.join("db")).unwrap();
+
+        let rootfs = dir.join("android-rootfs");
+        std::fs::create_dir_all(rootfs.join("system/bin")).unwrap();
+        std::fs::write(rootfs.join("system/build.prop"), b"ro.build.version.release=15\n").unwrap();
+
+        let nb_dir = dir.join("digitalis-overlay");
+        std::fs::create_dir_all(nb_dir.join("lib64")).unwrap();
+        std::fs::write(
+            nb_dir.join("lib64/libdigitalis.so"),
+            b"fake-digitalis-bridge-binary",
+        )
+        .unwrap();
+
+        let agent = dir.join("oskit-agent-amd64");
+        std::fs::write(&agent, b"#!/bin/sh\necho fake-agent\n").unwrap();
+
+        let mut opts = AndroidBootstrapOpts::new("x86_64", "oskit/android:15-amd64", &agent);
+        opts.rootfs_dir = Some(rootfs);
+        opts.native_bridge_dir = Some(nb_dir);
+        opts.disk_size_bytes = 32 * 1024 * 1024;
+
+        let rec = bootstrap_android_image(&db, &opts).unwrap();
+        assert_eq!(rec.config.os, "android");
+        assert_eq!(rec.config.architecture, "amd64");
+        assert_eq!(rec.config.boot.mode, BootMode::DirectKernel);
+        assert!(rec.config.runtime.exposed_ports.contains(&"5555/tcp".to_string()));
+        assert_eq!(
+            rec.config.runtime.labels.get("io.oskit.mobile.mode").map(String::as_str),
+            Some("android")
+        );
+        assert_eq!(
+            rec.config.runtime.labels.get("io.oskit.mobile.adb_port").map(String::as_str),
+            Some("5555")
+        );
+        assert_eq!(
+            rec.config
+                .runtime
+                .labels
+                .get("io.oskit.android.native_bridge")
+                .map(String::as_str),
+            Some("custom")
+        );
+        assert_eq!(rec.disk_virtual_size, 32 * 1024 * 1024);
+
+        let raw_path = rec.base_raw_path.as_ref().unwrap();
+        assert_eq!(read_ext4_magic(raw_path), 0xEF53);
+
+        if let Some(agent_content) = debugfs_cat(raw_path, "/sbin/oskit-agent") {
+            assert!(agent_content.contains("fake-agent"));
+            let entry_script = debugfs_cat(raw_path, "/oskit/android-entry.sh").unwrap();
+            assert!(entry_script.contains("binderfs"));
+            assert!(entry_script.contains("ro.serialno"));
+            assert!(entry_script.contains("5555"));
+            let nb_file =
+                debugfs_cat(raw_path, "/oskit/android-overlay/nativebridge/lib64/libdigitalis.so")
+                    .unwrap();
+            assert_eq!(nb_file, "fake-digitalis-bridge-binary");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_bootstrap_tar_gz_preserves_custom_entry_script_and_omits_nb_label() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let dir = mobile_test_dir("android-tar");
+        let db = ImageDb::open(dir.join("db")).unwrap();
+
+        let tar_path = dir.join("android-rootfs.tar.gz");
+        {
+            let file = std::fs::File::create(&tar_path).unwrap();
+            let enc = GzEncoder::new(file, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+
+            let custom_entry = b"#!/bin/sh\necho custom-android-entry\n";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(custom_entry.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "oskit/android-entry.sh", &custom_entry[..])
+                .unwrap();
+
+            let prop = b"ro.product.name=aosp_arm64\n";
+            let mut phdr = tar::Header::new_gnu();
+            phdr.set_size(prop.len() as u64);
+            phdr.set_mode(0o644);
+            phdr.set_cksum();
+            builder
+                .append_data(&mut phdr, "system/build.prop", &prop[..])
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+
+        let agent = dir.join("oskit-agent-arm64");
+        std::fs::write(&agent, b"fake-arm64-agent").unwrap();
+
+        let mut opts = AndroidBootstrapOpts::new("aarch64", "oskit/android:15-arm64", &agent);
+        opts.rootfs_tar = Some(tar_path);
+        opts.disk_size_bytes = 32 * 1024 * 1024;
+
+        let rec = bootstrap_android_image(&db, &opts).unwrap();
+        assert_eq!(rec.config.os, "android");
+        assert_eq!(rec.config.architecture, "arm64");
+        assert_eq!(rec.config.boot.mode, BootMode::DirectKernel);
+        assert!(rec.config.runtime.exposed_ports.contains(&"5555/tcp".to_string()));
+        assert!(!rec.config.runtime.labels.contains_key("io.oskit.android.native_bridge"));
+
+        let raw_path = rec.base_raw_path.as_ref().unwrap();
+        assert_eq!(read_ext4_magic(raw_path), 0xEF53);
+        if let Some(entry_script) = debugfs_cat(raw_path, "/oskit/android-entry.sh") {
+            assert!(entry_script.contains("custom-android-entry"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openharmony_bootstrap_dir_and_tar_import_metadata() {
+        let dir = mobile_test_dir("ohos-bootstrap");
+        let db = ImageDb::open(dir.join("db")).unwrap();
+
+        let rootfs = dir.join("ohos-rootfs");
+        std::fs::create_dir_all(rootfs.join("system/etc")).unwrap();
+        std::fs::write(rootfs.join("system/etc/ohos-release"), b"OpenHarmony 5.0\n").unwrap();
+
+        let agent = dir.join("oskit-agent-arm64");
+        std::fs::write(&agent, b"fake-ohos-agent").unwrap();
+
+        let mut opts =
+            OpenHarmonyBootstrapOpts::new("arm64", "oskit/openharmony:5.0-arm64", &agent);
+        opts.rootfs_dir = Some(rootfs);
+        opts.disk_size_bytes = 32 * 1024 * 1024;
+
+        let rec = bootstrap_openharmony_image(&db, &opts).unwrap();
+        assert_eq!(rec.config.os, "openharmony");
+        assert_eq!(rec.config.architecture, "arm64");
+        assert_eq!(rec.config.boot.mode, BootMode::DirectKernel);
+        assert!(rec.config.runtime.exposed_ports.contains(&"8710/tcp".to_string()));
+        assert_eq!(
+            rec.config.runtime.labels.get("io.oskit.mobile.mode").map(String::as_str),
+            Some("openharmony")
+        );
+        assert_eq!(
+            rec.config.runtime.labels.get("io.oskit.mobile.hdc_port").map(String::as_str),
+            Some("8710")
+        );
+
+        let raw_path = rec.base_raw_path.as_ref().unwrap();
+        assert_eq!(read_ext4_magic(raw_path), 0xEF53);
+        if let Some(entry_script) = debugfs_cat(raw_path, "/oskit/ohos-entry.sh") {
+            assert!(entry_script.contains("8710"));
+            assert!(entry_script.contains("hdcd"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_bootstrap_rejects_invalid_arch_missing_inputs_and_escaping_symlink() {
+        let dir = mobile_test_dir("mobile-errors");
+        let db = ImageDb::open(dir.join("db")).unwrap();
+
+        let agent = dir.join("oskit-agent");
+        std::fs::write(&agent, b"agent").unwrap();
+        let rootfs = dir.join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+
+        // 1. Unsupported architecture.
+        let mut bad_arch = AndroidBootstrapOpts::new("riscv64", "oskit/android:bad", &agent);
+        bad_arch.rootfs_dir = Some(rootfs.clone());
+        assert!(matches!(
+            bootstrap_android_image(&db, &bad_arch),
+            Err(ImageError::InvalidPlatform(_))
+        ));
+
+        let mut bad_ohos_arch =
+            OpenHarmonyBootstrapOpts::new("mips64", "oskit/ohos:bad", &agent);
+        bad_ohos_arch.rootfs_dir = Some(rootfs.clone());
+        assert!(matches!(
+            bootstrap_openharmony_image(&db, &bad_ohos_arch),
+            Err(ImageError::InvalidPlatform(_))
+        ));
+
+        // 2. Neither rootfs_dir nor rootfs_tar provided.
+        let empty_android = AndroidBootstrapOpts::new("amd64", "oskit/android:empty", &agent);
+        assert!(matches!(
+            bootstrap_android_image(&db, &empty_android),
+            Err(ImageError::InvalidManifest(_))
+        ));
+
+        let empty_ohos = OpenHarmonyBootstrapOpts::new("arm64", "oskit/ohos:empty", &agent);
+        assert!(matches!(
+            bootstrap_openharmony_image(&db, &empty_ohos),
+            Err(ImageError::InvalidManifest(_))
+        ));
+
+        // 3. Nonexistent paths.
+        let mut missing_dir = AndroidBootstrapOpts::new("amd64", "oskit/android:missing", &agent);
+        missing_dir.rootfs_dir = Some(dir.join("does-not-exist"));
+        assert!(matches!(
+            bootstrap_android_image(&db, &missing_dir),
+            Err(ImageError::ContextPathNotFound(_))
+        ));
+
+        let mut missing_nb = AndroidBootstrapOpts::new("amd64", "oskit/android:missing-nb", &agent);
+        missing_nb.rootfs_dir = Some(rootfs.clone());
+        missing_nb.native_bridge_dir = Some(dir.join("missing-nb"));
+        assert!(matches!(
+            bootstrap_android_image(&db, &missing_nb),
+            Err(ImageError::ContextPathNotFound(_))
+        ));
+
+        // 4. Escaping symlink inside rootfs_dir must be rejected.
+        #[cfg(unix)]
+        {
+            let evil_rootfs = dir.join("evil-rootfs");
+            std::fs::create_dir_all(&evil_rootfs).unwrap();
+            std::os::unix::fs::symlink("/etc/passwd", evil_rootfs.join("escape")).unwrap();
+            let mut evil_opts = AndroidBootstrapOpts::new("amd64", "oskit/android:evil", &agent);
+            evil_opts.rootfs_dir = Some(evil_rootfs);
+            evil_opts.disk_size_bytes = 32 * 1024 * 1024;
+            assert!(matches!(
+                bootstrap_android_image(&db, &evil_opts),
+                Err(ImageError::UnsafeArchivePath(_))
+            ));
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

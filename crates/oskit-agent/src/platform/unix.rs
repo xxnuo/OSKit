@@ -267,6 +267,19 @@ pub(super) fn impl_init_instance(req: &InitInstanceRequest) -> InitInstanceRespo
         }
     }
 
+    // 8. Mobile Linux guest runtime initialization (Android / OpenHarmony)
+    #[cfg(target_os = "linux")]
+    if req.mobile_mode.is_some() || req.mobile_serial.is_some() {
+        let mobile = super::mobile_linux::init_mobile_runtime(
+            req.mobile_mode.as_deref(),
+            req.mobile_serial.as_deref(),
+            &mut resp.warnings,
+        );
+        resp.mobile_ready = mobile.ready;
+        resp.mobile_endpoint = mobile.endpoint;
+        resp.mobile_capabilities = mobile.capabilities;
+    }
+
     resp
 }
 
@@ -3038,19 +3051,24 @@ pub(super) fn impl_spawn_exec(
     if req.tty {
         let mut master: libc::c_int = -1;
         let mut slave: libc::c_int = -1;
-        let ws = libc::winsize {
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut ws = libc::winsize {
             ws_row: req.rows.max(1),
             ws_col: req.cols.max(1),
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        #[cfg(target_os = "macos")]
+        let ws_ptr: *mut libc::winsize = &mut ws;
+        #[cfg(not(target_os = "macos"))]
+        let ws_ptr: *const libc::winsize = &ws;
         let rc = unsafe {
             libc::openpty(
                 &mut master,
                 &mut slave,
                 ptr::null_mut(),
                 ptr::null_mut(),
-                &ws,
+                ws_ptr,
             )
         };
         if rc != 0 {

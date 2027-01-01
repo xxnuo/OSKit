@@ -336,6 +336,24 @@ pub fn serve_connection(
                         .name("oskit-init".into())
                         .spawn(move || {
                             st.extend_global_env(&req.env);
+                            if let Some(ref serial) = req.mobile_serial {
+                                let trimmed = serial.trim();
+                                if !trimmed.is_empty() {
+                                    st.extend_global_env(&[(
+                                        "OSKIT_MOBILE_SERIAL".to_string(),
+                                        trimmed.to_string(),
+                                    )]);
+                                }
+                            }
+                            if let Some(ref mode) = req.mobile_mode {
+                                let trimmed = mode.trim();
+                                if !trimmed.is_empty() {
+                                    st.extend_global_env(&[(
+                                        "OSKIT_MOBILE_MODE".to_string(),
+                                        trimmed.to_string(),
+                                    )]);
+                                }
+                            }
                             let mut resp = platform::init_instance(&req);
                             if !req.bind_mounts.is_empty() {
                                 #[cfg(target_os = "linux")]

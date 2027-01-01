@@ -4,6 +4,7 @@ use thiserror::Error;
 
 use crate::agent_client::AgentError;
 use crate::platform::PlatformError;
+use crate::provider::ProviderError;
 use crate::qmp::QmpError;
 use crate::snapshot::SnapshotError;
 
@@ -13,6 +14,9 @@ pub type VmmResult<T> = Result<T, VmmError>;
 pub enum VmmError {
     #[error(transparent)]
     Platform(#[from] PlatformError),
+
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
 
     #[error(transparent)]
     Qmp(#[from] QmpError),

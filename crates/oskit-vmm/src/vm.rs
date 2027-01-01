@@ -27,7 +27,8 @@ use crate::args::{
 use crate::binary::{HostCapabilitiesReport, QemuRuntimePaths, probe_host_capabilities};
 use crate::error::{VmmError, VmmResult};
 use crate::platform::{
-    AccelPlan, ExecutionTier, GuestOs, GuestPlatform, HostPlatform, MacosArm64Policy, TierPolicy,
+    AccelPlan, ExecutionTier, GuestOs, GuestPlatform, HostPlatform, MacosArm64Policy, PlatformError,
+    TierPolicy,
 };
 use crate::qmp::QmpClient;
 use crate::snapshot::{
@@ -140,6 +141,9 @@ pub struct VmSpec {
     pub guest_net_config: Option<NetConfig>,
     pub hostname: Option<String>,
     pub env: Vec<(String, String)>,
+    /// Optional device serial number passed to mobile guests (`Android` / `OpenHarmony`).
+    /// When `None` on mobile platforms, `VmManager` generates a fresh random serial per instance.
+    pub mobile_serial: Option<String>,
     pub agent_transport: AgentTransportKind,
     pub vsock_cid: Option<u32>,
     pub start_paused: bool,
@@ -158,7 +162,8 @@ impl VmSpec {
             .unwrap_or(2);
         let default_agent_timeout = match guest.os() {
             GuestOs::Linux => Duration::from_secs(60),
-            GuestOs::Windows | GuestOs::Macos => Duration::from_secs(180),
+            GuestOs::Android | GuestOs::OpenHarmony => Duration::from_secs(90),
+            GuestOs::Windows | GuestOs::Macos | GuestOs::Ios => Duration::from_secs(180),
         };
         Self {
             vm_id: vm_id.into(),
@@ -191,6 +196,7 @@ impl VmSpec {
             guest_net_config: None,
             hostname: None,
             env: Vec::new(),
+            mobile_serial: None,
             agent_transport: AgentTransportKind::VirtioSerial,
             vsock_cid: None,
             start_paused: false,
@@ -559,6 +565,7 @@ impl VmManager {
     /// Captures or refreshes a `SharedRam` CoW warmup snapshot (or native `AppleVz` state snapshot) for `spec`.
     pub async fn warmup(&self, spec: VmSpec) -> VmmResult<SnapshotMetadata> {
         let plan = self.resolve_plan_for_spec(&spec)?;
+        reject_external_provider(&plan)?;
         if plan.uses_apple_vz() {
             return self.warmup_apple_vz(spec, plan).await;
         }
@@ -575,7 +582,7 @@ impl VmManager {
         };
         let boot = self.resolve_boot_config(
             &warmup_boot_src,
-            plan.effective_guest.arch(),
+            plan.effective_guest,
             &PathBuf::new(),
         )?;
         self.snapshots
@@ -607,6 +614,7 @@ impl VmManager {
     /// is enabled) when no matching snapshot exists.
     pub async fn boot_warm(&self, spec: VmSpec) -> VmmResult<RunningVm> {
         let plan = self.resolve_plan_for_spec(&spec)?;
+        reject_external_provider(&plan)?;
         if plan.uses_apple_vz() {
             return self.boot_warm_apple_vz(spec, plan).await;
         }
@@ -624,16 +632,14 @@ impl VmManager {
         // Windows do not resize live block devices on QMP `blockdev-reopen` (nor can XNU perform
         // a writable `IOMedia` re-probe on a read-only VirtIO disk), so route custom-sized or
         // macOS read-only L2 volumes through `Direct` cold boot.
-        let non_linux_vol_needs_cold = !matches!(
-            plan.effective_guest,
-            GuestPlatform::LinuxAmd64 | GuestPlatform::LinuxArm64
-        ) && spec.volumes.iter().any(|v| {
-            v.attachment.virtual_size_bytes != oskit_store::DEFAULT_VOLUME_SIZE_BYTES
-                || (matches!(
-                    plan.effective_guest,
-                    GuestPlatform::MacosAmd64 | GuestPlatform::MacosArm64
-                ) && v.attachment.readonly)
-        });
+        let non_linux_vol_needs_cold = !plan.effective_guest.is_linux_family()
+            && spec.volumes.iter().any(|v| {
+                v.attachment.virtual_size_bytes != oskit_store::DEFAULT_VOLUME_SIZE_BYTES
+                    || (matches!(
+                        plan.effective_guest,
+                        GuestPlatform::MacosAmd64 | GuestPlatform::MacosArm64
+                    ) && v.attachment.readonly)
+            });
         let tier2_vols_exceed_slots = is_tier2 && spec.volumes.len() >= PREATTACHED_SLOT_COUNT - 1;
         if spec.vnc.is_some()
             || has_vhost_fs
@@ -765,6 +771,7 @@ impl VmManager {
 
         let (fs_servers, vhost_user_fs) = split_bind_mounts(&restore_binds);
         let guest_binds = guest_bind_mounts(&restore_binds);
+        let (mobile_mode, mobile_serial) = resolve_mobile_init_fields(&spec);
 
         let t0 = Instant::now();
         let mut bundle = match self
@@ -795,6 +802,8 @@ impl VmManager {
                 hostname: spec.hostname.clone(),
                 guest_net_config: spec.guest_net_config.clone(),
                 env: spec.env.clone(),
+                mobile_mode,
+                mobile_serial,
                 wait_for_agent: spec.wait_for_agent,
                 agent_timeout: spec.agent_timeout,
                 qmp_timeout: spec.qmp_timeout,
@@ -910,6 +919,7 @@ impl VmManager {
 
     async fn boot_cold_with_kind(&self, spec: VmSpec, boot_kind: BootKind) -> VmmResult<RunningVm> {
         let plan = self.resolve_plan_for_spec(&spec)?;
+        reject_external_provider(&plan)?;
         if plan.uses_apple_vz() {
             return self.boot_apple_vz(spec, plan, boot_kind).await;
         }
@@ -1009,7 +1019,7 @@ impl VmManager {
 
         let boot = match self.resolve_boot_config(
             &boot_src,
-            plan.effective_guest.arch(),
+            plan.effective_guest,
             &instance_dir,
         ) {
             Ok(b) => b,
@@ -1320,6 +1330,7 @@ impl VmManager {
                     })
                     .collect();
                 mounts.extend(vhost_guest_mounts);
+                let (mobile_mode, mobile_serial) = resolve_mobile_init_fields(&spec);
                 let init_req = InitInstanceRequest {
                     entropy_seed: generate_entropy_seed(),
                     hostname: spec.hostname.clone().or_else(|| Some(spec.vm_id.clone())),
@@ -1330,6 +1341,8 @@ impl VmManager {
                     unix_time_ns: Some(now_unix_nanos()),
                     root_disk_resize: effective_root_resize,
                     tier2_rootfs: tier2_rootfs_spec.clone(),
+                    mobile_mode,
+                    mobile_serial,
                 };
                 let init_resp = client.init_instance(&init_req).await?;
                 if !init_resp.warnings.is_empty() {
@@ -1783,6 +1796,7 @@ impl VmManager {
                 Some(m)
             })
             .collect();
+        let (mobile_mode, mobile_serial) = resolve_mobile_init_fields(spec);
         let init_req = InitInstanceRequest {
             entropy_seed: generate_entropy_seed(),
             hostname: spec.hostname.clone().or_else(|| Some(spec.vm_id.clone())),
@@ -1793,6 +1807,8 @@ impl VmManager {
             unix_time_ns: Some(now_unix_nanos()),
             root_disk_resize: should_request_root_resize(spec),
             tier2_rootfs: None,
+            mobile_mode,
+            mobile_serial,
         };
         let _ = client.init_instance(&init_req).await?;
         Ok(client)
@@ -1905,9 +1921,40 @@ impl VmManager {
     fn resolve_boot_config(
         &self,
         boot: &BootConfig,
-        arch: crate::platform::Arch,
+        guest: GuestPlatform,
         instance_dir: &Path,
     ) -> VmmResult<BootConfig> {
+        let arch = guest.arch();
+        if guest.os().uses_mobile_linux_kernel() {
+            match boot {
+                BootConfig::None => {
+                    let kernel = self.runtime.mobile_kernel_for(arch)?.clone();
+                    return Ok(BootConfig::DirectKernel {
+                        kernel,
+                        initrd: None,
+                        cmdline: default_mobile_kernel_cmdline(guest),
+                    });
+                }
+                BootConfig::DirectKernel {
+                    kernel,
+                    initrd,
+                    cmdline,
+                } if kernel.as_os_str().is_empty() => {
+                    let resolved_kernel = self.runtime.mobile_kernel_for(arch)?.clone();
+                    let resolved_cmdline = if cmdline.trim().is_empty() {
+                        default_mobile_kernel_cmdline(guest)
+                    } else {
+                        cmdline.clone()
+                    };
+                    return Ok(BootConfig::DirectKernel {
+                        kernel: resolved_kernel,
+                        initrd: initrd.clone(),
+                        cmdline: resolved_cmdline,
+                    });
+                }
+                _ => {}
+            }
+        }
         match boot {
             BootConfig::Uefi { code, vars } => {
                 let raw_code = if code.as_os_str().is_empty() {
@@ -2697,6 +2744,7 @@ impl VmManager {
         standby_dir: &Path,
     ) -> VmmResult<StandbyVm> {
         let plan = self.resolve_plan_for_spec(spec)?;
+        reject_external_provider(&plan)?;
         if plan.uses_apple_vz() {
             return Err(VmmError::InvalidConfig(
                 "boot_standby_paused currently requires QEMU backend".to_string(),
@@ -3257,6 +3305,7 @@ async fn finish_agent_connect_and_init(
         }
     }
 
+    let (mobile_mode, mobile_serial) = resolve_mobile_init_fields(spec);
     let init_req = InitInstanceRequest {
         entropy_seed: generate_entropy_seed(),
         hostname: spec.hostname.clone().or_else(|| Some(spec.vm_id.clone())),
@@ -3267,6 +3316,8 @@ async fn finish_agent_connect_and_init(
         unix_time_ns: Some(now_unix_nanos()),
         root_disk_resize,
         tier2_rootfs: None,
+        mobile_mode,
+        mobile_serial,
     };
     let init_resp = client.init_instance(&init_req).await?;
     if !init_resp.warnings.is_empty() {
@@ -4109,6 +4160,53 @@ fn advise_linux_qemu_cold(pid: u32, mem_merge: bool) -> std::io::Result<usize> {
     Ok(advised_total)
 }
 
+/// Generates a unique 17-character alphanumeric mobile device serial (`OSKIT` + 12 uppercase hex chars)
+/// suitable for Android `ro.serialno` / `adb` and OpenHarmony device identity.
+pub fn generate_mobile_serial() -> String {
+    let hex = uuid::Uuid::new_v4().simple().to_string();
+    format!("OSKIT{}", hex[..12].to_ascii_uppercase())
+}
+
+fn resolve_mobile_init_fields(spec: &VmSpec) -> (Option<String>, Option<String>) {
+    let mode = spec.guest.mobile_mode().map(str::to_string);
+    let serial = spec
+        .mobile_serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| mode.is_some().then(generate_mobile_serial));
+    (mode, serial)
+}
+
+fn default_mobile_kernel_cmdline(guest: GuestPlatform) -> String {
+    let console = match guest.arch() {
+        crate::platform::Arch::Amd64 => "ttyS0",
+        crate::platform::Arch::Arm64 => "ttyAMA0",
+    };
+    let mut cmdline = format!(
+        "console={console} root=/dev/vda rootfstype=ext4 rw rootwait init=/sbin/oskit-init quiet loglevel=3 random.trust_cpu=on"
+    );
+    if guest.os() == GuestOs::Android {
+        cmdline.push_str(" androidboot.selinux=permissive");
+    }
+    cmdline
+}
+
+fn reject_external_provider(plan: &AccelPlan) -> VmmResult<()> {
+    if plan.uses_external_provider() {
+        return Err(VmmError::Platform(PlatformError::ExternalProviderRequired {
+            host: plan.host,
+            guest: plan.requested_guest,
+            hint: plan
+                .fallback_note
+                .clone()
+                .unwrap_or_else(|| "install a compatible oskit-provider-* plugin".to_string()),
+        }));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4354,6 +4452,96 @@ mod tests {
             msg.contains("forkable=true"),
             "expected clear forkable topology error, got: {msg}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mobile_boot_auto_selects_mobile_kernel_or_reports_build_hint() {
+        let dir = test_tmp_dir("vm-mobile-kernel");
+        let fake_bin = dir.join("fake-qemu-x86_64");
+        fs::write(&fake_bin, b"").unwrap();
+        let mobile_kernel = dir.join("oskit-vmlinuz-mobile-x86_64");
+        fs::write(&mobile_kernel, b"fake-mobile-kernel").unwrap();
+
+        // 1. Missing mobile kernel returns actionable build-kernels.sh --variant mobile error.
+        let mut rt_missing = QemuRuntimePaths::discover_with_options(None, None, None, None, false);
+        rt_missing.qemu_x86_64 = Some(crate::binary::ResolvedQemuBinary {
+            path: fake_bin.clone(),
+            source: crate::binary::QemuBinarySource::EnvRuntimeDir,
+            version: Some("11.2.0".to_string()),
+            is_customized: true,
+        });
+        let mgr_missing = VmManager::new(VmManagerConfig {
+            state_root: dir.join("state-missing"),
+            runtime_override: Some(rt_missing),
+            host_override: Some(HostPlatform::LinuxAmd64),
+        })
+        .unwrap();
+        let err = mgr_missing
+            .resolve_boot_config(&BootConfig::None, GuestPlatform::AndroidAmd64, &dir)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("./kernel-custom/scripts/build-kernels.sh --variant mobile"),
+            "unexpected missing mobile kernel message: {err}"
+        );
+
+        // 2. Present mobile kernel auto-selects DirectKernel for Android and OpenHarmony.
+        let mut rt_present = QemuRuntimePaths::discover_with_options(None, None, None, None, false);
+        rt_present.mobile_kernel_x86_64 = Some(mobile_kernel.clone());
+        let mgr_present = VmManager::new(VmManagerConfig {
+            state_root: dir.join("state-present"),
+            runtime_override: Some(rt_present),
+            host_override: Some(HostPlatform::LinuxAmd64),
+        })
+        .unwrap();
+        let android_boot = mgr_present
+            .resolve_boot_config(&BootConfig::None, GuestPlatform::AndroidAmd64, &dir)
+            .unwrap();
+        match android_boot {
+            BootConfig::DirectKernel {
+                kernel, cmdline, ..
+            } => {
+                assert_eq!(kernel, mobile_kernel);
+                assert!(cmdline.contains("androidboot.selinux=permissive"));
+                assert!(cmdline.contains("console=ttyS0"));
+            }
+            other => panic!("expected DirectKernel for android/amd64, got {other:?}"),
+        }
+        let ohos_boot = mgr_present
+            .resolve_boot_config(&BootConfig::None, GuestPlatform::OpenHarmonyAmd64, &dir)
+            .unwrap();
+        match ohos_boot {
+            BootConfig::DirectKernel {
+                kernel, cmdline, ..
+            } => {
+                assert_eq!(kernel, mobile_kernel);
+                assert!(!cmdline.contains("androidboot.selinux"));
+            }
+            other => panic!("expected DirectKernel for openharmony/amd64, got {other:?}"),
+        }
+
+        // 3. iOS platforms are cleanly rejected from QEMU boot with ExternalProviderRequired.
+        let ios_spec = VmSpec::new("ios-1", "oskit/ios:sim", GuestPlatform::IosSimulator);
+        let ios_err = mgr_present.boot_cold(ios_spec).await.unwrap_err();
+        assert!(
+            matches!(
+                ios_err,
+                VmmError::Platform(PlatformError::ExternalProviderRequired { .. })
+            ),
+            "expected ExternalProviderRequired, got: {ios_err:?}"
+        );
+
+        // 4. Mobile serial auto-generation produces unique 17-char serials.
+        let spec_a = VmSpec::new("and-1", "oskit/android:14", GuestPlatform::AndroidAmd64);
+        let (mode_a, serial_a) = resolve_mobile_init_fields(&spec_a);
+        let (_, serial_b) = resolve_mobile_init_fields(&spec_a);
+        assert_eq!(mode_a.as_deref(), Some("android"));
+        let s_a = serial_a.unwrap();
+        let s_b = serial_b.unwrap();
+        assert!(s_a.starts_with("OSKIT") && s_a.len() == 17);
+        assert_ne!(s_a, s_b);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
