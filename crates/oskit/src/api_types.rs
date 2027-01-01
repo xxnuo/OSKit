@@ -103,3 +103,31 @@ pub struct EngineStatusResponse {
     pub api_version: Option<String>,
     pub version: Option<String>,
 }
+
+/// Request body for `POST /oskit/v1/images/bootstrap-mobile` (`android` / `openharmony`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MobileBootstrapRequest {
+    /// Target mobile OS (`"android"` or `"openharmony"`).
+    pub target: String,
+    /// Target architecture (`"amd64"` or `"arm64"`).
+    pub arch: String,
+    /// Target image tag (e.g. `"oskit/android:15-amd64"`).
+    pub tag: String,
+    /// Optional local unpacked open-source rootfs directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rootfs_dir: Option<String>,
+    /// Optional local open-source rootfs tar archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rootfs_tar: Option<String>,
+    /// Optional local external NativeBridge overlay directory (Android only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_bridge_dir: Option<String>,
+    /// Virtual disk size in GiB (`None` or `0` uses default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_gb: Option<u64>,
+    /// Prebuilt Linux static `oskit-agent` binary matching `arch`.
+    pub agent_binary: String,
+    /// Automatically capture a `SharedRam` warmup snapshot after bootstrap import.
+    pub warmup: bool,
+}

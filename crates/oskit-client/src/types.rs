@@ -1312,3 +1312,18 @@ pub struct StandbyPoolStatus {
     pub hits: u64,
     pub avg_activate_ms: u64,
 }
+
+/// Out-of-process external runtime provider plugin metadata returned by `GET /oskit/v1/providers`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ExternalProviderInfo {
+    pub name: String,
+    pub version: String,
+    pub license: String,
+    pub binary_path: String,
+    pub platforms: Vec<String>,
+    pub supports_snapshots: bool,
+    pub supports_port_forward: bool,
+    pub supports_file_sync: bool,
+    pub host_requirements: Vec<String>,
+}

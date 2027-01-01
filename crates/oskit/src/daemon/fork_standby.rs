@@ -30,8 +30,8 @@ use uuid::Uuid;
 
 use crate::daemon::builder::parse_env_pairs;
 use crate::daemon::engine::{
-    ActiveContainerRuntime, OskitEngine, mac_from_container_id, merge_env_lists, now_unix_millis,
-    resolve_container_command,
+    ActiveContainerRuntime, OskitEngine, is_external_provider_platform, is_linux_family_os,
+    mac_from_container_id, merge_env_lists, now_unix_millis, resolve_container_command,
 };
 use crate::daemon::http::{HttpError, HttpResp};
 use crate::daemon::logs::ContainerIoHub;
@@ -501,6 +501,13 @@ impl OskitEngine {
             .ok_or_else(|| {
                 HttpError::not_found(format!("No such container: {source_id_or_name}"))
             })?;
+
+        if is_external_provider_platform(&src.platform) {
+            return Err(HttpError::bad_request(format!(
+                "container '{}' runs via an external provider ({}) which does not support QEMU VM fork",
+                src.name, src.platform
+            )));
+        }
 
         if req.live {
             self.fork_container_live(src, req, count).await
@@ -1160,7 +1167,7 @@ impl OskitEngine {
             }
         }
 
-        let target_is_linux = image_rec.config.os.eq_ignore_ascii_case("linux");
+        let target_is_linux = is_linux_family_os(&image_rec.config.os);
         let mut volume_leases: Vec<VolumeLease> = Vec::new();
         let mut attached_vols: Vec<AttachedVolumeSpec> = Vec::new();
         let mut bind_mounts: Vec<HostBindMountAttachment> = Vec::new();

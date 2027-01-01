@@ -2046,12 +2046,15 @@ fn cmd_dist(
         )?;
     }
 
-    // 2. Archive dual-arch Linux LTS kernels (.tmp/kernels/oskit-vmlinuz-*)
+    // 2. Archive dual-arch Linux LTS & mobile kernels (`.tmp/kernels` and `.tmp/runtime/share/kernels`)
     let kernels_src = root.join(".tmp/kernels");
-    let mut kernel_images = Vec::<PathBuf>::new();
-    let mut kernel_count = 0usize;
-    if kernels_src.is_dir() {
-        let mut k_entries: Vec<PathBuf> = fs::read_dir(&kernels_src)?
+    let runtime_kernels_src = linux_rt_dir.join("share/kernels");
+    let mut discovered_kernels = BTreeMap::<String, PathBuf>::new();
+    for dir in [&kernels_src, &runtime_kernels_src] {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
                 p.is_file()
@@ -2060,34 +2063,44 @@ fn cmd_dist(
                         .is_some_and(|n| n.starts_with("oskit-vmlinuz-"))
             })
             .collect();
-        k_entries.sort();
-        for kp in k_entries {
-            let fname = kp.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-            let arch_target = if fname.ends_with(".config") {
-                None
-            } else if fname.contains("aarch64") {
-                kernel_images.push(kp.clone());
-                Some("aarch64-linux")
-            } else if fname.contains("x86_64") {
-                kernel_images.push(kp.clone());
-                Some("x86_64-linux")
-            } else {
-                None
-            };
-            record_dist_file(
-                &kp,
-                &out_dir.join("kernels").join(fname),
-                &out_dir,
-                "kernel",
-                arch_target,
-                0o644,
-                &mut files,
-            )?;
-            kernel_count += 1;
+        entries.sort();
+        for kp in entries {
+            if let Some(fname) = kp.file_name().and_then(|s| s.to_str()) {
+                discovered_kernels.entry(fname.to_string()).or_insert(kp);
+            }
         }
     }
+    let mut kernel_images = Vec::<PathBuf>::new();
+    let mut kernel_count = 0usize;
+    for (fname, kp) in discovered_kernels {
+        let arch_target = if fname.ends_with(".config") {
+            None
+        } else if fname.contains("aarch64") {
+            kernel_images.push(kp.clone());
+            Some("aarch64-linux")
+        } else if fname.contains("x86_64") {
+            kernel_images.push(kp.clone());
+            Some("x86_64-linux")
+        } else {
+            None
+        };
+        record_dist_file(
+            &kp,
+            &out_dir.join("kernels").join(&fname),
+            &out_dir,
+            "kernel",
+            arch_target,
+            0o644,
+            &mut files,
+        )?;
+        kernel_count += 1;
+    }
     if kernel_count == 0 {
-        eprintln!("warning: no oskit-vmlinuz-* files found in {}", kernels_src.display());
+        eprintln!(
+            "warning: no oskit-vmlinuz-* files found in {} or {}",
+            kernels_src.display(),
+            runtime_kernels_src.display()
+        );
     }
 
     let tier2_src = linux_rt_dir.join("share/tier2");

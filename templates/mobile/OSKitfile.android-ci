@@ -1,0 +1,70 @@
+# Official OSKit Android CI Runner Recipe (Pure Open-Source Base)
+#
+# Prerequisites:
+#   1. Build the mobile Linux 6.18 kernel variant:
+#        ./kernel-custom/scripts/build-kernels.sh --variant mobile
+#   2. Bootstrap a local open-source Android rootfs (AOSP / Redroid / LineageOS GSI):
+#        oskit image bootstrap android \
+#          --arch amd64 \
+#          --tag oskit/android:15-amd64 \
+#          --rootfs-dir ./android-rootfs \
+#          --agent ./oskit-agent-linux-amd64
+#
+# Optional NativeBridge / ARM64-on-AMD64 Translation (Tier 2):
+#   OSKit NEVER bundles or downloads proprietary GMS, libhoudini, or libndk_translation.
+#   To run arm64-v8a APKs on an android/amd64 micro-VM using open-source Digitalis
+#   (AOSP Berberis) or a locally supplied compliant NativeBridge overlay, attach it via
+#   either:
+#     (a) Build-time bootstrap hook:
+#           oskit image bootstrap android --native-bridge-dir /path/to/local/digitalis-overlay ...
+#     (b) Runtime read-only bind mount:
+#           oskit run -v /path/to/local/nativebridge:/oskit/android-overlay/nativebridge:ro ...
+#   Then configure Android properties inside the overlay (e.g.
+#   ro.dalvik.vm.native.bridge=libdigitalis.so and
+#   ro.product.cpu.abilist=x86_64,x86,arm64-v8a,armeabi-v7a).
+
+ARG BASE_IMAGE=oskit/android:15-amd64
+FROM ${BASE_IMAGE}
+
+RESOURCES cpus=4 memory=4G disk=16G
+
+LABEL org.opencontainers.image.title="OSKit Android CI" \
+      org.opencontainers.image.description="Headless open-source Android micro-VM tuned for ADB CI testing, SharedRam warmup, and live fork sharding" \
+      io.oskit.template="mobile/android-ci" \
+      io.oskit.mobile.mode="android" \
+      io.oskit.mobile.adb_port="5555" \
+      io.oskit.compliance="apache-2.0-no-proprietary-blobs"
+
+RUN mkdir -p /workspace /data /cache/gradle /cache/android /cache/apk \
+        /oskit/bin /oskit/android-overlay/nativebridge && \
+    printf '%s\n' \
+        '#!/bin/sh' \
+        'set -eu' \
+        'echo "mode=android"' \
+        'echo "serial=${OSKIT_MOBILE_SERIAL:-unset}"' \
+        'echo "adb_port=${ADB_TCP_PORT:-5555}"' \
+        'for node in /dev/binderfs/binder-control /dev/dri/card0 /dev/uinput /dev/dma_heap/system; do' \
+        '    if [ -e "${node}" ]; then echo "device_ready=${node}"; else echo "device_missing=${node}"; fi' \
+        'done' \
+        'if [ -d /oskit/android-overlay/nativebridge ] && [ -n "$(ls -A /oskit/android-overlay/nativebridge 2>/dev/null || true)" ]; then' \
+        '    echo "nativebridge_overlay=present"' \
+        'else' \
+        '    echo "nativebridge_overlay=none"' \
+        'fi' \
+        > /oskit/bin/android-ci-check && \
+    chmod 0755 /oskit/bin/android-ci-check
+
+ENV OSKIT_MOBILE_MODE=android \
+    ADB_TCP_PORT=5555 \
+    GRADLE_USER_HOME=/cache/gradle \
+    ANDROID_USER_HOME=/cache/android \
+    OSKIT_ANDROID_NATIVE_BRIDGE_DIR=/oskit/android-overlay/nativebridge \
+    PATH=/oskit/bin:/system/bin:/system/xbin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin
+
+EXPOSE 5555/tcp
+
+WORKDIR /workspace
+VOLUME ["/data", "/cache", "/workspace"]
+ENTRYPOINT ["/oskit/android-entry.sh"]
+
+WARMUP SNAPSHOT

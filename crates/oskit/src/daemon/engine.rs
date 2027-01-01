@@ -38,10 +38,12 @@ use oskit_store::{
 };
 use oskit_vmm::{
     AgentClient, AgentTransportKind, Arch, AttachedVolumeSpec, BootConfig, BootKind, ColdDiskBus,
-    ExecOutput as VmmExecOutput, ExecutionTier, GuestOs, GuestPlatform, HostBindMountAttachment,
-    NicModel, QemuRuntimePaths, RunningVm, Tier2MicroVmConfig, TierPolicy, VmManager,
-    VmManagerConfig, VmSpec, VmState, VncConfig, probe_host_capabilities,
-    read_process_start_token,
+    DEFAULT_PROVIDER_RPC_TIMEOUT, ExecOutput as VmmExecOutput, ExecutionTier,
+    ExternalProviderClient, ExternalProviderRegistry, GuestPlatform,
+    HostBindMountAttachment, NicModel, ProviderExecRequest, ProviderForwardRequest,
+    ProviderInstanceCreateRequest, ProviderInstanceInfo, ProviderMountSpec, ProviderPortMapping,
+    QemuRuntimePaths, RunningVm, Tier2MicroVmConfig, TierPolicy, VmManager, VmManagerConfig,
+    VmSpec, VmState, VncConfig, probe_host_capabilities, read_process_start_token,
 };
 use regex_lite::Regex;
 use serde_json::json;
@@ -149,6 +151,15 @@ impl Drop for ActiveStreamGuard {
     }
 }
 
+/// Live runtime handle for a container delegated to an out-of-process External Provider plugin.
+pub(crate) struct ExternalProviderRuntime {
+    pub provider_name: String,
+    pub provider_license: String,
+    pub binary_path: PathBuf,
+    pub client: Arc<ExternalProviderClient>,
+    pub info: AsyncMutex<ProviderInstanceInfo>,
+}
+
 /// Active or completed `docker exec` session tracked by `OskitEngine`.
 pub(crate) struct ExecSessionRecord {
     pub id: String,
@@ -173,6 +184,7 @@ pub struct OskitEngine {
     pub vm_mgr: VmManager,
     pub(crate) daemon_id: String,
     pub(crate) running: RwLock<HashMap<String, Arc<ActiveContainerRuntime>>>,
+    pub(crate) external_runtimes: RwLock<HashMap<String, Arc<ExternalProviderRuntime>>>,
     pub(crate) io_hubs: RwLock<HashMap<String, Arc<ContainerIoHub>>>,
     pub(crate) recent_exits: RwLock<HashMap<String, (i64, Instant)>>,
     pub(crate) exec_sessions: RwLock<HashMap<String, Arc<ExecSessionRecord>>>,
@@ -240,6 +252,7 @@ impl OskitEngine {
             vm_mgr,
             daemon_id: Uuid::new_v4().to_string(),
             running: RwLock::new(HashMap::new()),
+            external_runtimes: RwLock::new(HashMap::new()),
             io_hubs: RwLock::new(HashMap::new()),
             recent_exits: RwLock::new(HashMap::new()),
             exec_sessions: RwLock::new(HashMap::new()),
@@ -685,6 +698,45 @@ impl OskitEngine {
                 hub.notify_exited(0);
             }
         }
+
+        // Destroy and shut down all out-of-process External Provider instances to prevent zombies.
+        let ext_active: Vec<(String, Arc<ExternalProviderRuntime>)> = {
+            let mut guard = self
+                .external_runtimes
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.drain().collect()
+        };
+        for (cid, ext) in ext_active {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                ext.client.instance_stop(&cid),
+            )
+            .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                ext.client.instance_destroy(&cid),
+            )
+            .await;
+            ext.client.shutdown().await;
+            if let Ok(Some(mut c)) = self.state_db.find_container(&cid) {
+                c.status = "exited".to_string();
+                c.pid = None;
+                c.process_start_token = None;
+                c.finished_at = now_rfc3339();
+                let _ = self.state_db.put_container(&c);
+            }
+            if let Some(hub) = self
+                .io_hubs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&cid)
+                .cloned()
+            {
+                hub.notify_exited(0);
+            }
+        }
+
         self.net_mgr.shutdown_all().await;
     }
 
@@ -793,11 +845,48 @@ impl OskitEngine {
         )))
     }
 
+    pub(crate) fn provider_extra_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(ref share_dir) = self.vm_mgr.runtime_paths().share_dir
+            && let Some(rt_dir) = share_dir.parent()
+        {
+            dirs.push(rt_dir.join("plugins"));
+        }
+        dirs.push(self.paths.root.join("runtime").join("plugins"));
+        dirs.push(self.paths.root.join("plugins"));
+        dirs
+    }
+
+    pub(crate) async fn discover_external_providers(&self) -> ExternalProviderRegistry {
+        let extra = self.provider_extra_dirs();
+        ExternalProviderRegistry::discover(&extra).await
+    }
+
+    pub(crate) fn missing_provider_error(&self, platform: &str) -> HttpError {
+        let plugin_dir = self
+            .vm_mgr
+            .runtime_paths()
+            .share_dir
+            .as_ref()
+            .and_then(|d| d.parent().map(|rt| rt.join("plugins")))
+            .unwrap_or_else(|| self.paths.root.join("runtime").join("plugins"));
+        HttpError::new(
+            501,
+            format!(
+                "No external runtime provider installed for platform '{platform}'. \
+                 Install an executable plugin at `{}/oskit-provider-<name>` or add its directory to `OSKIT_PROVIDER_DIRS`. \
+                 License boundary: OSKit core is strictly Apache-2.0; proprietary toolchains (Xcode CoreSimulator, DevEco) and copyleft (GPL/AGPL) runtimes are isolated out-of-process as external providers.",
+                plugin_dir.display()
+            ),
+        )
+    }
+
     pub(crate) fn guest_platform_for_image(record: &ImageRecord) -> Result<GuestPlatform, HttpError> {
-        let os = record.config.os.as_str();
+        let os_lc = record.config.os.trim().to_ascii_lowercase();
         let arch = record.config.architecture.as_str();
-        let norm_os = match os {
+        let norm_os = match os_lc.as_str() {
             "darwin" => "macos",
+            "ohos" => "openharmony",
             other => other,
         };
         GuestPlatform::from_str(&format!("{norm_os}/{arch}"))
@@ -843,6 +932,12 @@ impl OskitEngine {
                         kernel: kp,
                         initrd,
                         cmdline,
+                    }
+                } else if guest.os().uses_mobile_linux_kernel() {
+                    BootConfig::DirectKernel {
+                        kernel: PathBuf::new(),
+                        initrd: None,
+                        cmdline: record.config.boot.cmdline.clone().unwrap_or_default(),
                     }
                 } else {
                     BootConfig::None
@@ -890,6 +985,12 @@ impl OskitEngine {
                         kernel: kp,
                         initrd,
                         cmdline,
+                    }
+                } else if guest.os().uses_mobile_linux_kernel() {
+                    BootConfig::DirectKernel {
+                        kernel: PathBuf::new(),
+                        initrd: None,
+                        cmdline: record.config.boot.cmdline.clone().unwrap_or_default(),
                     }
                 } else {
                     BootConfig::None
@@ -1018,7 +1119,7 @@ impl OskitEngine {
         guest: GuestPlatform,
     ) -> Option<Tier2MicroVmConfig> {
         let host_arch = self.vm_mgr.host_platform().arch();
-        if guest.os() != GuestOs::Linux || guest.arch() == host_arch {
+        if !guest.is_linux_family() || guest.arch() == host_arch {
             return None;
         }
 
@@ -1027,17 +1128,24 @@ impl OskitEngine {
             Arch::Amd64 => GuestPlatform::LinuxAmd64,
             Arch::Arm64 => GuestPlatform::LinuxArm64,
         };
-        let kernel_filename = match host_arch {
-            Arch::Amd64 => "oskit-vmlinuz-x86_64",
-            Arch::Arm64 => "oskit-vmlinuz-aarch64",
+        let runtime_kernel = if guest.os().uses_mobile_linux_kernel() {
+            self.vm_mgr
+                .runtime_paths()
+                .mobile_kernel_for(host_arch)
+                .ok()
+                .cloned()
+        } else {
+            let kernel_filename = match host_arch {
+                Arch::Amd64 => "oskit-vmlinuz-x86_64",
+                Arch::Arm64 => "oskit-vmlinuz-aarch64",
+            };
+            self.vm_mgr
+                .runtime_paths()
+                .share_dir
+                .as_ref()
+                .map(|d| d.join("kernels").join(kernel_filename))
+                .filter(|p| p.is_file())
         };
-        let runtime_kernel = self
-            .vm_mgr
-            .runtime_paths()
-            .share_dir
-            .as_ref()
-            .map(|d| d.join("kernels").join(kernel_filename))
-            .filter(|p| p.is_file());
 
         if let Some(env_raw) = env::var_os("OSKIT_TIER2_HOST_BASE_RAW")
             .map(PathBuf::from)
@@ -1068,8 +1176,11 @@ impl OskitEngine {
             .ok()?
             .into_iter()
             .filter(|rec| {
-                normalize_os(&rec.config.os) == "linux"
-                    && normalize_arch(&rec.config.architecture) == host_arch_oci
+                let norm_os = normalize_os(&rec.config.os);
+                let os_ok = norm_os == "linux"
+                    || (guest.os().uses_mobile_linux_kernel()
+                        && norm_os == guest.os().as_str());
+                os_ok && normalize_arch(&rec.config.architecture) == host_arch_oci
             })
             .collect();
 
@@ -1416,7 +1527,8 @@ impl OskitEngine {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| HttpError::bad_request("Image is required"))?;
+            .ok_or_else(|| HttpError::bad_request("Image is required"))?
+            .to_string();
 
         let requested_platform = match req.query_param("platform").filter(|s| !s.trim().is_empty()) {
             Some(p) => Some(
@@ -1426,10 +1538,35 @@ impl OskitEngine {
             None => None,
         };
 
-        let mut image_rec = self
-            .image_db
-            .inspect(image_ref)
-            .map_err(|_| HttpError::not_found(format!("No such image: {image_ref}")))?;
+        let requested_plat_str = requested_platform.as_ref().map(|p| p.to_string());
+        let local_image_opt = self.image_db.inspect(&image_ref).ok();
+
+        let resolved_ext_platform = requested_plat_str
+            .as_deref()
+            .filter(|p| is_external_provider_platform(p))
+            .map(str::to_string)
+            .or_else(|| {
+                local_image_opt.as_ref().and_then(|rec| {
+                    let p = format!("{}/{}", rec.config.os, rec.config.architecture);
+                    is_external_provider_platform(&p).then_some(p)
+                })
+            });
+
+        if let Some(ext_platform) = resolved_ext_platform {
+            return self
+                .create_external_provider_container(
+                    req,
+                    create_req,
+                    &image_ref,
+                    local_image_opt,
+                    ext_platform,
+                )
+                .await;
+        }
+
+        let image_ref = image_ref.as_str();
+        let mut image_rec = local_image_opt
+            .ok_or_else(|| HttpError::not_found(format!("No such image: {image_ref}")))?;
 
         if let Some(ref target_plat) = requested_platform {
             let matches_plat = |rec: &ImageRecord| {
@@ -2077,10 +2214,464 @@ impl OskitEngine {
         }
     }
 
+    async fn create_external_provider_container(
+        self: &Arc<Self>,
+        req: &HttpReq,
+        create_req: ContainerCreateRequest,
+        image_ref: &str,
+        local_image: Option<ImageRecord>,
+        ext_platform: String,
+    ) -> Result<HttpResp, HttpError> {
+        let registry = self.discover_external_providers().await;
+        let Some(provider) = registry.find_for_platform(&ext_platform) else {
+            return Err(self.missing_provider_error(&ext_platform));
+        };
+
+        let id = self.alloc_hex64_id();
+        let name = match req.query_param("name").map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_name) => {
+                let clean = raw_name.trim_start_matches('/');
+                if clean.is_empty() {
+                    return Err(HttpError::bad_request("invalid empty container name"));
+                }
+                if self
+                    .state_db
+                    .container_name_exists(clean)
+                    .map_err(|e| HttpError::internal(e.to_string()))?
+                {
+                    return Err(HttpError::conflict(format!(
+                        "Conflict. The container name \"/{clean}\" is already in use."
+                    )));
+                }
+                clean.to_string()
+            }
+            None => format!("oskit-{}", &id[..12]),
+        };
+
+        let host_cfg = create_req.host_config.clone().unwrap_or_default();
+        let default_cpus = local_image
+            .as_ref()
+            .map(|r| r.config.defaults.cpus)
+            .unwrap_or(2)
+            .max(1);
+        let default_mem = local_image
+            .as_ref()
+            .map(|r| r.config.defaults.memory_mib)
+            .unwrap_or(4096)
+            .max(64);
+        let cpus = if let Some(nano) = host_cfg.nano_cpus.filter(|&n| n > 0) {
+            (((nano + 999_999_999) / 1_000_000_000).max(1)) as u32
+        } else if let Some(cnt) = host_cfg.cpu_count.filter(|&c| c > 0) {
+            cnt as u32
+        } else {
+            default_cpus
+        };
+        let memory_mib = if let Some(mem_bytes) = host_cfg.memory.filter(|&m| m > 0) {
+            ((mem_bytes as u64) / (1024 * 1024)).max(64)
+        } else {
+            default_mem
+        };
+
+        let mut merged_labels: HashMap<String, String> = local_image
+            .as_ref()
+            .map(|r| {
+                r.config
+                    .runtime
+                    .labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(ref req_labels) = create_req.labels {
+            for (k, v) in req_labels {
+                merged_labels.insert(k.clone(), v.clone());
+            }
+        }
+        merged_labels.insert(
+            "io.oskit.provider".to_string(),
+            provider.capabilities.name.clone(),
+        );
+        merged_labels.insert(
+            "io.oskit.provider.license".to_string(),
+            provider.capabilities.license.clone(),
+        );
+
+        let base_env = local_image
+            .as_ref()
+            .map(|r| r.config.runtime.env.as_slice())
+            .unwrap_or(&[]);
+        let merged_env = merge_env_lists(base_env, create_req.env.as_deref());
+        let working_dir = create_req
+            .working_dir
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                local_image
+                    .as_ref()
+                    .and_then(|r| r.config.runtime.workdir.clone())
+            });
+
+        let img_ep = local_image
+            .as_ref()
+            .map(|r| r.config.runtime.entrypoint.as_slice())
+            .unwrap_or(&[]);
+        let img_cmd = local_image
+            .as_ref()
+            .map(|r| r.config.runtime.cmd.as_slice())
+            .unwrap_or(&[]);
+        let (effective_cmd, path, args, command_display) = resolve_container_command(
+            create_req.entrypoint.as_deref(),
+            create_req.cmd.as_deref(),
+            img_ep,
+            img_cmd,
+        );
+
+        let mounts = self.parse_container_mounts(&host_cfg, create_req.volumes.as_ref(), "linux")?;
+        let hostname = create_req
+            .hostname
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id[..12].to_string());
+        let tty = create_req.tty.unwrap_or(false);
+        let auto_remove = host_cfg.auto_remove.unwrap_or(false);
+
+        let config = ContainerConfig {
+            hostname: Some(hostname),
+            domainname: create_req.domainname.clone(),
+            user: create_req.user.clone(),
+            attach_stdin: create_req.attach_stdin,
+            attach_stdout: create_req.attach_stdout.or(Some(true)),
+            attach_stderr: create_req.attach_stderr.or(Some(true)),
+            exposed_ports: create_req.exposed_ports.clone(),
+            tty: Some(tty),
+            open_stdin: create_req.open_stdin,
+            stdin_once: create_req.stdin_once,
+            env: Some(merged_env),
+            cmd: create_req.cmd.clone().or({
+                if effective_cmd.is_empty() {
+                    None
+                } else {
+                    Some(effective_cmd)
+                }
+            }),
+            image: Some(image_ref.to_string()),
+            volumes: create_req.volumes.clone(),
+            working_dir,
+            entrypoint: create_req.entrypoint.clone(),
+            labels: Some(merged_labels.clone()),
+            stop_signal: create_req.stop_signal.clone(),
+            stop_timeout: create_req.stop_timeout,
+            healthcheck: create_req.healthcheck.clone(),
+        };
+
+        let container_dir = self.paths.container_dir(&id);
+        let io_hub = Arc::new(
+            ContainerIoHub::new(&container_dir, tty, None)
+                .map_err(|e| HttpError::internal(format!("failed creating container logs: {e}")))?,
+        );
+        let log_path = io_hub.console_log_path().to_path_buf();
+        let active_ports = host_cfg.port_bindings.clone().unwrap_or_default();
+        let image_id = local_image
+            .as_ref()
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| format!("external:{image_ref}"));
+
+        let persisted = PersistedContainer {
+            id: id.clone(),
+            name: name.clone(),
+            image: image_ref.to_string(),
+            image_id,
+            platform: ext_platform,
+            command_display,
+            path,
+            args,
+            created_unix: now_unix_secs(),
+            created_rfc3339: now_rfc3339(),
+            started_at: "0001-01-01T00:00:00Z".to_string(),
+            finished_at: "0001-01-01T00:00:00Z".to_string(),
+            status: "created".to_string(),
+            exit_code: 0,
+            error: String::new(),
+            restart_count: 0,
+            pid: None,
+            process_start_token: None,
+            boot_kind: Some(format!("external-provider:{}", provider.capabilities.name)),
+            vnc_endpoint: None,
+            cpus,
+            memory_mib,
+            root_disk_size_bytes: None,
+            ephemeral: auto_remove,
+            auto_remove,
+            config,
+            host_config: host_cfg,
+            mounts,
+            networks: HashMap::new(),
+            active_ports,
+            log_path,
+            health: None,
+        };
+
+        {
+            let _create_guard = self
+                .container_create_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self
+                .state_db
+                .container_name_exists(&persisted.name)
+                .map_err(|e| HttpError::internal(e.to_string()))?
+            {
+                return Err(HttpError::conflict(format!(
+                    "Conflict. The container name \"/{}\" is already in use.",
+                    persisted.name
+                )));
+            }
+            self.state_db
+                .put_container(&persisted)
+                .map_err(|e| HttpError::internal(e.to_string()))?;
+        }
+        self.io_hubs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), io_hub);
+
+        let mut attrs = merged_labels;
+        attrs.insert("image".to_string(), persisted.image.clone());
+        attrs.insert("name".to_string(), name);
+        self.emit_event("container", "create", &id, attrs);
+
+        HttpResp::json(
+            201,
+            &ContainerCreateResponse {
+                id,
+                warnings: Vec::new(),
+            },
+        )
+    }
+
+    async fn start_external_provider_container(
+        self: &Arc<Self>,
+        mut container: PersistedContainer,
+    ) -> Result<(), HttpError> {
+        let io_hub = self.get_or_create_io_hub(&container)?;
+        io_hub.reset_for_start();
+
+        let existing = self
+            .external_runtimes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&container.id)
+            .cloned();
+
+        let (ext_rt, info, supports_forward) = if let Some(ext) = existing {
+            let info = ext
+                .client
+                .instance_start(&container.id)
+                .await
+                .map_err(|e| {
+                    HttpError::internal(format!(
+                        "external provider `{}` instance.start failed: {e}",
+                        ext.provider_name
+                    ))
+                })?;
+            *ext.info.lock().await = info.clone();
+            (ext, info, false)
+        } else {
+            let registry = self.discover_external_providers().await;
+            let Some(provider) = registry.find_for_platform(&container.platform) else {
+                return Err(self.missing_provider_error(&container.platform));
+            };
+            let client = Arc::new(
+                ExternalProviderClient::spawn(
+                    &provider.binary_path,
+                    &[],
+                    DEFAULT_PROVIDER_RPC_TIMEOUT,
+                )
+                .map_err(|e| {
+                    HttpError::internal(format!(
+                        "failed spawning external provider `{}` ({}): {e}",
+                        provider.capabilities.name,
+                        provider.binary_path.display()
+                    ))
+                })?,
+            );
+
+            let mut ports = Vec::new();
+            if let Some(ref pb_map) = container.host_config.port_bindings {
+                for (port_proto, bindings_opt) in pb_map {
+                    if let Some((guest_port, proto)) = parse_port_proto(port_proto)
+                        && let Some(bindings) = bindings_opt
+                    {
+                        let proto_s = match proto {
+                            Protocol::Tcp => "tcp",
+                            Protocol::Udp => "udp",
+                        };
+                        for b in bindings {
+                            let host_port = b
+                                .host_port
+                                .as_deref()
+                                .and_then(|s| s.parse::<u16>().ok())
+                                .unwrap_or(0);
+                            ports.push(ProviderPortMapping {
+                                host_ip: b.host_ip.clone().filter(|s| !s.is_empty()),
+                                host_port,
+                                guest_port,
+                                protocol: Some(proto_s.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mounts: Vec<ProviderMountSpec> = container
+                .mounts
+                .iter()
+                .map(|m| ProviderMountSpec {
+                    source: m.source.clone(),
+                    target: m.destination.clone(),
+                    read_only: m.read_only,
+                })
+                .collect();
+
+            let env_pairs = parse_env_pairs(container.config.env.as_deref().unwrap_or(&[]));
+            let image_or_fw = self
+                .image_db
+                .inspect(&container.image_id)
+                .ok()
+                .and_then(|rec| self.resolve_image_base_raw(&rec).ok())
+                .map(|p| p.display().to_string())
+                .or_else(|| Some(container.image.clone()));
+
+            let create_req = ProviderInstanceCreateRequest {
+                instance_id: container.id.clone(),
+                platform: container.platform.clone(),
+                image_or_firmware_path: image_or_fw,
+                cpus: Some(container.cpus),
+                memory_mib: Some(container.memory_mib),
+                ports,
+                mounts,
+                env: env_pairs,
+                extra: json!({
+                    "name": container.name,
+                    "image": container.image,
+                    "labels": container.config.labels,
+                }),
+            };
+
+            if let Err(err) = client.instance_create(&create_req).await {
+                client.shutdown().await;
+                return Err(HttpError::internal(format!(
+                    "external provider `{}` instance.create failed: {err}",
+                    provider.capabilities.name
+                )));
+            }
+
+            let info = match client.instance_start(&container.id).await {
+                Ok(i) => i,
+                Err(err) => {
+                    let _ = client.instance_destroy(&container.id).await;
+                    client.shutdown().await;
+                    return Err(HttpError::internal(format!(
+                        "external provider `{}` instance.start failed: {err}",
+                        provider.capabilities.name
+                    )));
+                }
+            };
+
+            let ext = Arc::new(ExternalProviderRuntime {
+                provider_name: provider.capabilities.name.clone(),
+                provider_license: provider.capabilities.license.clone(),
+                binary_path: provider.binary_path.clone(),
+                client,
+                info: AsyncMutex::new(info.clone()),
+            });
+            self.external_runtimes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(container.id.clone(), Arc::clone(&ext));
+            (ext, info, provider.capabilities.supports_forward)
+        };
+
+        let mut updated_ports = container.host_config.port_bindings.clone().unwrap_or_default();
+        if supports_forward && let Some(ref pb_map) = container.host_config.port_bindings {
+            for (port_proto, bindings_opt) in pb_map {
+                let Some((guest_port, proto)) = parse_port_proto(port_proto) else {
+                    continue;
+                };
+                let Some(bindings) = bindings_opt else {
+                    continue;
+                };
+                let proto_s = match proto {
+                    Protocol::Tcp => "tcp",
+                    Protocol::Udp => "udp",
+                };
+                let mut bound = Vec::with_capacity(bindings.len());
+                for b in bindings {
+                    let req_port = b
+                        .host_port
+                        .as_deref()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    let fwd_req = ProviderForwardRequest {
+                        instance_id: container.id.clone(),
+                        host_ip: b.host_ip.clone().filter(|s| !s.is_empty()),
+                        host_port: req_port,
+                        guest_port,
+                        protocol: Some(proto_s.to_string()),
+                    };
+                    if let Ok(res) = ext_rt.client.instance_forward(&fwd_req).await {
+                        bound.push(PortBinding {
+                            host_ip: Some(res.host_addr),
+                            host_port: Some(res.host_port.to_string()),
+                        });
+                    }
+                }
+                if !bound.is_empty() {
+                    updated_ports.insert(port_proto.clone(), Some(bound));
+                }
+            }
+        }
+
+        let pid = ext_rt.client.pid().await;
+        container.status = "running".to_string();
+        container.started_at = now_rfc3339();
+        container.finished_at = "0001-01-01T00:00:00Z".to_string();
+        container.exit_code = 0;
+        container.error.clear();
+        container.pid = pid;
+        container.process_start_token = pid.and_then(read_process_start_token);
+        container.boot_kind = Some(format!("external-provider:{}", ext_rt.provider_name));
+        container.active_ports = updated_ports;
+        self.state_db
+            .put_container(&container)
+            .map_err(|e| HttpError::internal(e.to_string()))?;
+
+        if let Some(ref ep) = info.endpoint {
+            io_hub.append_output(
+                StreamType::Stdout,
+                Bytes::from(format!(
+                    "[external-provider:{}] instance started (endpoint={ep})\n",
+                    ext_rt.provider_name
+                )),
+            );
+        }
+
+        let mut start_attrs = container.config.labels.clone().unwrap_or_default();
+        start_attrs.insert("image".to_string(), container.image.clone());
+        start_attrs.insert("name".to_string(), container.name.clone());
+        start_attrs.insert("provider".to_string(), ext_rt.provider_name.clone());
+        self.emit_event("container", "start", &container.id, start_attrs);
+        Ok(())
+    }
+
     async fn start_container_locked(
         self: &Arc<Self>,
         mut container: PersistedContainer,
     ) -> Result<(), HttpError> {
+        if is_external_provider_platform(&container.platform) {
+            return self.start_external_provider_container(container).await;
+        }
 
         let image_rec = self
             .image_db
@@ -2199,7 +2790,7 @@ impl OskitEngine {
         let default_virtiofs = storage_opt_bind
             .or(label_bind)
             .is_some_and(|v| v.eq_ignore_ascii_case("virtiofs"));
-        let target_is_linux = image_rec.config.os.eq_ignore_ascii_case("linux");
+        let target_is_linux = is_linux_family_os(&image_rec.config.os);
 
         for pm in &container.mounts {
             match &pm.kind {
@@ -3570,6 +4161,51 @@ impl OskitEngine {
             return Err(HttpError::not_modified("container already stopped"));
         }
 
+        let ext_opt = self
+            .external_runtimes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+            .cloned();
+        if let Some(ext) = ext_opt {
+            if let Err(err) = ext.client.instance_stop(&c.id).await {
+                warn!(
+                    container_id = %c.id,
+                    provider = %ext.provider_name,
+                    error = %err,
+                    "external provider instance.stop reported error"
+                );
+            } else {
+                let mut info = ext.info.lock().await;
+                info.state = "stopped".to_string();
+                info.ready = false;
+            }
+            if let Ok(Some(mut rec)) = self.state_db.find_container(&c.id) {
+                rec.status = "exited".to_string();
+                rec.pid = None;
+                rec.process_start_token = None;
+                rec.exit_code = 0;
+                rec.finished_at = now_rfc3339();
+                let _ = self.state_db.put_container(&rec);
+            }
+            self.record_recent_exit(&c.id, 0);
+            if let Some(hub) = self
+                .io_hubs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&c.id)
+                .cloned()
+            {
+                hub.notify_exited(0);
+            }
+            let mut attrs = c.config.labels.unwrap_or_default();
+            attrs.insert("image".to_string(), c.image);
+            attrs.insert("name".to_string(), c.name);
+            self.emit_event("container", "die", &c.id, attrs.clone());
+            self.emit_event("container", "stop", &c.id, attrs);
+            return Ok(HttpResp::empty(204));
+        }
+
         let grace_secs = timeout_secs
             .or_else(|| c.config.stop_timeout.and_then(|t| u64::try_from(t).ok()))
             .unwrap_or(DEFAULT_STOP_TIMEOUT_SECS);
@@ -3709,6 +4345,47 @@ impl OskitEngine {
         attrs.insert("name".to_string(), c.name.clone());
         attrs.insert("signal".to_string(), sig_num.to_string());
         self.emit_event("container", "kill", &c.id, attrs);
+
+        let ext_opt = self
+            .external_runtimes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+            .cloned();
+        if let Some(ext) = ext_opt {
+            if is_termination_signal(sig_num) {
+                let _ = ext.client.instance_stop(&c.id).await;
+                let exit_code = if is_sigkill(sig_num) {
+                    137
+                } else {
+                    128 + sig_num as i64
+                };
+                if let Ok(Some(mut rec)) = self.state_db.find_container(&c.id) {
+                    rec.status = "exited".to_string();
+                    rec.pid = None;
+                    rec.process_start_token = None;
+                    rec.exit_code = exit_code;
+                    rec.finished_at = now_rfc3339();
+                    let _ = self.state_db.put_container(&rec);
+                }
+                self.record_recent_exit(&c.id, exit_code);
+                if let Some(hub) = self
+                    .io_hubs
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&c.id)
+                    .cloned()
+                {
+                    hub.notify_exited(exit_code);
+                }
+                let mut die_attrs = c.config.labels.unwrap_or_default();
+                die_attrs.insert("image".to_string(), c.image);
+                die_attrs.insert("name".to_string(), c.name);
+                die_attrs.insert("exitCode".to_string(), exit_code.to_string());
+                self.emit_event("container", "die", &c.id, die_attrs);
+            }
+            return Ok(HttpResp::empty(204));
+        }
 
         let rt_opt = self
             .running
@@ -4266,6 +4943,28 @@ impl OskitEngine {
             }
         }
 
+        // Destroy and shut down any out-of-process External Provider instance & process.
+        let ext_opt = self
+            .external_runtimes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&c.id);
+        if let Some(ext) = ext_opt {
+            if c.status == "running" {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    ext.client.instance_stop(&c.id),
+                )
+                .await;
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                ext.client.instance_destroy(&c.id),
+            )
+            .await;
+            ext.client.shutdown().await;
+        }
+
         self.io_hubs
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -4597,6 +5296,34 @@ impl OskitEngine {
                 "OskitIdleAdvisedBytes".to_string(),
                 json!(rt.cold_advised_bytes.load(Ordering::Relaxed)),
             );
+        } else if let Some(ext) = self
+            .external_runtimes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+            .cloned()
+        {
+            extra.insert(
+                "OskitExecutionTier".to_string(),
+                json!(ExecutionTier::ExternalProvider),
+            );
+            extra.insert("OskitExternalProvider".to_string(), json!(ext.provider_name));
+            extra.insert(
+                "OskitExternalProviderLicense".to_string(),
+                json!(ext.provider_license),
+            );
+            extra.insert(
+                "OskitExternalProviderBinary".to_string(),
+                json!(ext.binary_path.display().to_string()),
+            );
+            if let Ok(info) = ext.info.try_lock() {
+                if let Some(ref ep) = info.endpoint {
+                    extra.insert("OskitExternalEndpoint".to_string(), json!(ep));
+                }
+                if let Some(ref did) = info.device_id {
+                    extra.insert("OskitExternalDeviceId".to_string(), json!(did));
+                }
+            }
         }
 
         let inspect = ContainerInspect {
@@ -5164,7 +5891,24 @@ impl OskitEngine {
         container_id_or_name: &str,
         req: &HttpReq,
     ) -> Result<HttpResp, HttpError> {
-        let (c, _) = self.require_running_agent(container_id_or_name).await?;
+        let c = self
+            .state_db
+            .find_container(container_id_or_name)
+            .map_err(|e| HttpError::internal(e.to_string()))?
+            .ok_or_else(|| {
+                HttpError::not_found(format!("No such container: {container_id_or_name}"))
+            })?;
+
+        let is_ext_running = c.status == "running"
+            && self
+                .external_runtimes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&c.id);
+        if !is_ext_running {
+            let _ = self.require_running_agent(&c.id).await?;
+        }
+
         let exec_req: ExecCreateRequest = req.json_body()?;
         if exec_req.cmd.is_empty() {
             return Err(HttpError::bad_request("exec command cannot be empty"));
@@ -5210,6 +5954,116 @@ impl OskitEngine {
         }
 
         let start_req: ApiExecStartRequest = req.json_body()?;
+
+        // External Provider non-interactive exec path (`instance.exec` JSON-RPC 2.0).
+        let ext_opt = self
+            .external_runtimes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session.container_id)
+            .cloned();
+        if let Some(ext_rt) = ext_opt {
+            let c = self
+                .state_db
+                .find_container(&session.container_id)
+                .map_err(|e| HttpError::internal(e.to_string()))?
+                .ok_or_else(|| {
+                    HttpError::not_found(format!("No such container: {}", session.container_id))
+                })?;
+            if c.status != "running" {
+                return Err(HttpError::conflict(format!(
+                    "Container {} is not running",
+                    c.id
+                )));
+            }
+            let tty = start_req.tty || session.req.tty.unwrap_or(false);
+            let detach = start_req.detach;
+            let attach_stdout = session.req.attach_stdout.unwrap_or(true);
+            let attach_stderr = session.req.attach_stderr.unwrap_or(true);
+            let merged_env = merge_env_lists(
+                c.config.env.as_deref().unwrap_or(&[]),
+                session.req.env.as_deref(),
+            );
+            let env_pairs = parse_env_pairs(&merged_env);
+            let workdir = session
+                .req
+                .working_dir
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| c.config.working_dir.clone());
+            let exec_rpc = ProviderExecRequest {
+                instance_id: c.id.clone(),
+                cmd: session.req.cmd.clone(),
+                env: env_pairs,
+                workdir,
+                timeout_ms: None,
+            };
+
+            *session.running.lock().unwrap_or_else(|e| e.into_inner()) = true;
+
+            if detach {
+                let sess_bg = Arc::clone(&session);
+                tokio::spawn(async move {
+                    let code = match ext_rt.client.instance_exec(&exec_rpc).await {
+                        Ok(res) => res.exit_code as i64,
+                        Err(_) => 127,
+                    };
+                    *sess_bg.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+                    *sess_bg.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                    *sess_bg
+                        .finished_at
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                });
+                return Ok(HttpResp::empty(200));
+            }
+
+            let res = ext_rt.client.instance_exec(&exec_rpc).await.map_err(|e| {
+                *session.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(127);
+                *session.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                *session
+                    .finished_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                HttpError::internal(format!(
+                    "external provider `{}` instance.exec failed: {e}",
+                    ext_rt.provider_name
+                ))
+            })?;
+
+            *session.exit_code.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(res.exit_code as i64);
+            *session.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            *session
+                .finished_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+
+            let upgrade = req.wants_upgrade();
+            return Ok(HttpResp::hijack(tty, upgrade, move |mut io: PrefixedIo| async move {
+                if attach_stdout && !res.stdout.is_empty() {
+                    let data = res.stdout.as_bytes();
+                    let payload = if tty {
+                        Bytes::copy_from_slice(data)
+                    } else {
+                        encode_mux_frame(StreamType::Stdout, data)
+                    };
+                    let _ = io.write_all(&payload).await;
+                }
+                if attach_stderr && !res.stderr.is_empty() {
+                    let data = res.stderr.as_bytes();
+                    let payload = if tty {
+                        Bytes::copy_from_slice(data)
+                    } else {
+                        encode_mux_frame(StreamType::Stderr, data)
+                    };
+                    let _ = io.write_all(&payload).await;
+                }
+                let _ = io.flush().await;
+                let _ = io.shutdown().await;
+            }));
+        }
+
         let (c, agent) = self.require_running_agent(&session.container_id).await?;
         let stream_guard = ActiveStreamGuard::acquire(self, &c.id);
 
@@ -5709,11 +6563,41 @@ pub(crate) fn default_linux_kernel_cmdline(guest: GuestPlatform) -> String {
     )
 }
 
+pub(crate) fn is_linux_family_os(os: &str) -> bool {
+    matches!(
+        os.trim().to_ascii_lowercase().as_str(),
+        "linux" | "android" | "openharmony" | "ohos"
+    )
+}
+
+pub(crate) fn is_external_provider_platform(platform: &str) -> bool {
+    let trimmed = platform.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(gp) = GuestPlatform::from_str(trimmed)
+        && gp.requires_external_provider()
+    {
+        return true;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    lc.starts_with("ios/")
+        || lc.starts_with("harmonyos/")
+        || lc.starts_with("watchos/")
+        || lc.starts_with("tvos/")
+}
+
 pub(crate) fn is_guest_init_binary(ep: &[String]) -> bool {
     ep.len() == 1
         && matches!(
             ep[0].as_str(),
-            "/sbin/oskit-init" | "/sbin/init" | "/init" | "oskit-init"
+            "/sbin/oskit-init"
+                | "/sbin/oskit-agent"
+                | "/sbin/init"
+                | "/init"
+                | "oskit-init"
+                | "/oskit/android-entry.sh"
+                | "/oskit/ohos-entry.sh"
         )
 }
 

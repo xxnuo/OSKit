@@ -1,0 +1,58 @@
+# Official OSKit OpenHarmony Standard-System CI Runner Recipe (Pure Open-Source Base)
+#
+# Prerequisites:
+#   1. Build the mobile Linux 6.18 kernel variant:
+#        ./kernel-custom/scripts/build-kernels.sh --variant mobile
+#   2. Bootstrap a local Apache-2.0 OpenHarmony standard-system rootfs:
+#        oskit image bootstrap openharmony \
+#          --arch arm64 \
+#          --tag oskit/openharmony:5.0-arm64 \
+#          --rootfs-dir ./ohos-rootfs \
+#          --agent ./oskit-agent-linux-arm64
+#
+# Notes:
+#   - OpenHarmony upstream prebuilt userland primarily targets arm64; run natively
+#     on arm64 hosts (Tier 1) or pass --build-arg BASE_IMAGE=oskit/openharmony:5.0-amd64
+#     when targeting x86_64 userland builds.
+#   - Commercial HarmonyOS 7 / NEXT is NOT handled by this recipe; use an out-of-process
+#     External Provider (e.g. oskit-provider-deveco) instead.
+
+ARG BASE_IMAGE=oskit/openharmony:5.0-arm64
+FROM ${BASE_IMAGE}
+
+RESOURCES cpus=4 memory=4G disk=16G
+
+LABEL org.opencontainers.image.title="OSKit OpenHarmony CI" \
+      org.opencontainers.image.description="Headless Apache-2.0 OpenHarmony standard-system micro-VM tuned for HDC CI testing and SharedRam warmup" \
+      io.oskit.template="mobile/openharmony-ci" \
+      io.oskit.mobile.mode="openharmony" \
+      io.oskit.mobile.hdc_port="8710" \
+      io.oskit.compliance="apache-2.0-open-source-only"
+
+RUN mkdir -p /workspace /data /cache/ohpm /cache/hvigor /cache/hap /oskit/bin && \
+    printf '%s\n' \
+        '#!/bin/sh' \
+        'set -eu' \
+        'echo "mode=openharmony"' \
+        'echo "serial=${OSKIT_MOBILE_SERIAL:-unset}"' \
+        'echo "hdc_port=${HDC_SERVER_PORT:-8710}"' \
+        'for node in /dev/binderfs/binder-control /dev/dri/card0 /dev/uinput /dev/dma_heap/system; do' \
+        '    if [ -e "${node}" ]; then echo "device_ready=${node}"; else echo "device_missing=${node}"; fi' \
+        'done' \
+        > /oskit/bin/ohos-ci-check && \
+    chmod 0755 /oskit/bin/ohos-ci-check
+
+ENV OSKIT_MOBILE_MODE=openharmony \
+    HDC_SERVER_PORT=8710 \
+    OHPM_CACHE_DIR=/cache/ohpm \
+    HVIGOR_USER_HOME=/cache/hvigor \
+    HAP_CACHE_DIR=/cache/hap \
+    PATH=/oskit/bin:/cache/ohpm/bin:/system/bin:/bin:/sbin:/usr/sbin:/usr/bin
+
+EXPOSE 8710/tcp
+
+WORKDIR /workspace
+VOLUME ["/data", "/cache", "/workspace"]
+ENTRYPOINT ["/oskit/ohos-entry.sh"]
+
+WARMUP SNAPSHOT

@@ -14,21 +14,22 @@ use base64::Engine as _;
 use bytes::Bytes;
 use oskit_client::{
     CommitResponse, ContainerConfig, ContainerForkRequest, ContainerVncResponse, DoctorCheck,
-    DoctorReport, ErrorDetail, ImageInspect, ImageProgress, ImageRootFS, ImageSummary, Ipam,
-    IpamConfig, ManifestCreateRequest, ManifestCreateResponse, ManifestMemberInfo,
-    ManifestPushRequest, ManifestPushResponse, NetworkConnectRequest, NetworkContainer,
-    NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect,
-    ReclaimRequest, ReclaimResponse, RegistryAuth, RegistryConfig as ApiRegistryConfig,
-    RegistryInsecureRequest, RegistryMirrorAddRequest, RegistryMirrorRemoveRequest,
-    SnapshotPruneResponse, SnapshotSummary, StandbyPoolSpec, StorageStatus, Volume,
-    VolumeCreateRequest, VolumeListResponse, VolumePruneResponse, VolumeUsageData, WarmupRequest,
-    WarmupResponse,
+    DoctorReport, ErrorDetail, ExternalProviderInfo, ImageInspect, ImageProgress, ImageRootFS,
+    ImageSummary, Ipam, IpamConfig, ManifestCreateRequest, ManifestCreateResponse,
+    ManifestMemberInfo, ManifestPushRequest, ManifestPushResponse, NetworkConnectRequest,
+    NetworkContainer, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest,
+    NetworkInspect, ReclaimRequest, ReclaimResponse, RegistryAuth,
+    RegistryConfig as ApiRegistryConfig, RegistryInsecureRequest, RegistryMirrorAddRequest,
+    RegistryMirrorRemoveRequest, SnapshotPruneResponse, SnapshotSummary, StandbyPoolSpec,
+    StorageStatus, Volume, VolumeCreateRequest, VolumeListResponse, VolumePruneResponse,
+    VolumeUsageData, WarmupRequest, WarmupResponse,
 };
 use oskit_image::{
-    BootMode, DeltaImportRequest, ImageRef, LocalImportRequest, MEDIA_TYPE_OCI_MANIFEST,
-    ManifestDocument, OciDescriptor, OciImageIndex, OciPlatform, PackOptions, Platform,
-    PullOptions, RegistryClient, VmImageConfig, apply_instruction_to_config, normalize_arch,
-    normalize_os, parse_oskitfile, sha256_digest,
+    AndroidBootstrapOpts, BootMode, DeltaImportRequest, ImageRef, LocalImportRequest,
+    MEDIA_TYPE_OCI_MANIFEST, ManifestDocument, OciDescriptor, OciImageIndex, OciPlatform,
+    OpenHarmonyBootstrapOpts, PackOptions, Platform, PullOptions, RegistryClient, VmImageConfig,
+    apply_instruction_to_config, bootstrap_android_image, bootstrap_openharmony_image,
+    normalize_arch, normalize_os, parse_oskitfile, sha256_digest,
 };
 use oskit_net::{
     Ipv4Subnet, NetworkConfig, VmEndpointConfig, detect_tap_vhost, ensure_tap_vhost_available,
@@ -43,7 +44,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api_types::{
-    ImagePruneResponse, LocalImageImportRequest, LocalImageImportResponse, NetworkPruneResponse,
+    ImagePruneResponse, LocalImageImportRequest, LocalImageImportResponse, MobileBootstrapRequest,
+    NetworkPruneResponse,
 };
 
 type RunningVmVolumeEntry = (
@@ -1841,6 +1843,11 @@ impl OskitEngine {
                 let ireq: LocalImageImportRequest = req.json_body()?;
                 self.handle_import_local(ireq).await
             }
+            ("POST", "/oskit/v1/images/bootstrap-mobile") => {
+                let breq: MobileBootstrapRequest = req.json_body()?;
+                self.handle_bootstrap_mobile(breq).await
+            }
+            ("GET", "/oskit/v1/providers") => self.handle_providers_list().await,
             ("POST", "/oskit/v1/images/manifest-create") => {
                 let creq: ManifestCreateRequest = req.json_body()?;
                 self.handle_manifest_create(creq)
@@ -2461,6 +2468,96 @@ impl OskitEngine {
         )
     }
 
+    async fn handle_providers_list(&self) -> Result<HttpResp, HttpError> {
+        let registry = self.discover_external_providers().await;
+        let out: Vec<ExternalProviderInfo> = registry
+            .providers()
+            .iter()
+            .map(|p| ExternalProviderInfo {
+                name: p.capabilities.name.clone(),
+                version: p.capabilities.version.clone(),
+                license: p.capabilities.license.clone(),
+                binary_path: p.binary_path.display().to_string(),
+                platforms: p.capabilities.supported_platforms.clone(),
+                supports_snapshots: p.capabilities.supports_snapshot,
+                supports_port_forward: p.capabilities.supports_forward,
+                supports_file_sync: p.capabilities.supports_file_sync,
+                host_requirements: p.capabilities.host_requirements.clone(),
+            })
+            .collect();
+        HttpResp::json(200, &out)
+    }
+
+    async fn handle_bootstrap_mobile(
+        &self,
+        breq: MobileBootstrapRequest,
+    ) -> Result<HttpResp, HttpError> {
+        let target = breq.target.trim().to_ascii_lowercase();
+        let disk_size_bytes = breq.disk_gb.unwrap_or(0).saturating_mul(1024 * 1024 * 1024);
+        let image_db = self.image_db.clone();
+        let tag_label = breq.tag.clone();
+
+        let record = tokio::task::spawn_blocking(move || match target.as_str() {
+            "android" => {
+                let mut opts =
+                    AndroidBootstrapOpts::new(&breq.arch, &breq.tag, &breq.agent_binary);
+                opts.rootfs_dir = breq.rootfs_dir.map(PathBuf::from);
+                opts.rootfs_tar = breq.rootfs_tar.map(PathBuf::from);
+                opts.native_bridge_dir = breq.native_bridge_dir.map(PathBuf::from);
+                opts.disk_size_bytes = disk_size_bytes;
+                bootstrap_android_image(&image_db, &opts)
+            }
+            "openharmony" | "ohos" => {
+                let mut opts =
+                    OpenHarmonyBootstrapOpts::new(&breq.arch, &breq.tag, &breq.agent_binary);
+                opts.rootfs_dir = breq.rootfs_dir.map(PathBuf::from);
+                opts.rootfs_tar = breq.rootfs_tar.map(PathBuf::from);
+                opts.disk_size_bytes = disk_size_bytes;
+                bootstrap_openharmony_image(&image_db, &opts)
+            }
+            other => Err(oskit_image::ImageError::InvalidPlatform(format!(
+                "unsupported mobile bootstrap target `{other}` (expected `android` or `openharmony`)"
+            ))),
+        })
+        .await
+        .map_err(|e| HttpError::internal(format!("mobile bootstrap worker failed: {e}")))?
+        .map_err(|e| HttpError::bad_request(format!("mobile bootstrap failed: {e}")))?;
+
+        self.emit_event(
+            "image",
+            "import",
+            &record.id,
+            HashMap::from([("name".to_string(), tag_label)]),
+        );
+
+        let warmup_snapshot_id = if breq.warmup {
+            let wu = self
+                .warmup_image(WarmupRequest {
+                    image: record.id.clone(),
+                    cpus: Some(record.config.defaults.cpus),
+                    memory_mib: Some(record.config.defaults.memory_mib),
+                    force: true,
+                })
+                .await?;
+            Some(wu.snapshot_id)
+        } else {
+            None
+        };
+
+        HttpResp::json(
+            200,
+            &LocalImageImportResponse {
+                id: record.id,
+                tags: record.tags,
+                os: record.config.os,
+                architecture: record.config.architecture,
+                disk_virtual_size: record.disk_virtual_size,
+                allocated_size: record.allocated_size,
+                warmup_snapshot_id,
+            },
+        )
+    }
+
     fn handle_manifest_create(
         &self,
         creq: ManifestCreateRequest,
@@ -3025,6 +3122,48 @@ impl OskitEngine {
             status: if tap_avail.is_supported() { "ok" } else { "info" }.to_string(),
             message: tap_avail.diagnostic_message(),
             hint: None,
+        });
+
+        let rt_paths = self.vm_mgr.runtime_paths();
+        let mobile_x64 = rt_paths.mobile_kernel_x86_64.as_deref();
+        let mobile_arm64 = rt_paths.mobile_kernel_aarch64.as_deref();
+        let (mobile_status, mobile_msg, mobile_hint) = match (mobile_x64, mobile_arm64) {
+            (Some(x64), Some(arm64)) => (
+                "ok",
+                format!(
+                    "mobile kernels ready: x86_64={}, aarch64={}",
+                    x64.display(),
+                    arm64.display()
+                ),
+                None,
+            ),
+            (Some(x64), None) => (
+                "ok",
+                format!(
+                    "mobile kernel x86_64 ready ({}); aarch64 missing",
+                    x64.display()
+                ),
+                Some("Build missing arch with: ./kernel-custom/scripts/build-kernels.sh --variant mobile --arch arm64".to_string()),
+            ),
+            (None, Some(arm64)) => (
+                "ok",
+                format!(
+                    "mobile kernel aarch64 ready ({}); x86_64 missing",
+                    arm64.display()
+                ),
+                Some("Build missing arch with: ./kernel-custom/scripts/build-kernels.sh --variant mobile --arch amd64".to_string()),
+            ),
+            (None, None) => (
+                "info",
+                "mobile Linux kernels (oskit-vmlinuz-mobile-{x86_64,aarch64}) not found".to_string(),
+                Some("Build mobile kernels with: ./kernel-custom/scripts/build-kernels.sh --variant mobile".to_string()),
+            ),
+        };
+        checks.push(DoctorCheck {
+            name: "mobile-kernels".to_string(),
+            status: mobile_status.to_string(),
+            message: mobile_msg,
+            hint: mobile_hint,
         });
 
         let report = DoctorReport {

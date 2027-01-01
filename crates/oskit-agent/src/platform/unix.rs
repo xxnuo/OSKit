@@ -75,6 +75,11 @@ pub fn init_pid1() {
             libc::mount(c_src.as_ptr(), c_tgt.as_ptr(), c_fs.as_ptr(), *flags, data_ptr);
         }
     }
+    crate::transport::populate_linux_virtio_port_symlinks(
+        Path::new("/sys/class/virtio-ports"),
+        Path::new("/dev"),
+    );
+    bring_up_loopback_interface();
     let _ = PID1_REAPER.set((
         Mutex::new(Pid1ReaperState {
             reaped: HashMap::new(),
@@ -82,6 +87,24 @@ pub fn init_pid1() {
         }),
         Condvar::new(),
     ));
+}
+
+#[cfg(target_os = "linux")]
+fn bring_up_loopback_interface() {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return;
+        }
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        ifr.ifr_name[0] = b'l' as libc::c_char;
+        ifr.ifr_name[1] = b'o' as libc::c_char;
+        if libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut ifr) == 0 {
+            ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+            let _ = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &ifr);
+        }
+        libc::close(fd);
+    }
 }
 
 #[cfg(target_os = "linux")]

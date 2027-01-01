@@ -265,6 +265,9 @@ pub enum Commands {
     /// Inspect storage pool usage and trigger sparse hole-punching reclamation.
     #[command(subcommand)]
     Storage(StorageCommand),
+    /// Inspect discovered out-of-process external runtime provider plugins.
+    #[command(subcommand)]
+    Provider(ProviderCommand),
     /// Run host hypervisor, QEMU runtime, and filesystem capability diagnostics.
     Doctor {
         #[arg(long)]
@@ -700,63 +703,9 @@ pub enum ImageCommand {
         #[arg(long)]
         warmup: bool,
     },
-    /// Bootstrap or prepare a guest OS base image (`linux`, `windows`, `macos`).
-    Bootstrap {
-        /// Target OS (`linux`, `windows`, or `macos`).
-        target: String,
-        #[arg(long)]
-        tag: Option<String>,
-        #[arg(long)]
-        arch: Option<String>,
-        #[arg(long)]
-        disk: Option<PathBuf>,
-        #[arg(long)]
-        kernel: Option<PathBuf>,
-        #[arg(long)]
-        warmup: bool,
-        /// Working directory for generated bootstrap artifacts (`base.raw`, seed disks, configs).
-        #[arg(long = "work-dir")]
-        work_dir: Option<PathBuf>,
-        /// Windows installation ISO path.
-        #[arg(long)]
-        iso: Option<PathBuf>,
-        /// Local `virtio-win.iso` driver ISO path.
-        #[arg(long = "virtio-iso")]
-        virtio_iso: Option<PathBuf>,
-        /// Download Fedora stable `virtio-win.iso` into the bootstrap workspace.
-        #[arg(long = "download-virtio")]
-        download_virtio: bool,
-        /// Local macOS `BaseSystem.dmg` recovery image path (`macos/amd64`).
-        #[arg(long = "recovery-dmg")]
-        recovery_dmg: Option<PathBuf>,
-        /// Fetch `BaseSystem.dmg` + `.chunklist` from `osrecovery.apple.com` (`macos/amd64`).
-        #[arg(long = "fetch-recovery")]
-        fetch_recovery: bool,
-        /// Target macOS release preset (`sequoia`, `sonoma`, or `ventura`).
-        #[arg(long = "macos-version")]
-        macos_version: Option<String>,
-        /// Optional OpenCore overlay directory merged into `opencore-esp.raw` (`macos/amd64`).
-        #[arg(long = "opencore-dir")]
-        opencore_dir: Option<PathBuf>,
-        /// Local Apple Silicon macOS `.ipsw` restore image (`macos/arm64`).
-        #[arg(long)]
-        ipsw: Option<PathBuf>,
-        /// Query Apple's catalog and download the latest supported `.ipsw` (`macos/arm64`).
-        #[arg(long = "fetch-ipsw")]
-        fetch_ipsw: bool,
-        /// Sparse base disk size (e.g. `64G`, `80G`).
-        #[arg(long = "disk-size")]
-        disk_size: Option<String>,
-        /// Optional VNC display spec during unattended installation (`auto`, `:1`, `127.0.0.1:5901`, `unix:/path`).
-        #[arg(long)]
-        vnc: Option<String>,
-        /// Prepare workspace disks and seed images only without launching QEMU/AppleVz or importing.
-        #[arg(long = "prepare-only")]
-        prepare_only: bool,
-        /// Emit structured JSON output for the prepared workspace or import result.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Bootstrap or prepare a guest OS base image (`linux`, `windows`, `macos`, `android`, `openharmony`).
+    #[command(subcommand)]
+    Bootstrap(BootstrapTarget),
     /// Push a multi-architecture OCI image index combining multiple local arch images.
     PushMultiarch {
         #[arg(long)]
@@ -856,6 +805,142 @@ pub enum StorageCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProviderCommand {
+    /// List discovered out-of-process external runtime provider plugins (`oskit-provider-*`).
+    #[command(visible_alias = "list")]
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BootstrapTarget {
+    /// Bootstrap or prepare a Linux guest OS base image.
+    Linux(LegacyBootstrapArgs),
+    /// Bootstrap or prepare a Windows guest OS base image.
+    Windows(LegacyBootstrapArgs),
+    /// Bootstrap or prepare a macOS guest OS base image.
+    #[command(visible_alias = "darwin")]
+    Macos(LegacyBootstrapArgs),
+    /// Bootstrap an open-source Android guest image from a local rootfs directory or tar archive.
+    Android(AndroidBootstrapArgs),
+    /// Bootstrap an open-source OpenHarmony guest image from a local rootfs directory or tar archive.
+    #[command(visible_alias = "ohos")]
+    Openharmony(OpenHarmonyBootstrapArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LegacyBootstrapArgs {
+    #[arg(long)]
+    pub tag: Option<String>,
+    #[arg(long)]
+    pub arch: Option<String>,
+    #[arg(long)]
+    pub disk: Option<PathBuf>,
+    #[arg(long)]
+    pub kernel: Option<PathBuf>,
+    #[arg(long)]
+    pub warmup: bool,
+    /// Working directory for generated bootstrap artifacts (`base.raw`, seed disks, configs).
+    #[arg(long = "work-dir")]
+    pub work_dir: Option<PathBuf>,
+    /// Windows/Linux installation ISO path.
+    #[arg(long)]
+    pub iso: Option<PathBuf>,
+    /// Local `virtio-win.iso` driver ISO path.
+    #[arg(long = "virtio-iso")]
+    pub virtio_iso: Option<PathBuf>,
+    /// Download Fedora stable `virtio-win.iso` into the bootstrap workspace.
+    #[arg(long = "download-virtio")]
+    pub download_virtio: bool,
+    /// Local macOS `BaseSystem.dmg` recovery image path (`macos/amd64`).
+    #[arg(long = "recovery-dmg")]
+    pub recovery_dmg: Option<PathBuf>,
+    /// Fetch `BaseSystem.dmg` + `.chunklist` from `osrecovery.apple.com` (`macos/amd64`).
+    #[arg(long = "fetch-recovery")]
+    pub fetch_recovery: bool,
+    /// Target macOS release preset (`sequoia`, `sonoma`, or `ventura`).
+    #[arg(long = "macos-version")]
+    pub macos_version: Option<String>,
+    /// Optional OpenCore overlay directory merged into `opencore-esp.raw` (`macos/amd64`).
+    #[arg(long = "opencore-dir")]
+    pub opencore_dir: Option<PathBuf>,
+    /// Local Apple Silicon macOS `.ipsw` restore image (`macos/arm64`).
+    #[arg(long)]
+    pub ipsw: Option<PathBuf>,
+    /// Query Apple's catalog and download the latest supported `.ipsw` (`macos/arm64`).
+    #[arg(long = "fetch-ipsw")]
+    pub fetch_ipsw: bool,
+    /// Sparse base disk size (e.g. `64G`, `80G`).
+    #[arg(long = "disk-size")]
+    pub disk_size: Option<String>,
+    /// Optional VNC display spec during unattended installation (`auto`, `:1`, `127.0.0.1:5901`, `unix:/path`).
+    #[arg(long)]
+    pub vnc: Option<String>,
+    /// Prepare workspace disks and seed images only without launching QEMU/AppleVz or importing.
+    #[arg(long = "prepare-only")]
+    pub prepare_only: bool,
+    /// Emit structured JSON output for the prepared workspace or import result.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AndroidBootstrapArgs {
+    /// Target guest architecture (`amd64` or `arm64`).
+    #[cfg_attr(target_arch = "aarch64", arg(long, default_value = "arm64"))]
+    #[cfg_attr(not(target_arch = "aarch64"), arg(long, default_value = "amd64"))]
+    pub arch: String,
+    /// Target local OSKit image tag (e.g. `oskit/android:15-amd64`).
+    #[arg(long)]
+    pub tag: String,
+    /// Local unpacked open-source Android rootfs directory (AOSP / Redroid / LineageOS).
+    #[arg(long = "rootfs-dir")]
+    pub rootfs_dir: Option<PathBuf>,
+    /// Local open-source Android rootfs tar archive (`.tar`, `.tar.gz`, `.tar.zst`).
+    #[arg(long = "rootfs-tar")]
+    pub rootfs_tar: Option<PathBuf>,
+    /// Optional external NativeBridge overlay directory copied into `/oskit/android-overlay/nativebridge`.
+    #[arg(long = "native-bridge-dir")]
+    pub native_bridge_dir: Option<PathBuf>,
+    /// Virtual sparse ext4 root disk size in GiB (defaults to 16 GiB).
+    #[arg(long = "disk-gb")]
+    pub disk_gb: Option<u64>,
+    /// Capture a `SharedRam` fast-boot warmup snapshot after importing the image.
+    #[arg(long)]
+    pub warmup: bool,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct OpenHarmonyBootstrapArgs {
+    /// Target guest architecture (`arm64` or `amd64`).
+    #[arg(long, default_value = "arm64")]
+    pub arch: String,
+    /// Target local OSKit image tag (e.g. `oskit/openharmony:5.0-arm64`).
+    #[arg(long)]
+    pub tag: String,
+    /// Local unpacked OpenHarmony standard-system rootfs directory.
+    #[arg(long = "rootfs-dir")]
+    pub rootfs_dir: Option<PathBuf>,
+    /// Local OpenHarmony rootfs tar archive (`.tar`, `.tar.gz`, `.tar.zst`).
+    #[arg(long = "rootfs-tar")]
+    pub rootfs_tar: Option<PathBuf>,
+    /// Virtual sparse ext4 root disk size in GiB (defaults to 16 GiB).
+    #[arg(long = "disk-gb")]
+    pub disk_gb: Option<u64>,
+    /// Capture a `SharedRam` fast-boot warmup snapshot after importing the image.
+    #[arg(long)]
+    pub warmup: bool,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Executes the parsed CLI command and returns the desired process exit code (`0` on normal success).
@@ -978,6 +1063,7 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         Commands::Manifest(sub) => ext_handlers::cmd_manifest(&paths, host_override, sub).await,
         Commands::Registry(sub) => ext_handlers::cmd_registry(&paths, host_override, sub).await,
         Commands::Storage(sub) => ext_handlers::cmd_storage(&paths, host_override, sub).await,
+        Commands::Provider(sub) => ext_handlers::cmd_provider(&paths, host_override, sub).await,
         Commands::Doctor { json } => ext_handlers::cmd_doctor(&paths, host_override, json).await,
         Commands::Completions { shell } => {
             let script = completions::generate_completions(shell, &Cli::command());

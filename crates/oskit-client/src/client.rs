@@ -1296,4 +1296,9 @@ impl OskitClient {
     pub async fn doctor(&self) -> Result<DoctorReport> {
         self.get_json("/oskit/v1/doctor").await
     }
+
+    /// `GET /oskit/v1/providers` — list discovered out-of-process external runtime provider plugins.
+    pub async fn list_providers(&self) -> Result<Vec<ExternalProviderInfo>> {
+        self.get_json("/oskit/v1/providers").await
+    }
 }

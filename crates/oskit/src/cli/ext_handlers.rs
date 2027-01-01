@@ -15,8 +15,9 @@ use oskit_client::{
     WarmupRequest,
 };
 use oskit_image::{
-    ImageError, LinuxBootstrapMode, LinuxBootstrapOpts, MacRecoveryClient, MacosAmd64BootstrapOpts,
-    MacosArm64BootstrapOpts, WindowsBootstrapOpts, copy_sparse_raw,
+    AndroidBootstrapOpts, ImageDb, ImageError, LinuxBootstrapMode, LinuxBootstrapOpts,
+    MacRecoveryClient, MacosAmd64BootstrapOpts, MacosArm64BootstrapOpts, OpenHarmonyBootstrapOpts,
+    WindowsBootstrapOpts, bootstrap_android_image, bootstrap_openharmony_image, copy_sparse_raw,
     discover_cached_opencore_x64_dir, download_virtio_win_iso, ensure_opencore_x64_tree,
     extract_and_patch_headless_recovery_dmg, normalize_arch, prepare_linux_bootstrap,
     prepare_macos_amd64_bootstrap, prepare_macos_arm64_bootstrap, prepare_windows_bootstrap,
@@ -35,7 +36,7 @@ use oskit_vmm::{
 
 use crate::api_types::{
     ContainerPruneResponse, ImagePruneResponse, LocalImageImportRequest, LocalImageImportResponse,
-    NetworkPruneResponse,
+    MobileBootstrapRequest, NetworkPruneResponse,
 };
 use crate::cli::autostart::{
     connect_or_autostart, query_engine_status, start_daemon_background, stop_daemon,
@@ -45,9 +46,10 @@ use crate::cli::handlers::{
     short_digest,
 };
 use crate::cli::{
-    EngineCommand, ForkArgs, ImageCommand, ManifestCommand, NetworkCommand, RegistryCommand,
-    RegistryInsecureCommand, RegistryMirrorCommand, SnapshotCommand, StandbyCommand,
-    StorageCommand, SystemCommand, VolumeCommand,
+    AndroidBootstrapArgs, BootstrapTarget, EngineCommand, ForkArgs, ImageCommand,
+    LegacyBootstrapArgs, ManifestCommand, NetworkCommand, OpenHarmonyBootstrapArgs,
+    ProviderCommand, RegistryCommand, RegistryInsecureCommand, RegistryMirrorCommand,
+    SnapshotCommand, StandbyCommand, StorageCommand, SystemCommand, VolumeCommand,
 };
 use crate::daemon::{DaemonConfig, RunningDaemon};
 use crate::dockerctx::setup_docker_context;
@@ -923,29 +925,261 @@ pub async fn cmd_image(
             }
             Ok(0)
         }
-        ImageCommand::Bootstrap {
-            target,
+        ImageCommand::Bootstrap(target_cmd) => match target_cmd {
+            BootstrapTarget::Android(args) => {
+                cmd_bootstrap_android(paths, host_override, args).await
+            }
+            BootstrapTarget::Openharmony(args) => {
+                cmd_bootstrap_openharmony(paths, host_override, args).await
+            }
+            BootstrapTarget::Linux(args) => {
+                cmd_bootstrap_legacy(paths, host_override, "linux", args).await
+            }
+            BootstrapTarget::Windows(args) => {
+                cmd_bootstrap_legacy(paths, host_override, "windows", args).await
+            }
+            BootstrapTarget::Macos(args) => {
+                cmd_bootstrap_legacy(paths, host_override, "macos", args).await
+            }
+        },
+        ImageCommand::PushMultiarch {
             tag,
-            arch,
-            disk,
-            kernel,
-            warmup,
-            work_dir,
-            iso,
-            virtio_iso,
-            download_virtio,
-            recovery_dmg,
-            fetch_recovery,
-            macos_version,
-            opencore_dir,
-            ipsw,
-            fetch_ipsw,
-            disk_size,
-            vnc,
-            prepare_only,
-            json,
-        } => {
-            let norm_os = target.trim().to_ascii_lowercase();
+            images,
+            no_push_members,
+        } => push_multiarch_impl(paths, host_override, tag, images, !no_push_members, false).await,
+        ImageCommand::Save { output, images } => {
+            cmd_save(paths, host_override, &images, output.as_deref()).await
+        }
+        ImageCommand::Load { input, quiet } => {
+            cmd_load(paths, host_override, input.as_deref(), quiet).await
+        }
+    }
+}
+
+async fn cmd_bootstrap_android(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    args: AndroidBootstrapArgs,
+) -> Result<i32> {
+    let target_arch = normalize_arch(&args.arch);
+    if target_arch != "amd64" && target_arch != "arm64" {
+        bail!("android bootstrap supports amd64/arm64, got `{target_arch}`");
+    }
+    if args.rootfs_dir.is_none() && args.rootfs_tar.is_none() {
+        bail!(
+            "android bootstrap requires an open-source local rootfs via `--rootfs-dir <DIR>` or `--rootfs-tar <FILE>` (OSKit does not download proprietary GMS/libndk assets)"
+        );
+    }
+    let agent_name = format!("oskit-agent-linux-{target_arch}");
+    let agent_binary = discover_agent_binary(&agent_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "static Linux guest agent `{agent_name}` not found; build it with `cargo run -p xtask -- build-agents --release` or set `OSKIT_RUNTIME_DIR`"
+        )
+    })?;
+
+    let req = MobileBootstrapRequest {
+        target: "android".to_string(),
+        arch: target_arch.clone(),
+        tag: args.tag.clone(),
+        rootfs_dir: args.rootfs_dir.as_deref().map(canonical_str).transpose()?,
+        rootfs_tar: args.rootfs_tar.as_deref().map(canonical_str).transpose()?,
+        native_bridge_dir: args
+            .native_bridge_dir
+            .as_deref()
+            .map(canonical_str)
+            .transpose()?,
+        disk_gb: args.disk_gb,
+        agent_binary: canonical_str(&agent_binary)?,
+        warmup: args.warmup,
+    };
+
+    let resp = invoke_bootstrap_mobile(paths, host_override, req).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!(
+            "Bootstrapped Android ({target_arch}) image `{}` -> {} (virtual={}, allocated={})",
+            args.tag,
+            short_digest(&resp.id),
+            format_human_bytes(resp.disk_virtual_size),
+            format_human_bytes(resp.allocated_size)
+        );
+        if let Some(snap_id) = resp.warmup_snapshot_id {
+            println!("Warmup snapshot ready: {}", &snap_id[..snap_id.len().min(16)]);
+        }
+    }
+    Ok(0)
+}
+
+async fn cmd_bootstrap_openharmony(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    args: OpenHarmonyBootstrapArgs,
+) -> Result<i32> {
+    let target_arch = normalize_arch(&args.arch);
+    if target_arch != "amd64" && target_arch != "arm64" {
+        bail!("openharmony bootstrap supports arm64/amd64, got `{target_arch}`");
+    }
+    if args.rootfs_dir.is_none() && args.rootfs_tar.is_none() {
+        bail!(
+            "openharmony bootstrap requires a local rootfs via `--rootfs-dir <DIR>` or `--rootfs-tar <FILE>`"
+        );
+    }
+    let agent_name = format!("oskit-agent-linux-{target_arch}");
+    let agent_binary = discover_agent_binary(&agent_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "static Linux guest agent `{agent_name}` not found; build it with `cargo run -p xtask -- build-agents --release` or set `OSKIT_RUNTIME_DIR`"
+        )
+    })?;
+
+    let req = MobileBootstrapRequest {
+        target: "openharmony".to_string(),
+        arch: target_arch.clone(),
+        tag: args.tag.clone(),
+        rootfs_dir: args.rootfs_dir.as_deref().map(canonical_str).transpose()?,
+        rootfs_tar: args.rootfs_tar.as_deref().map(canonical_str).transpose()?,
+        native_bridge_dir: None,
+        disk_gb: args.disk_gb,
+        agent_binary: canonical_str(&agent_binary)?,
+        warmup: args.warmup,
+    };
+
+    let resp = invoke_bootstrap_mobile(paths, host_override, req).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!(
+            "Bootstrapped OpenHarmony ({target_arch}) image `{}` -> {} (virtual={}, allocated={})",
+            args.tag,
+            short_digest(&resp.id),
+            format_human_bytes(resp.disk_virtual_size),
+            format_human_bytes(resp.allocated_size)
+        );
+        if let Some(snap_id) = resp.warmup_snapshot_id {
+            println!("Warmup snapshot ready: {}", &snap_id[..snap_id.len().min(16)]);
+        }
+    }
+    Ok(0)
+}
+
+async fn invoke_bootstrap_mobile(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    req: MobileBootstrapRequest,
+) -> Result<LocalImageImportResponse> {
+    let daemon_active = host_override.is_some() || query_engine_status(paths).await.running;
+    if daemon_active {
+        let client = connect_or_autostart(paths, host_override).await?;
+        let transport = Transport::new(client.endpoint().clone(), "");
+        let payload = serde_json::to_vec(&req)?;
+        let resp = transport
+            .request(
+                "POST",
+                "/oskit/v1/images/bootstrap-mobile",
+                &[("Content-Type", "application/json")],
+                Some(&payload),
+            )
+            .await?;
+        if !resp.is_success() {
+            return Err(resp.into_api_error().await.into());
+        }
+        let bytes = resp.read_all_bytes().await?;
+        return Ok(serde_json::from_slice(&bytes)?);
+    }
+
+    // Local offline bootstrap directly into `ImageDb` when no daemon holds the redb lock.
+    paths.ensure_dirs()?;
+    let images_dir = paths.images_dir();
+    let req_clone = req.clone();
+    let record = tokio::task::spawn_blocking(move || -> Result<oskit_image::ImageRecord> {
+        let db = ImageDb::open(&images_dir)?;
+        let disk_size_bytes = req_clone
+            .disk_gb
+            .unwrap_or(0)
+            .saturating_mul(1024 * 1024 * 1024);
+        match req_clone.target.as_str() {
+            "android" => {
+                let mut opts = AndroidBootstrapOpts::new(
+                    &req_clone.arch,
+                    &req_clone.tag,
+                    &req_clone.agent_binary,
+                );
+                opts.rootfs_dir = req_clone.rootfs_dir.map(PathBuf::from);
+                opts.rootfs_tar = req_clone.rootfs_tar.map(PathBuf::from);
+                opts.native_bridge_dir = req_clone.native_bridge_dir.map(PathBuf::from);
+                opts.disk_size_bytes = disk_size_bytes;
+                Ok(bootstrap_android_image(&db, &opts)?)
+            }
+            "openharmony" => {
+                let mut opts = OpenHarmonyBootstrapOpts::new(
+                    &req_clone.arch,
+                    &req_clone.tag,
+                    &req_clone.agent_binary,
+                );
+                opts.rootfs_dir = req_clone.rootfs_dir.map(PathBuf::from);
+                opts.rootfs_tar = req_clone.rootfs_tar.map(PathBuf::from);
+                opts.disk_size_bytes = disk_size_bytes;
+                Ok(bootstrap_openharmony_image(&db, &opts)?)
+            }
+            other => bail!("unsupported mobile bootstrap target `{other}`"),
+        }
+    })
+    .await??;
+
+    let warmup_snapshot_id = if req.warmup {
+        let client = connect_or_autostart(paths, host_override).await?;
+        let wu = client
+            .warmup_snapshot(&WarmupRequest {
+                image: record.id.clone(),
+                cpus: Some(record.config.defaults.cpus),
+                memory_mib: Some(record.config.defaults.memory_mib),
+                force: true,
+            })
+            .await?;
+        Some(wu.snapshot_id)
+    } else {
+        None
+    };
+
+    Ok(LocalImageImportResponse {
+        id: record.id,
+        tags: record.tags,
+        os: record.config.os,
+        architecture: record.config.architecture,
+        disk_virtual_size: record.disk_virtual_size,
+        allocated_size: record.allocated_size,
+        warmup_snapshot_id,
+    })
+}
+
+async fn cmd_bootstrap_legacy(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    target: &str,
+    args: LegacyBootstrapArgs,
+) -> Result<i32> {
+    let LegacyBootstrapArgs {
+        tag,
+        arch,
+        disk,
+        kernel,
+        warmup,
+        work_dir,
+        iso,
+        virtio_iso,
+        download_virtio,
+        recovery_dmg,
+        fetch_recovery,
+        macos_version,
+        opencore_dir,
+        ipsw,
+        fetch_ipsw,
+        disk_size,
+        vnc,
+        prepare_only,
+        json,
+    } = args;
+    let norm_os = target.trim().to_ascii_lowercase();
             let raw_arch = arch.unwrap_or_else(|| {
                 if std::env::consts::ARCH == "aarch64" {
                     "arm64".to_string()
@@ -1539,23 +1773,10 @@ pub async fn cmd_image(
                     }
                 }
                 other => bail!(
-                    "unsupported bootstrap target `{other}` (expected `linux`, `windows`, or `macos`)"
+                    "unsupported bootstrap target `{other}` (expected `linux`, `windows`, `macos`, `android`, or `openharmony`)"
                 ),
             }
             Ok(0)
-        }
-        ImageCommand::PushMultiarch {
-            tag,
-            images,
-            no_push_members,
-        } => push_multiarch_impl(paths, host_override, tag, images, !no_push_members, false).await,
-        ImageCommand::Save { output, images } => {
-            cmd_save(paths, host_override, &images, output.as_deref()).await
-        }
-        ImageCommand::Load { input, quiet } => {
-            cmd_load(paths, host_override, input.as_deref(), quiet).await
-        }
-    }
 }
 
 pub async fn cmd_manifest(
@@ -1704,8 +1925,36 @@ fn discover_agent_binary(filename: &str) -> Option<PathBuf> {
             }
         }
     }
-    discover_workspace_file(&format!(".tmp/runtime/agents/{filename}"))
+    if let Some(home) = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        let cand = home.join(".oskit/runtime/agents").join(filename);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Some(found) = discover_workspace_file(&format!(".tmp/runtime/agents/{filename}"))
         .or_else(|| discover_workspace_file(&format!(".tmp/agents/{filename}")))
+    {
+        return Some(found);
+    }
+    // Also check locally compiled static musl target outputs for Linux agents.
+    let musl_triple = match filename {
+        "oskit-agent-linux-amd64" => Some("x86_64-unknown-linux-musl"),
+        "oskit-agent-linux-arm64" => Some("aarch64-unknown-linux-musl"),
+        _ => None,
+    };
+    if let Some(triple) = musl_triple {
+        for profile in ["release", "debug"] {
+            if let Some(found) =
+                discover_workspace_file(&format!("target/{triple}/{profile}/oskit-agent"))
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn bootstrap_disk_attachment(
@@ -2798,6 +3047,59 @@ pub async fn cmd_storage(
                     "Reclaimed physical space: {}",
                     format_human_bytes(rep.reclaimed_bytes)
                 );
+            }
+        }
+    }
+    Ok(0)
+}
+
+pub async fn cmd_provider(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    sub: ProviderCommand,
+) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
+    match sub {
+        ProviderCommand::Ls { json } => {
+            let providers = client.list_providers().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&providers)?);
+            } else if providers.is_empty() {
+                println!("No external runtime providers discovered.");
+                println!(
+                    "Install `oskit-provider-<name>` executables under `~/.oskit/runtime/plugins` or set `OSKIT_PROVIDER_DIRS`."
+                );
+            } else {
+                println!(
+                    "{:<22} {:<10} {:<14} {:<28} {:<18} BINARY",
+                    "NAME", "VERSION", "LICENSE", "PLATFORMS", "CAPABILITIES"
+                );
+                for p in providers {
+                    let mut caps = Vec::new();
+                    if p.supports_snapshots {
+                        caps.push("snap");
+                    }
+                    if p.supports_port_forward {
+                        caps.push("fwd");
+                    }
+                    if p.supports_file_sync {
+                        caps.push("sync");
+                    }
+                    let cap_str = if caps.is_empty() {
+                        "-".to_string()
+                    } else {
+                        caps.join(",")
+                    };
+                    println!(
+                        "{:<22} {:<10} {:<14} {:<28} {:<18} {}",
+                        p.name,
+                        p.version,
+                        p.license,
+                        p.platforms.join(","),
+                        cap_str,
+                        p.binary_path
+                    );
+                }
             }
         }
     }

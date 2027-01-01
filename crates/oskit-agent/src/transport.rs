@@ -46,6 +46,9 @@ pub fn connect_with_stop(cfg: &Config, stop: &AtomicBool) -> io::Result<Transpor
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use unix::{discover_linux_virtio_port_in, populate_linux_virtio_port_symlinks};
+
 #[cfg(unix)]
 mod unix {
     use super::Transport;
@@ -57,6 +60,8 @@ mod unix {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
+    #[cfg(target_os = "linux")]
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     #[cfg(target_os = "macos")]
     use std::sync::atomic::Ordering;
@@ -409,13 +414,27 @@ mod unix {
 
         #[cfg(target_os = "linux")]
         {
-            let named = format!("/dev/virtio-ports/{VIRTIO_SERIAL_NAME}");
-            for candidate in [named.as_str(), "/dev/vport0p1"] {
-                let p = Path::new(candidate);
-                if p.exists()
-                    && let Ok(t) = open_virtio_serial(p) {
-                        return Ok(t);
-                    }
+            let named = PathBuf::from(format!("/dev/virtio-ports/{VIRTIO_SERIAL_NAME}"));
+            let mut candidates = vec![named];
+            if let Some(discovered) = discover_linux_virtio_port_in(
+                Path::new("/sys/class/virtio-ports"),
+                Path::new("/dev"),
+                VIRTIO_SERIAL_NAME,
+                true,
+            ) && !candidates.contains(&discovered)
+            {
+                candidates.push(discovered);
+            }
+            let fallback = PathBuf::from("/dev/vport0p1");
+            if !candidates.contains(&fallback) {
+                candidates.push(fallback);
+            }
+            for candidate in &candidates {
+                if candidate.exists()
+                    && let Ok(t) = open_virtio_serial(candidate)
+                {
+                    return Ok(t);
+                }
             }
         }
 
@@ -471,6 +490,160 @@ mod unix {
             io::ErrorKind::NotFound,
             format!("no vsock (port {port}) or virtio-serial channel available"),
         ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn discover_linux_virtio_port_in(
+        sys_virtio_ports: &Path,
+        dev_root: &Path,
+        target_name: &str,
+        create_symlink: bool,
+    ) -> Option<PathBuf> {
+        let mut entries: Vec<String> = fs::read_dir(sys_virtio_ports)
+            .ok()?
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with("vport"))
+            .collect();
+        entries.sort();
+
+        for dev_name in entries {
+            let name_file = sys_virtio_ports.join(&dev_name).join("name");
+            let Ok(raw_name) = fs::read_to_string(&name_file) else {
+                continue;
+            };
+            if raw_name.trim() != target_name {
+                continue;
+            }
+            let dev_path = dev_root.join(&dev_name);
+            if !dev_path.exists() {
+                continue;
+            }
+            if create_symlink {
+                let ports_dir = dev_root.join("virtio-ports");
+                if fs::create_dir_all(&ports_dir).is_ok() {
+                    let link_path = ports_dir.join(target_name);
+                    if !link_path.exists() {
+                        let _ = std::os::unix::fs::symlink(&dev_path, &link_path);
+                    }
+                }
+            }
+            return Some(dev_path);
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn populate_linux_virtio_port_symlinks(sys_virtio_ports: &Path, dev_root: &Path) {
+        let Ok(rd) = fs::read_dir(sys_virtio_ports) else {
+            return;
+        };
+        let ports_dir = dev_root.join("virtio-ports");
+        for entry in rd.flatten() {
+            let Ok(dev_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !dev_name.starts_with("vport") {
+                continue;
+            }
+            let Ok(raw_name) = fs::read_to_string(entry.path().join("name")) else {
+                continue;
+            };
+            let port_name = raw_name.trim();
+            if port_name.is_empty()
+                || port_name.contains('/')
+                || port_name == "."
+                || port_name == ".."
+            {
+                continue;
+            }
+            let dev_path = dev_root.join(&dev_name);
+            if !dev_path.exists() {
+                continue;
+            }
+            if fs::create_dir_all(&ports_dir).is_ok() {
+                let link_path = ports_dir.join(port_name);
+                if !link_path.exists() {
+                    let _ = std::os::unix::fs::symlink(&dev_path, &link_path);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_virtio_port_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn test_tmp_dir(name: &str) -> PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/scratch/test-agent-transport")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn discovers_non_zero_vport_by_sysfs_name_and_creates_symlink() {
+        let root = test_tmp_dir("discover-vport");
+        let sys_ports = root.join("sys/class/virtio-ports");
+        let dev_root = root.join("dev");
+        fs::create_dir_all(sys_ports.join("vport0p1")).unwrap();
+        fs::create_dir_all(sys_ports.join("vport3p1")).unwrap();
+        fs::create_dir_all(&dev_root).unwrap();
+
+        fs::write(sys_ports.join("vport0p1/name"), "org.other.console\n").unwrap();
+        fs::write(sys_ports.join("vport3p1/name"), "org.oskit.agent.0\n").unwrap();
+        fs::write(dev_root.join("vport0p1"), b"").unwrap();
+        fs::write(dev_root.join("vport3p1"), b"").unwrap();
+
+        let found = discover_linux_virtio_port_in(
+            &sys_ports,
+            &dev_root,
+            "org.oskit.agent.0",
+            true,
+        );
+        assert_eq!(found.as_deref(), Some(dev_root.join("vport3p1").as_path()));
+
+        let symlink = dev_root.join("virtio-ports/org.oskit.agent.0");
+        assert!(symlink.is_symlink());
+        assert_eq!(fs::read_link(&symlink).unwrap(), dev_root.join("vport3p1"));
+
+        let missing = discover_linux_virtio_port_in(
+            &sys_ports,
+            &dev_root,
+            "org.oskit.nonexistent",
+            true,
+        );
+        assert!(missing.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn populate_virtio_port_symlinks_skips_missing_dev_nodes_and_maps_valid_ports() {
+        let root = test_tmp_dir("populate-vports");
+        let sys_ports = root.join("sys/class/virtio-ports");
+        let dev_root = root.join("dev");
+        fs::create_dir_all(sys_ports.join("vport2p1")).unwrap();
+        fs::create_dir_all(sys_ports.join("vport5p1")).unwrap();
+        fs::create_dir_all(&dev_root).unwrap();
+
+        fs::write(sys_ports.join("vport2p1/name"), "org.oskit.agent.0\n").unwrap();
+        fs::write(sys_ports.join("vport5p1/name"), "org.oskit.missing\n").unwrap();
+        fs::write(dev_root.join("vport2p1"), b"").unwrap();
+
+        populate_linux_virtio_port_symlinks(&sys_ports, &dev_root);
+
+        let valid_link = dev_root.join("virtio-ports/org.oskit.agent.0");
+        assert!(valid_link.is_symlink());
+        assert_eq!(fs::read_link(&valid_link).unwrap(), dev_root.join("vport2p1"));
+        assert!(!dev_root.join("virtio-ports/org.oskit.missing").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
 
