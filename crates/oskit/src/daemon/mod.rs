@@ -4,6 +4,7 @@ pub mod builder;
 pub mod engine;
 pub mod engine_resources;
 pub mod filters;
+pub mod fork_standby;
 pub mod http;
 pub mod logs;
 pub mod statedb;
@@ -33,6 +34,7 @@ pub struct DaemonConfig {
     pub tcp_addr: Option<SocketAddr>,
     #[cfg(windows)]
     pub named_pipe: Option<String>,
+    pub max_concurrent_boots: Option<usize>,
 }
 
 impl DaemonConfig {
@@ -51,7 +53,13 @@ impl DaemonConfig {
             tcp_addr,
             #[cfg(windows)]
             named_pipe,
+            max_concurrent_boots: None,
         }
+    }
+
+    pub fn with_max_concurrent_boots(mut self, max_concurrent_boots: Option<usize>) -> Self {
+        self.max_concurrent_boots = max_concurrent_boots;
+        self
     }
 }
 
@@ -97,7 +105,10 @@ impl RunningDaemon {
     /// Starts `oskitd` listeners asynchronously and writes `oskitd.pid` + `oskitd.endpoint`.
     pub async fn start(config: DaemonConfig) -> Result<Self> {
         config.paths.ensure_dirs()?;
-        let engine = OskitEngine::new(config.paths.clone())?;
+        let engine = OskitEngine::new_with_max_concurrent_boots(
+            config.paths.clone(),
+            config.max_concurrent_boots,
+        )?;
         let http_handler = Arc::new(EngineHttpHandler(Arc::clone(&engine)));
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

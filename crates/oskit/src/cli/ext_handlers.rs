@@ -10,8 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use oskit_client::{
-    EventFilters, Ipam, IpamConfig, ManifestCreateRequest, ManifestPushRequest,
-    NetworkCreateRequest, Transport, VolumeCreateRequest, WarmupRequest,
+    ContainerForkRequest, EventFilters, Ipam, IpamConfig, ManifestCreateRequest,
+    ManifestPushRequest, NetworkCreateRequest, StandbyPoolSpec, Transport, VolumeCreateRequest,
+    WarmupRequest,
 };
 use oskit_image::{
     ImageError, LinuxBootstrapMode, LinuxBootstrapOpts, MacRecoveryClient, MacosAmd64BootstrapOpts,
@@ -44,9 +45,9 @@ use crate::cli::handlers::{
     short_digest,
 };
 use crate::cli::{
-    EngineCommand, ImageCommand, ManifestCommand, NetworkCommand, RegistryCommand,
-    RegistryInsecureCommand, RegistryMirrorCommand, SnapshotCommand, StorageCommand,
-    SystemCommand, VolumeCommand,
+    EngineCommand, ForkArgs, ImageCommand, ManifestCommand, NetworkCommand, RegistryCommand,
+    RegistryInsecureCommand, RegistryMirrorCommand, SnapshotCommand, StandbyCommand,
+    StorageCommand, SystemCommand, VolumeCommand,
 };
 use crate::daemon::{DaemonConfig, RunningDaemon};
 use crate::dockerctx::setup_docker_context;
@@ -578,6 +579,7 @@ pub async fn cmd_daemon(
     paths: OskitPaths,
     tcp: Option<SocketAddr>,
     windows_service: bool,
+    max_concurrent_boots: Option<usize>,
 ) -> Result<i32> {
     if windows_service {
         return tokio::task::spawn_blocking(move || {
@@ -586,7 +588,7 @@ pub async fn cmd_daemon(
         .await?;
     }
 
-    let cfg = DaemonConfig::from_paths(paths, tcp);
+    let cfg = DaemonConfig::from_paths(paths, tcp).with_max_concurrent_boots(max_concurrent_boots);
     let daemon = RunningDaemon::start(cfg).await?;
 
     #[cfg(unix)]
@@ -606,6 +608,150 @@ pub async fn cmd_daemon(
     }
 
     daemon.shutdown().await;
+    Ok(0)
+}
+
+pub async fn cmd_fork(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    args: ForkArgs,
+) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
+    let req = ContainerForkRequest {
+        name: args.name,
+        count: Some(args.count),
+        live: args.live,
+        start: args.start || args.live,
+        env: args.env,
+        cmd: (!args.command.is_empty()).then_some(args.command),
+        mem_merge: args.mem_merge.then_some(true),
+    };
+    let resp = client.fork_container(&args.source, &req).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        let mode = if resp.live { "live" } else { "cold" };
+        if let Some(cap_ms) = resp.capture_ms {
+            println!(
+                "Forked {} -> {} container(s) [mode={mode}, capture={}ms, total={}ms]",
+                &resp.source_id[..resp.source_id.len().min(12)],
+                resp.containers.len(),
+                cap_ms,
+                resp.total_ms
+            );
+        } else {
+            println!(
+                "Forked {} -> {} container(s) [mode={mode}, total={}ms]",
+                &resp.source_id[..resp.source_id.len().min(12)],
+                resp.containers.len(),
+                resp.total_ms
+            );
+        }
+        println!("{:<14} {:<28} {:<10} BOOT(ms)", "CONTAINER ID", "NAME", "STATUS");
+        for c in &resp.containers {
+            let boot = c
+                .boot_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "{:<14} {:<28} {:<10} {}",
+                &c.id[..c.id.len().min(12)],
+                c.name,
+                c.status,
+                boot
+            );
+        }
+    }
+    Ok(0)
+}
+
+pub async fn cmd_standby(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    sub: StandbyCommand,
+) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
+    match sub {
+        StandbyCommand::Set {
+            image,
+            count,
+            cpus,
+            memory_mib,
+            mem_merge,
+            json,
+        } => {
+            let status = client
+                .set_standby_pool(&StandbyPoolSpec {
+                    image,
+                    count,
+                    cpus,
+                    memory_mib,
+                    mem_merge,
+                })
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else if status.target_count == 0 {
+                println!(
+                    "Removed standby pool for {} (cpus={}, memory={} MiB, mem_merge={})",
+                    status.image, status.cpus, status.memory_mib, status.mem_merge
+                );
+            } else {
+                println!(
+                    "Standby pool configured: image={} cpus={} memory={} MiB mem_merge={} target={} ready={}",
+                    status.image,
+                    status.cpus,
+                    status.memory_mib,
+                    status.mem_merge,
+                    status.target_count,
+                    status.ready_count
+                );
+            }
+        }
+        StandbyCommand::Ls { json } => {
+            let pools = client.list_standby_pools().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&pools)?);
+            } else {
+                println!(
+                    "{:<30} {:<6} {:<10} {:<10} {:<11} {:<8} AVG_ACT(ms)",
+                    "IMAGE", "CPUS", "RAM(MiB)", "MEM_MERGE", "READY/TGT", "HITS"
+                );
+                for p in pools {
+                    println!(
+                        "{:<30} {:<6} {:<10} {:<10} {:<11} {:<8} {}",
+                        p.image,
+                        p.cpus,
+                        p.memory_mib,
+                        p.mem_merge,
+                        format!("{}/{}", p.ready_count, p.target_count),
+                        p.hits,
+                        p.avg_activate_ms
+                    );
+                }
+            }
+        }
+        StandbyCommand::Rm {
+            image,
+            cpus,
+            memory_mib,
+            mem_merge,
+        } => {
+            let status = client
+                .set_standby_pool(&StandbyPoolSpec {
+                    image,
+                    count: 0,
+                    cpus,
+                    memory_mib,
+                    mem_merge,
+                })
+                .await?;
+            println!(
+                "Removed standby pool for {} (cpus={}, memory={} MiB)",
+                status.image, status.cpus, status.memory_mib
+            );
+        }
+    }
     Ok(0)
 }
 

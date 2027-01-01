@@ -96,8 +96,9 @@ oskit manifest create registry.example.internal:5000/ci/base:latest \
 
 | 场景 | 命令示例 |
 |---|---|
-| 生命周期 | `oskit run` / `ps` / `exec` / `logs` / `stats` / `rename` / `stop` / `rm` |
-| 热快照管理 | `oskit warmup <image> --cpus 4 --memory-mib 4096` / `oskit snapshot ls\|prune` |
+| 生命周期 | `oskit run` / `create` / `ps` / `exec` / `logs` / `stats` / `rename` / `stop` / `rm` |
+| 实例分叉 | `oskit fork <source> [--count N] [--live] [--start]`（支持冷克隆与运行态热分叉） |
+| 热快照与待命池 | `oskit warmup <image> --cpus 4 --memory-mib 4096` / `oskit standby set <image> --count 2` / `oskit snapshot ls\|prune` |
 | 存储与回收 | `oskit volume ls` / `oskit volume reclaim <name>` / `oskit storage reclaim` |
 | 网络配置 | `oskit network create -d tap-vhost fastnet`（Linux 可选内核旁路） |
 | 镜像与补全 | `oskit commit <container> <tag>` / `oskit completions <bash\|zsh\|fish\|powershell>` |
@@ -117,4 +118,4 @@ oskit manifest create registry.example.internal:5000/ci/base:latest \
 - [架构总览与 ADR 决策](docs/README.md) · [总体分层与控制协议](docs/01-architecture.md)
 - [QEMU 11.2.0 裁剪与补丁](docs/02-qemu-customization.md) · [三层存储与热启动](docs/03-storage-and-fastboot.md)
 - [OCI 增量镜像与网络栈](docs/04-oci-and-networking.md) · [三档分流与通用 macOS ARM64](docs/07-three-tier-dispatch-and-universal-macos-arm64.md)
-- [RunnerKit 集成方案](docs/05-runnerkit-integration-and-roadmap.md) · [工作区开发指南](AGENTS.md)
+- [RunnerKit 集成方案](docs/05-runnerkit-integration-and-roadmap.md) · [移动三系统运行时规划](docs/08-mobile-os-runtime-plan.md) · [工作区开发指南](AGENTS.md)

@@ -677,12 +677,28 @@ impl OskitClient {
         platform: Option<&str>,
         registry_auth: Option<&RegistryAuth>,
     ) -> Result<NdjsonStream<PullProgress>> {
+        self.pull_image_with_opts(from_image, tag, platform, registry_auth, false)
+            .await
+    }
+
+    /// `POST /images/create` — pull an image with optional `--flatten` materialization on non-Reflink filesystems.
+    pub async fn pull_image_with_opts(
+        &self,
+        from_image: &str,
+        tag: Option<&str>,
+        platform: Option<&str>,
+        registry_auth: Option<&RegistryAuth>,
+        flatten: bool,
+    ) -> Result<NdjsonStream<PullProgress>> {
         let mut params = vec![("fromImage", from_image.to_string())];
         if let Some(t) = tag {
             params.push(("tag", t.to_string()));
         }
         if let Some(p) = platform {
             params.push(("platform", p.to_string()));
+        }
+        if flatten {
+            params.push(("flatten", "1".to_string()));
         }
         let url = build_url(&self.vpath("/images/create"), &params);
 
@@ -798,6 +814,22 @@ impl OskitClient {
         changes: Option<&[&str]>,
         squash: bool,
     ) -> Result<CommitResponse> {
+        self.commit_container_with_flatten(container_id, repo, tag, comment, changes, squash, false)
+            .await
+    }
+
+    /// `POST /commit` — commit a container/VM state into a new image with `--squash` and `--flatten` options.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_container_with_flatten(
+        &self,
+        container_id: &str,
+        repo: Option<&str>,
+        tag: Option<&str>,
+        comment: Option<&str>,
+        changes: Option<&[&str]>,
+        squash: bool,
+        flatten: bool,
+    ) -> Result<CommitResponse> {
         let mut params = vec![("container", container_id.to_string())];
         if let Some(r) = repo {
             params.push(("repo", r.to_string()));
@@ -810,6 +842,9 @@ impl OskitClient {
         }
         if squash {
             params.push(("squash", "1".to_string()));
+        }
+        if flatten {
+            params.push(("flatten", "1".to_string()));
         }
         if let Some(ch) = changes {
             for item in ch {
@@ -854,6 +889,32 @@ impl OskitClient {
         no_cache: bool,
         squash: bool,
     ) -> Result<NdjsonStream<BuildProgress>> {
+        self.build_image_with_flatten(
+            context_dir_or_tar,
+            dockerfile,
+            tag,
+            platform,
+            build_args,
+            no_cache,
+            squash,
+            false,
+        )
+        .await
+    }
+
+    /// `POST /build` — build an image with `--squash` and `--flatten` options.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_image_with_flatten(
+        &self,
+        context_dir_or_tar: impl Into<TarInput>,
+        dockerfile: Option<&str>,
+        tag: Option<&str>,
+        platform: Option<&str>,
+        build_args: Option<&HashMap<String, String>>,
+        no_cache: bool,
+        squash: bool,
+        flatten: bool,
+    ) -> Result<NdjsonStream<BuildProgress>> {
         let tar_bytes = match context_dir_or_tar.into() {
             TarInput::Bytes(b) => b,
             TarInput::Path(p) => pack_dir_contents(&p).await?,
@@ -861,6 +922,9 @@ impl OskitClient {
         let mut params = vec![("nocache", no_cache.to_string())];
         if squash {
             params.push(("squash", "1".to_string()));
+        }
+        if flatten {
+            params.push(("flatten", "1".to_string()));
         }
         if let Some(df) = dockerfile {
             params.push(("dockerfile", df.to_string()));
@@ -1206,6 +1270,26 @@ impl OskitClient {
     pub async fn container_vnc(&self, id: &str) -> Result<ContainerVncResponse> {
         let path = format!("/oskit/v1/containers/{}/vnc", percent_encode(id));
         self.get_json(&path).await
+    }
+
+    /// `POST /oskit/v1/containers/{id}/fork` — cold or live fork a container/VM into 1..N independent clones.
+    pub async fn fork_container(
+        &self,
+        id: &str,
+        req: &ContainerForkRequest,
+    ) -> Result<ContainerForkResponse> {
+        let path = format!("/oskit/v1/containers/{}/fork", percent_encode(id));
+        self.post_json(&path, req).await
+    }
+
+    /// `POST /oskit/v1/standby` — configure or remove a pre-warmed paused standby VM pool.
+    pub async fn set_standby_pool(&self, req: &StandbyPoolSpec) -> Result<StandbyPoolStatus> {
+        self.post_json("/oskit/v1/standby", req).await
+    }
+
+    /// `GET /oskit/v1/standby` — list configured standby VM pools and hit statistics.
+    pub async fn list_standby_pools(&self) -> Result<Vec<StandbyPoolStatus>> {
+        self.get_json("/oskit/v1/standby").await
     }
 
     /// `GET /oskit/v1/doctor` — run daemon-side virtualization and dependency diagnostics.

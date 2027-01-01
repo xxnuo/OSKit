@@ -1244,3 +1244,71 @@ pub struct ContainerVncResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec: Option<String>,
 }
+
+/// Request body for `POST /oskit/v1/containers/{id}/fork`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ContainerForkRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    pub live: bool,
+    pub start: bool,
+    pub env: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_merge: Option<bool>,
+}
+
+/// Per-child metadata returned in [`ContainerForkResponse`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ForkedContainerInfo {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_ms: Option<u64>,
+}
+
+/// Response from `POST /oskit/v1/containers/{id}/fork`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ContainerForkResponse {
+    pub source_id: String,
+    pub live: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_ms: Option<u64>,
+    pub total_ms: u64,
+    pub containers: Vec<ForkedContainerInfo>,
+}
+
+/// Request body for `POST /oskit/v1/standby`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct StandbyPoolSpec {
+    pub image: String,
+    pub count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    pub mem_merge: bool,
+}
+
+/// Standby pool status entry returned by `GET /oskit/v1/standby` and `POST /oskit/v1/standby`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct StandbyPoolStatus {
+    pub image: String,
+    pub image_id: String,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub mem_merge: bool,
+    pub target_count: u32,
+    pub ready_count: u32,
+    pub hits: u64,
+    pub avg_activate_ms: u64,
+}

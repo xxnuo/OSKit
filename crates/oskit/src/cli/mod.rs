@@ -43,6 +43,8 @@ pub enum Commands {
     // -----------------------------------------------------------------------
     /// Create and run a new VM/container from an image.
     Run(RunArgs),
+    /// Create a new VM/container without starting it.
+    Create(RunArgs),
     /// Execute a command inside a running VM/container.
     Exec(ExecArgs),
     /// List VMs/containers.
@@ -128,6 +130,9 @@ pub enum Commands {
     Pull {
         #[arg(long)]
         platform: Option<String>,
+        /// On non-Reflink filesystems, materialize derived images into a standalone flat `base.raw`.
+        #[arg(long)]
+        flatten: bool,
         image: String,
     },
     /// Upload an image to a registry.
@@ -220,7 +225,15 @@ pub enum Commands {
         /// Run under the Windows Service Control Manager (`StartServiceCtrlDispatcherW`).
         #[arg(long = "windows-service")]
         windows_service: bool,
+        /// Limit concurrent VM boots/restores to throttle burst boot storms.
+        #[arg(long = "max-concurrent-boots")]
+        max_concurrent_boots: Option<usize>,
     },
+    /// Fork a container/VM into 1..N independent clones (cold disk clone or `--live` RAM+disk fork).
+    Fork(ForkArgs),
+    /// Manage pre-warmed paused standby VM pools for millisecond activation.
+    #[command(subcommand)]
+    Standby(StandbyCommand),
     /// Print the active VNC connection URI (`vnc://...` or `unix://...`) for a running VM.
     Vnc {
         container: String,
@@ -311,6 +324,12 @@ pub struct RunArgs {
     /// Enable unsafe high-speed ephemeral disk cache (`cache.no-flush=on`).
     #[arg(long)]
     pub ephemeral: bool,
+    /// Boot with `PreattachedSlots` topology so this VM can be live-forked with `oskit fork --live`.
+    #[arg(long = "forkable")]
+    pub forkable: bool,
+    /// Enable Linux KSM guest memory deduplication (`mem-merge=on`).
+    #[arg(long = "mem-merge")]
+    pub mem_merge: bool,
     /// Expose an on-demand headless VNC display (`auto`, `127.0.0.1:5901`, `:1`, or `unix:/path`).
     #[arg(long)]
     pub vnc: Option<String>,
@@ -411,6 +430,9 @@ pub struct BuildArgs {
     /// Flatten all delta layers into a fresh chunked `base.raw` image.
     #[arg(long)]
     pub squash: bool,
+    /// On non-Reflink filesystems, materialize derived images into a standalone flat `base.raw`.
+    #[arg(long)]
+    pub flatten: bool,
     #[arg(default_value = ".")]
     pub context: PathBuf,
 }
@@ -424,8 +446,76 @@ pub struct CommitArgs {
     /// Flatten all delta layers into a fresh chunked `base.raw` image.
     #[arg(long)]
     pub squash: bool,
+    /// On non-Reflink filesystems, materialize derived images into a standalone flat `base.raw`.
+    #[arg(long)]
+    pub flatten: bool,
     pub container: String,
     pub repository: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ForkArgs {
+    /// Source container ID or name.
+    pub source: String,
+    /// Name (or prefix when `--count > 1`) for the forked container(s).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Number of forked containers to create (`1..=64`).
+    #[arg(long, default_value_t = 1)]
+    pub count: u32,
+    /// Live fork from a running `--forkable`/warm-restored VM without interrupting the source.
+    #[arg(long)]
+    pub live: bool,
+    /// Immediately start cold-forked container(s) (automatically enabled with `--live`).
+    #[arg(long)]
+    pub start: bool,
+    /// Override or add environment variables (`KEY=VAL`).
+    #[arg(short = 'e', long = "env")]
+    pub env: Vec<String>,
+    /// Enable Linux KSM memory page deduplication (`mem-merge=on`) on forked VM(s).
+    #[arg(long = "mem-merge")]
+    pub mem_merge: bool,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    pub json: bool,
+    /// Optional command override for forked container(s).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StandbyCommand {
+    /// Set target standby VM count for an image specification (`--count 0` removes the pool).
+    Set {
+        image: String,
+        #[arg(long)]
+        count: u32,
+        #[arg(long)]
+        cpus: Option<u32>,
+        #[arg(long = "memory-mib")]
+        memory_mib: Option<u64>,
+        #[arg(long = "mem-merge")]
+        mem_merge: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List configured standby VM pools and activation metrics.
+    #[command(visible_alias = "list")]
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a standby VM pool and terminate its paused standby VMs.
+    #[command(visible_alias = "remove")]
+    Rm {
+        image: String,
+        #[arg(long)]
+        cpus: Option<u32>,
+        #[arg(long = "memory-mib")]
+        memory_mib: Option<u64>,
+        #[arg(long = "mem-merge")]
+        mem_merge: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -775,6 +865,7 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
 
     match cli.command {
         Commands::Run(args) => handlers::cmd_run(&paths, host_override, args).await,
+        Commands::Create(args) => handlers::cmd_create(&paths, host_override, args).await,
         Commands::Exec(args) => handlers::cmd_exec(&paths, host_override, args).await,
         Commands::Ps(args) => handlers::cmd_ps(&paths, host_override, args).await,
         Commands::Logs(args) => handlers::cmd_logs(&paths, host_override, args).await,
@@ -819,8 +910,12 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
             handlers::cmd_cp(&paths, host_override, &src, &dest).await
         }
         Commands::Images(args) => handlers::cmd_images(&paths, host_override, args).await,
-        Commands::Pull { platform, image } => {
-            handlers::cmd_pull(&paths, host_override, &image, platform.as_deref()).await
+        Commands::Pull {
+            platform,
+            flatten,
+            image,
+        } => {
+            handlers::cmd_pull(&paths, host_override, &image, platform.as_deref(), flatten).await
         }
         Commands::Push { image } => handlers::cmd_push(&paths, host_override, &image).await,
         Commands::Tag { source, target } => {
@@ -855,7 +950,10 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         Commands::Daemon {
             tcp,
             windows_service,
-        } => ext_handlers::cmd_daemon(paths, tcp, windows_service).await,
+            max_concurrent_boots,
+        } => ext_handlers::cmd_daemon(paths, tcp, windows_service, max_concurrent_boots).await,
+        Commands::Fork(args) => ext_handlers::cmd_fork(&paths, host_override, args).await,
+        Commands::Standby(sub) => ext_handlers::cmd_standby(&paths, host_override, sub).await,
         Commands::Vnc { container } => ext_handlers::cmd_vnc(&paths, host_override, &container).await,
         Commands::Warmup {
             image,

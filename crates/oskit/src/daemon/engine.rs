@@ -32,9 +32,9 @@ use oskit_net::{
 };
 use oskit_proto::{ArchiveCompression, ExecStartRequest as ProtoExecStartRequest, MountSpec, NetConfig};
 use oskit_store::{
-    BindMountSpec, BindMountTransport, HostFsServer, OverlayStrategy, StoreError,
-    VolumeCreateOpts, VolumeFsType, VolumeLease, VolumeManager, VolumeMountMode, parse_size_bytes,
-    probe_reflink_capability,
+    BindMountSpec, BindMountTransport, HostFsServer, OverlayStrategy, ROOT_DISK_SERIAL,
+    RootDiskManager, RootDiskPrepareOpts, StoreError, VolumeCreateOpts, VolumeFsType, VolumeLease,
+    VolumeManager, VolumeMountMode, parse_size_bytes, probe_reflink_capability,
 };
 use oskit_vmm::{
     AgentClient, AgentTransportKind, Arch, AttachedVolumeSpec, BootConfig, BootKind, ColdDiskBus,
@@ -46,7 +46,7 @@ use oskit_vmm::{
 use regex_lite::Regex;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast, mpsc, watch};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -58,6 +58,7 @@ use crate::daemon::filters::{
     parse_docker_timestamp_secs, parse_signal_number, restart_backoff_duration,
     should_restart_container,
 };
+use crate::daemon::fork_standby::{StagedExistingDisk, StandbyPoolEntry, StandbyPoolKey};
 use crate::daemon::http::{
     API_VERSION, HttpError, HttpReq, HttpResp, PrefixedIo, RequestHandler, StreamBodyReader,
 };
@@ -187,11 +188,35 @@ pub struct OskitEngine {
     pub(crate) patrol_shutdown: Notify,
     pub(crate) patrol_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(crate) id_seq: AtomicU64,
+    pub(crate) max_concurrent_boots: usize,
+    pub(crate) boot_semaphore: Arc<Semaphore>,
+    pub(crate) standby_pools: Arc<AsyncMutex<HashMap<StandbyPoolKey, StandbyPoolEntry>>>,
 }
 
 impl OskitEngine {
     pub fn new(paths: OskitPaths) -> Result<Arc<Self>> {
+        Self::new_with_max_concurrent_boots(paths, None)
+    }
+
+    pub fn new_with_max_concurrent_boots(
+        paths: OskitPaths,
+        max_concurrent_boots: Option<usize>,
+    ) -> Result<Arc<Self>> {
         paths.ensure_dirs()?;
+
+        let resolved_max_boots = max_concurrent_boots
+            .or_else(|| {
+                env::var("OSKIT_MAX_CONCURRENT_BOOTS")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+            })
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().min(4))
+                    .unwrap_or(2)
+            })
+            .max(1);
 
         let state_db = StateDb::open(paths.state_db_path())?;
         let image_db = ImageDb::open(paths.images_dir())?;
@@ -229,11 +254,18 @@ impl OskitEngine {
             patrol_shutdown: Notify::new(),
             patrol_handle: Mutex::new(None),
             id_seq: AtomicU64::new(1),
+            max_concurrent_boots: resolved_max_boots,
+            boot_semaphore: Arc::new(Semaphore::new(resolved_max_boots)),
+            standby_pools: Arc::new(AsyncMutex::new(HashMap::new())),
         });
 
         engine.reconcile_on_startup()?;
         Self::spawn_idle_memory_patrol(&engine);
         Ok(engine)
+    }
+
+    pub fn max_concurrent_boots(&self) -> usize {
+        self.max_concurrent_boots
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
@@ -528,6 +560,15 @@ impl OskitEngine {
         // Re-run stale instance cleanup after terminating any surviving orphan PIDs.
         let _ = self.vm_mgr.reconcile_stale_instances();
 
+        // Clean leftover temporary fork/standby directories from any previous unclean exit.
+        for dir in [self.paths.forks_dir(), self.paths.standby_dir()] {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for ent in entries.flatten() {
+                    let _ = fs::remove_dir_all(ent.path());
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -542,6 +583,9 @@ impl OskitEngine {
         if let Some(jh) = patrol_jh {
             let _ = tokio::time::timeout(Duration::from_secs(2), jh).await;
         }
+
+        // Terminate and clean up all pre-warmed paused standby VMs first.
+        self.shutdown_standby_pools().await;
 
         // Cancel all pending restart backoff timers.
         let restart_txs: Vec<watch::Sender<bool>> = {
@@ -586,10 +630,14 @@ impl OskitEngine {
 
             {
                 let mut vm = rt.vm.lock().await;
+                let vm_inst_dir = vm.instance_dir().to_path_buf();
                 if let Some(ref ag) = rt.agent {
                     let _ = tokio::time::timeout(Duration::from_secs(3), ag.sync_fs()).await;
                 }
                 let _ = vm.stop(Duration::from_secs(grace_secs)).await;
+                if vm_inst_dir.starts_with(self.paths.standby_dir()) {
+                    let _ = fs::remove_dir_all(&vm_inst_dir);
+                }
             }
 
             let handles: Vec<StreamServerHandle> = {
@@ -640,7 +688,7 @@ impl OskitEngine {
         self.net_mgr.shutdown_all().await;
     }
 
-    fn finalize_volume_leases(&self, leases: Vec<VolumeLease>, promote_cow: bool) {
+    pub(crate) fn finalize_volume_leases(&self, leases: Vec<VolumeLease>, promote_cow: bool) {
         for mut lease in leases {
             if lease.mode.is_cow() {
                 if let Some((mode, session)) = lease.take_cow_session() {
@@ -723,6 +771,11 @@ impl OskitEngine {
     // -----------------------------------------------------------------------
 
     pub(crate) fn resolve_image_base_raw(&self, record: &ImageRecord) -> Result<PathBuf, HttpError> {
+        if let Ok(resolved) = self.image_db.resolved_base_disk_path(record)
+            && resolved.is_file()
+        {
+            return Ok(resolved);
+        }
         if let Some(ref p) = record.base_raw_path
             && p.is_file()
         {
@@ -1343,7 +1396,7 @@ impl OskitEngine {
     // Container Lifecycle Handlers
     // -----------------------------------------------------------------------
 
-    fn alloc_hex64_id(&self) -> String {
+    pub(crate) fn alloc_hex64_id(&self) -> String {
         let seq = self.id_seq.fetch_add(1, Ordering::Relaxed);
         let a = Uuid::new_v4().simple().to_string();
         let b = Uuid::new_v4().simple().to_string();
@@ -2084,6 +2137,27 @@ impl OskitEngine {
             {
                 base_spec.requires_full_kernel = true;
             }
+            if labels
+                .get("io.oskit.forkable")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            {
+                base_spec.forkable = true;
+            }
+            if labels
+                .get("io.oskit.mem_merge")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            {
+                base_spec.mem_merge = true;
+            }
+        }
+
+        // Preserve any existing modified instance disk (e.g. cold-forked root disk or a stopped
+        // container being restarted) by staging it as the cold-boot seed disk.
+        let container_inst_dir = self.vm_mgr.instances_dir().join(&container.id);
+        let staged_existing = StagedExistingDisk::prepare(&container_inst_dir)?;
+        let has_existing_instance_disk = staged_existing.is_some();
+        if let Some(ref staged) = staged_existing {
+            base_spec.base_raw_disk = Some(staged.seed_path.clone());
         }
 
         let resolved_plan = self
@@ -2404,6 +2478,7 @@ impl OskitEngine {
                         && (att.readonly || m.read_only))
             });
         let prefer_warm = has_warm_snapshot
+            && !has_existing_instance_disk
             && tap_handles.is_empty()
             && vm_attachments.len() <= 1
             && base_spec.vnc.is_none()
@@ -2411,6 +2486,7 @@ impl OskitEngine {
             && !non_linux_vol_needs_cold;
 
         let mut stream_handles: Vec<StreamServerHandle> = Vec::new();
+        let mut standby_activated = false;
         let running_vm = if prefer_warm {
             let mut warm_spec = base_spec.clone();
             warm_spec.volumes = raw_vol_mounts
@@ -2426,8 +2502,8 @@ impl OskitEngine {
                 .collect();
             let inst_dir = self.vm_mgr.instances_dir().join(&warm_spec.vm_id);
             let _ = fs::create_dir_all(&inst_dir);
+            let mut primary_net_backend = None;
             if let Some(att) = vm_attachments.first() {
-                let mut bound_backend = None;
                 #[cfg(unix)]
                 {
                     let direct_sock = inst_dir.join("net0.sock");
@@ -2443,49 +2519,153 @@ impl OskitEngine {
                         && let Ok((backend, handle)) = att.serve_unix_stream(&sock)
                     {
                         stream_handles.push(handle);
-                        bound_backend = Some(backend);
+                        primary_net_backend = Some(backend);
                     }
                 }
-                if bound_backend.is_none()
+                if primary_net_backend.is_none()
                     && let Ok((backend, handle)) = att.serve_tcp_stream(0).await
                 {
                     stream_handles.push(handle);
-                    bound_backend = Some(backend);
+                    primary_net_backend = Some(backend);
                 }
-                if let Some(backend) = bound_backend {
-                    warm_spec.networks.push(backend);
+                if let Some(ref backend) = primary_net_backend {
+                    warm_spec.networks.push(backend.clone());
                 }
             }
-            match self.vm_mgr.boot_warm(warm_spec).await {
-                Ok(vm) => vm,
-                Err(warm_err) => {
-                    for h in stream_handles.drain(..) {
-                        h.shutdown().await;
+
+            // Fast path: try popping a pre-warmed paused StandbyVm from matching standby pool.
+            let standby_eligible =
+                warm_spec.tier_policy == TierPolicy::Auto && !warm_spec.requires_full_kernel;
+            let standby_key = StandbyPoolKey {
+                image_id: image_rec.id.clone(),
+                cpus: container.cpus,
+                memory_mib: container.memory_mib,
+                mem_merge: warm_spec.mem_merge,
+            };
+            let popped_standby = if standby_eligible {
+                self.try_pop_standby_vm(&standby_key).await
+            } else {
+                None
+            };
+
+            let standby_vm_opt = if let Some(sb_vm) = popped_standby {
+                let target_root_sz = warm_spec
+                    .root_disk_size_bytes
+                    .unwrap_or(sb_vm.snapshot_meta().root_disk_size_bytes);
+                let root_disk_res = if let Some(ref base_raw) = warm_spec.base_raw_disk {
+                    RootDiskManager::new()
+                        .prepare_root_disk(&RootDiskPrepareOpts {
+                            base_raw: base_raw.clone(),
+                            instance_dir: inst_dir.clone(),
+                            target_size_bytes: Some(target_root_sz),
+                            vcpus: warm_spec.cpus,
+                            ephemeral: warm_spec.ephemeral,
+                            strategy: warm_spec.overlay_strategy,
+                        })
+                        .map(|mut d| {
+                            d.serial = ROOT_DISK_SERIAL.to_string();
+                            Some(d)
+                        })
+                } else {
+                    Ok(None)
+                };
+                match root_disk_res {
+                    Ok(root_disk) => {
+                        let data_vols = warm_spec.volumes.clone();
+                        let t_act = Instant::now();
+                        let act_res = {
+                            let _boot_permit = self
+                                .boot_semaphore
+                                .acquire()
+                                .await
+                                .map_err(|_| HttpError::internal("boot semaphore closed"))?;
+                            self.vm_mgr
+                                .activate_standby(
+                                    sb_vm,
+                                    &warm_spec,
+                                    root_disk,
+                                    data_vols,
+                                    primary_net_backend.clone(),
+                                )
+                                .await
+                        };
+                        match act_res {
+                            Ok(vm) => {
+                                let act_ms = t_act.elapsed().as_millis() as u64;
+                                self.record_standby_hit(&standby_key, act_ms).await;
+                                standby_activated = true;
+                                Some(vm)
+                            }
+                            Err(act_err) => {
+                                warn!(
+                                    container_id = %container.id,
+                                    error = %act_err,
+                                    "standby VM activation failed; falling back to boot_warm"
+                                );
+                                None
+                            }
+                        }
                     }
-                    warn!(
-                        container_id = %container.id,
-                        error = %warm_err,
-                        "boot_warm failed; seamlessly falling back to boot_cold"
-                    );
-                    match self
-                        .boot_cold_with_networks(
-                            base_spec,
-                            &raw_vol_mounts,
-                            &vm_attachments,
-                            &mut stream_handles,
-                        )
+                    Err(disk_err) => {
+                        let mut sb_vm = sb_vm;
+                        let _ = sb_vm.kill().await;
+                        warn!(
+                            container_id = %container.id,
+                            error = %disk_err,
+                            "standby root disk prepare failed; falling back to boot_warm"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(vm) = standby_vm_opt {
+                vm
+            } else {
+                let warm_boot_res = {
+                    let _boot_permit = self
+                        .boot_semaphore
+                        .acquire()
                         .await
-                    {
-                        Ok(vm) => vm,
-                        Err(e) => {
-                            for h in stream_handles.drain(..) {
-                                h.shutdown().await;
+                        .map_err(|_| HttpError::internal("boot semaphore closed"))?;
+                    self.vm_mgr.boot_warm(warm_spec).await
+                };
+                match warm_boot_res {
+                    Ok(vm) => vm,
+                    Err(warm_err) => {
+                        for h in stream_handles.drain(..) {
+                            h.shutdown().await;
+                        }
+                        warn!(
+                            container_id = %container.id,
+                            error = %warm_err,
+                            "boot_warm failed; seamlessly falling back to boot_cold"
+                        );
+                        match self
+                            .boot_cold_with_networks(
+                                base_spec,
+                                &raw_vol_mounts,
+                                &vm_attachments,
+                                &mut stream_handles,
+                            )
+                            .await
+                        {
+                            Ok(vm) => vm,
+                            Err(e) => {
+                                if let Some(staged) = staged_existing {
+                                    staged.rollback_on_failure();
+                                }
+                                for h in stream_handles.drain(..) {
+                                    h.shutdown().await;
+                                }
+                                for net in &attached_networks {
+                                    net.detach_vm(&container.id).await;
+                                }
+                                self.finalize_volume_leases(volume_leases, false);
+                                return Err(e);
                             }
-                            for net in &attached_networks {
-                                net.detach_vm(&container.id).await;
-                            }
-                            self.finalize_volume_leases(volume_leases, false);
-                            return Err(e);
                         }
                     }
                 }
@@ -2502,6 +2682,9 @@ impl OskitEngine {
             {
                 Ok(vm) => vm,
                 Err(e) => {
+                    if let Some(staged) = staged_existing {
+                        staged.rollback_on_failure();
+                    }
                     for h in stream_handles.drain(..) {
                         h.shutdown().await;
                     }
@@ -2514,15 +2697,23 @@ impl OskitEngine {
             }
         };
 
+        if let Some(staged) = staged_existing {
+            staged.on_boot_success(running_vm.root_disk().map(|d| d.format));
+        }
+
         let pid = running_vm.pid();
         let start_token = pid.and_then(read_process_start_token);
         let execution_tier = running_vm.accel_plan().execution_tier();
-        let boot_kind_str = match running_vm.boot_kind() {
-            BootKind::Cold => "cold",
-            BootKind::WarmSnapshot => "warm_snapshot",
-            BootKind::ColdFallback => "cold_fallback",
-        }
-        .to_string();
+        let boot_kind_str = if standby_activated {
+            "standby".to_string()
+        } else {
+            match running_vm.boot_kind() {
+                BootKind::Cold => "cold",
+                BootKind::WarmSnapshot => "warm_snapshot",
+                BootKind::ColdFallback => "cold_fallback",
+            }
+            .to_string()
+        };
         let vnc_endpoint = running_vm.vnc_endpoint().map(str::to_string);
         let agent = running_vm.agent().cloned();
 
@@ -2670,6 +2861,11 @@ impl OskitEngine {
             stream_handles.push(handle);
         }
 
+        let _boot_permit = self
+            .boot_semaphore
+            .acquire()
+            .await
+            .map_err(|_| HttpError::internal("boot semaphore closed"))?;
         self.vm_mgr
             .boot_cold(spec)
             .await
@@ -2821,7 +3017,7 @@ impl OskitEngine {
         });
     }
 
-    async fn spawn_container_supervisor(
+    pub(crate) async fn spawn_container_supervisor(
         self: &Arc<Self>,
         container: PersistedContainer,
         runtime: Arc<ActiveContainerRuntime>,
@@ -3129,7 +3325,11 @@ impl OskitEngine {
                     rt.stop_requested.notify_waiters();
                     {
                         let mut vm = rt.vm.lock().await;
+                        let vm_inst_dir = vm.instance_dir().to_path_buf();
                         let _ = vm.kill().await;
+                        if vm_inst_dir.starts_with(engine.paths.standby_dir()) {
+                            let _ = fs::remove_dir_all(&vm_inst_dir);
+                        }
                     }
                     let handles: Vec<StreamServerHandle> = {
                         let mut sh = rt.stream_handles.lock().await;
@@ -3166,6 +3366,7 @@ impl OskitEngine {
             rt.stop_requested.notify_waiters();
             {
                 let mut vm = rt.vm.lock().await;
+                let vm_inst_dir = vm.instance_dir().to_path_buf();
                 if (promote_cow || !vm.is_ephemeral() || needs_guest_sync)
                     && let Some(ag) = rt.agent.as_ref()
                 {
@@ -3177,6 +3378,9 @@ impl OskitEngine {
                     let _ = tokio::time::timeout(sync_timeout, ag.sync_fs()).await;
                 }
                 let _ = vm.kill().await;
+                if vm_inst_dir.starts_with(self.paths.standby_dir()) {
+                    let _ = fs::remove_dir_all(&vm_inst_dir);
+                }
             }
             let handles: Vec<StreamServerHandle> = {
                 let mut sh = rt.stream_handles.lock().await;
@@ -3519,8 +3723,12 @@ impl OskitEngine {
                 rt.killed_by_user.store(true, Ordering::SeqCst);
                 rt.stop_requested.notify_waiters();
                 let mut vm = rt.vm.lock().await;
+                let vm_inst_dir = vm.instance_dir().to_path_buf();
                 let _ = vm.kill().await;
                 drop(vm);
+                if vm_inst_dir.starts_with(self.paths.standby_dir()) {
+                    let _ = fs::remove_dir_all(&vm_inst_dir);
+                }
                 self.finalize_container_exit_for_runtime(&c.id, Some(rt), 137, None)
                     .await;
             } else {
@@ -4025,8 +4233,12 @@ impl OskitEngine {
                 let _ = rt.health_stop.send(true);
                 rt.stop_requested.notify_waiters();
                 let mut vm = rt.vm.lock().await;
+                let vm_inst_dir = vm.instance_dir().to_path_buf();
                 let _ = vm.kill().await;
                 drop(vm);
+                if vm_inst_dir.starts_with(self.paths.standby_dir()) {
+                    let _ = fs::remove_dir_all(&vm_inst_dir);
+                }
                 let handles: Vec<StreamServerHandle> = {
                     let mut sh = rt.stream_handles.lock().await;
                     std::mem::take(&mut *sh)
@@ -4410,7 +4622,7 @@ impl OskitEngine {
         HttpResp::json(200, &inspect)
     }
 
-    fn get_or_create_io_hub(&self, c: &PersistedContainer) -> Result<Arc<ContainerIoHub>, HttpError> {
+    pub(crate) fn get_or_create_io_hub(&self, c: &PersistedContainer) -> Result<Arc<ContainerIoHub>, HttpError> {
         if let Some(existing) = self
             .io_hubs
             .read()
@@ -5505,7 +5717,7 @@ pub(crate) fn is_guest_init_binary(ep: &[String]) -> bool {
         )
 }
 
-fn resolve_container_command(
+pub(crate) fn resolve_container_command(
     req_ep: Option<&[String]>,
     req_cmd: Option<&[String]>,
     img_ep: &[String],
@@ -5647,7 +5859,7 @@ pub(crate) fn parse_port_proto(s: &str) -> Option<(u16, Protocol)> {
     Some((port, proto))
 }
 
-fn mac_from_container_id(container_id: &str, iface_idx: u8) -> [u8; 6] {
+pub(crate) fn mac_from_container_id(container_id: &str, iface_idx: u8) -> [u8; 6] {
     let b = hex::decode(&container_id[..container_id.len().min(8)]).unwrap_or_else(|_| vec![1, 2, 3, 4]);
     [
         0x02,

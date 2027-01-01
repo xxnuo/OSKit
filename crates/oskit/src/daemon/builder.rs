@@ -109,6 +109,7 @@ pub struct BuildRequestParams {
     pub build_args: HashMap<String, String>,
     pub no_cache: bool,
     pub squash: bool,
+    pub flatten: bool,
 }
 
 pub async fn run_build_pipeline(
@@ -255,7 +256,10 @@ async fn execute_build_inner(
                     .map_err(|e| format!("invalid base image `{}`: {e}", stage.base_image))?;
                 let reg_client = RegistryClient::from_db(&engine.image_db)
                     .map_err(|e| format!("registry client init failed: {e}"))?;
-                let mut pull_opts = PullOptions::default();
+                let mut pull_opts = PullOptions {
+                    flatten: params.flatten,
+                    ..PullOptions::default()
+                };
                 if let Some(plat_str) = stage.platform.as_deref().or(params.platform.as_deref()) {
                     pull_opts.platform = Some(
                         oskit_image::Platform::parse(plat_str)
@@ -608,6 +612,7 @@ async fn execute_build_inner(
                     current_cfg.clone(),
                     Some(inst_disk),
                     active_record.boot_dir.clone(),
+                    params.flatten,
                 )
                 .await
                 {
@@ -694,6 +699,7 @@ async fn execute_build_inner(
                     plan.final_config.clone(),
                     Some(inst_disk),
                     active_record.boot_dir.clone(),
+                    params.flatten,
                 )
                 .await;
                 let _ = vm.kill().await;
@@ -742,6 +748,7 @@ async fn execute_build_inner(
                     plan.final_config.clone(),
                     None,
                     active_record.boot_dir.clone(),
+                    params.flatten,
                 )
                 .await?
             } else {
@@ -853,19 +860,23 @@ async fn export_delta_step_image(
     config: VmImageConfig,
     modified_disk_path: Option<PathBuf>,
     boot_dir: Option<PathBuf>,
+    flatten: bool,
 ) -> Result<ImageRecord, String> {
     let db = image_db.clone();
     let pid = parent_id.to_string();
     tokio::task::spawn_blocking(move || {
-        db.import_delta_image(DeltaImportRequest {
-            parent_ref_or_id: pid,
-            tag,
-            config,
-            modified_disk_path,
-            boot_dir,
-            pack_options: PackOptions::default(),
-            seal_readonly: true,
-        })
+        db.import_delta_image_with_opts(
+            DeltaImportRequest {
+                parent_ref_or_id: pid,
+                tag,
+                config,
+                modified_disk_path,
+                boot_dir,
+                pack_options: PackOptions::default(),
+                seal_readonly: true,
+            },
+            flatten,
+        )
     })
     .await
     .map_err(|e| format!("delta export worker failed: {e}"))?

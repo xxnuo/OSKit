@@ -46,6 +46,8 @@ impl OskitPaths {
             self.volumes_dir(),
             self.vmm_dir(),
             self.builds_dir(),
+            self.forks_dir(),
+            self.standby_dir(),
         ] {
             fs::create_dir_all(dir)?;
         }
@@ -106,6 +108,14 @@ impl OskitPaths {
 
     pub fn builds_dir(&self) -> PathBuf {
         self.root.join("builds")
+    }
+
+    pub fn forks_dir(&self) -> PathBuf {
+        self.root.join("forks")
+    }
+
+    pub fn standby_dir(&self) -> PathBuf {
+        self.root.join("standby")
     }
 
     /// Returns the default client [`Endpoint`] for this `OskitPaths` root.

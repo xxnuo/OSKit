@@ -23,13 +23,7 @@ use crate::cli::{
 };
 use crate::paths::OskitPaths;
 
-pub async fn cmd_run(
-    paths: &OskitPaths,
-    host_override: Option<&str>,
-    args: RunArgs,
-) -> Result<i32> {
-    let client = connect_or_autostart(paths, host_override).await?;
-
+fn build_create_request_from_run_args(args: &RunArgs, attach_io: bool) -> Result<ContainerCreateRequest> {
     let mut labels = HashMap::new();
     for item in &args.label {
         match item.split_once('=') {
@@ -43,6 +37,12 @@ pub async fn cmd_run(
     }
     if args.ephemeral {
         labels.insert("io.oskit.ephemeral".to_string(), "true".to_string());
+    }
+    if args.forkable {
+        labels.insert("io.oskit.forkable".to_string(), "true".to_string());
+    }
+    if args.mem_merge {
+        labels.insert("io.oskit.mem_merge".to_string(), "true".to_string());
     }
     if let Some(ref vnc_spec) = args.vnc {
         labels.insert("io.oskit.vnc".to_string(), vnc_spec.clone());
@@ -115,8 +115,7 @@ pub async fn cmd_run(
         }
     });
 
-    let attach_io = !args.detach;
-    let create_req = ContainerCreateRequest {
+    Ok(ContainerCreateRequest {
         image: Some(args.image.clone()),
         cmd: (!args.command.is_empty()).then(|| args.command.clone()),
         entrypoint,
@@ -134,7 +133,50 @@ pub async fn cmd_run(
         host_config: Some(host_config),
         networking_config,
         ..Default::default()
+    })
+}
+
+pub async fn cmd_create(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    args: RunArgs,
+) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
+    let create_req = build_create_request_from_run_args(&args, false)?;
+    let created = match client
+        .create_container(
+            args.name.as_deref(),
+            args.platform.as_deref(),
+            &create_req,
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(ClientError::Api { status: 404, .. }) => {
+            eprintln!("Unable to find image '{}' locally", args.image);
+            pull_with_progress(&client, &args.image, args.platform.as_deref(), false).await?;
+            client
+                .create_container(
+                    args.name.as_deref(),
+                    args.platform.as_deref(),
+                    &create_req,
+                )
+                .await?
+        }
+        Err(e) => return Err(e.into()),
     };
+    println!("{}", created.id);
+    Ok(0)
+}
+
+pub async fn cmd_run(
+    paths: &OskitPaths,
+    host_override: Option<&str>,
+    args: RunArgs,
+) -> Result<i32> {
+    let client = connect_or_autostart(paths, host_override).await?;
+    let attach_io = !args.detach;
+    let create_req = build_create_request_from_run_args(&args, attach_io)?;
 
     let created = match client
         .create_container(
@@ -147,7 +189,7 @@ pub async fn cmd_run(
         Ok(c) => c,
         Err(ClientError::Api { status: 404, .. }) => {
             eprintln!("Unable to find image '{}' locally", args.image);
-            pull_with_progress(&client, &args.image, args.platform.as_deref()).await?;
+            pull_with_progress(&client, &args.image, args.platform.as_deref(), false).await?;
             client
                 .create_container(
                     args.name.as_deref(),
@@ -690,9 +732,10 @@ pub async fn cmd_pull(
     host_override: Option<&str>,
     image: &str,
     platform: Option<&str>,
+    flatten: bool,
 ) -> Result<i32> {
     let client = connect_or_autostart(paths, host_override).await?;
-    pull_with_progress(&client, image, platform).await?;
+    pull_with_progress(&client, image, platform, flatten).await?;
     Ok(0)
 }
 
@@ -700,8 +743,11 @@ async fn pull_with_progress(
     client: &OskitClient,
     image: &str,
     platform: Option<&str>,
+    flatten: bool,
 ) -> Result<()> {
-    let mut stream = client.pull_image(image, None, platform, None).await?;
+    let mut stream = client
+        .pull_image_with_opts(image, None, platform, None, flatten)
+        .await?;
     while let Some(item) = stream.next().await {
         let prog = item?;
         if let Some(err) = prog.error {
@@ -804,7 +850,7 @@ pub async fn cmd_build(
 
     let primary_tag = args.tags.first().map(String::as_str);
     let mut stream = client
-        .build_image_with_opts(
+        .build_image_with_flatten(
             TarInput::Path(args.context.clone()),
             rel_dockerfile.as_deref(),
             primary_tag,
@@ -812,6 +858,7 @@ pub async fn cmd_build(
             (!bargs.is_empty()).then_some(&bargs),
             args.no_cache,
             args.squash,
+            args.flatten,
         )
         .await?;
 
@@ -858,13 +905,14 @@ pub async fn cmd_commit(
     };
     let change_refs: Vec<&str> = args.changes.iter().map(String::as_str).collect();
     let resp = client
-        .commit_container_with_opts(
+        .commit_container_with_flatten(
             &args.container,
             repo,
             tag,
             args.message.as_deref(),
             (!change_refs.is_empty()).then_some(&change_refs),
             args.squash,
+            args.flatten,
         )
         .await?;
     println!("{}", resp.id);

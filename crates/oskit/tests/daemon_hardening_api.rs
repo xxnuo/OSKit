@@ -53,6 +53,7 @@ async fn start_test_daemon(paths: OskitPaths) -> (RunningDaemon, OskitClient, So
         tcp_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
         #[cfg(windows)]
         named_pipe: None,
+        max_concurrent_boots: None,
     };
     let daemon = RunningDaemon::start(cfg).await.expect("start daemon");
     let addr = daemon.tcp_local_addr.expect("tcp addr");

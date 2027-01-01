@@ -13,15 +13,16 @@ use std::time::Duration;
 use base64::Engine as _;
 use bytes::Bytes;
 use oskit_client::{
-    CommitResponse, ContainerConfig, ContainerVncResponse, DoctorCheck, DoctorReport, ErrorDetail,
-    ImageInspect, ImageProgress, ImageRootFS, ImageSummary, Ipam, IpamConfig,
-    ManifestCreateRequest, ManifestCreateResponse, ManifestMemberInfo, ManifestPushRequest,
-    ManifestPushResponse, NetworkConnectRequest, NetworkContainer, NetworkCreateRequest,
-    NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect, ReclaimRequest,
-    ReclaimResponse, RegistryAuth, RegistryConfig as ApiRegistryConfig, RegistryInsecureRequest,
-    RegistryMirrorAddRequest, RegistryMirrorRemoveRequest, SnapshotPruneResponse, SnapshotSummary,
-    StorageStatus, Volume, VolumeCreateRequest, VolumeListResponse, VolumePruneResponse,
-    VolumeUsageData, WarmupRequest, WarmupResponse,
+    CommitResponse, ContainerConfig, ContainerForkRequest, ContainerVncResponse, DoctorCheck,
+    DoctorReport, ErrorDetail, ImageInspect, ImageProgress, ImageRootFS, ImageSummary, Ipam,
+    IpamConfig, ManifestCreateRequest, ManifestCreateResponse, ManifestMemberInfo,
+    ManifestPushRequest, ManifestPushResponse, NetworkConnectRequest, NetworkContainer,
+    NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect,
+    ReclaimRequest, ReclaimResponse, RegistryAuth, RegistryConfig as ApiRegistryConfig,
+    RegistryInsecureRequest, RegistryMirrorAddRequest, RegistryMirrorRemoveRequest,
+    SnapshotPruneResponse, SnapshotSummary, StandbyPoolSpec, StorageStatus, Volume,
+    VolumeCreateRequest, VolumeListResponse, VolumePruneResponse, VolumeUsageData, WarmupRequest,
+    WarmupResponse,
 };
 use oskit_image::{
     BootMode, DeltaImportRequest, ImageRef, LocalImportRequest, MEDIA_TYPE_OCI_MANIFEST,
@@ -464,6 +465,7 @@ impl OskitEngine {
             ),
             None => None,
         };
+        let flatten = req.query_bool("flatten");
 
         let reg_client = build_registry_client_with_auth(&self.image_db, req, &target_ref.registry)?;
         let (tx, resp) = HttpResp::ndjson_stream();
@@ -482,6 +484,7 @@ impl OskitEngine {
 
             let opts = PullOptions {
                 platform,
+                flatten,
                 ..PullOptions::default()
             };
 
@@ -910,11 +913,16 @@ impl OskitEngine {
         {
             export_instance_disk_to_raw(&inst_dir, &staged_raw).await
         } else {
-            // Container was created or ephemeral disk cleaned; clone from base image raw disk.
+            // Container was created or ephemeral disk cleaned; clone from base image disk.
             let base_raw = self.resolve_image_base_raw(&base_rec)?;
-            oskit_image::copy_sparse_raw(&base_raw, &staged_raw, false)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            if oskit_store::is_qcow2_file(&base_raw).unwrap_or(false) {
+                oskit_store::convert_qcow2_to_raw(&base_raw, &staged_raw)
+                    .map_err(|e| e.to_string())
+            } else {
+                oskit_image::copy_sparse_raw(&base_raw, &staged_raw, false)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
         };
 
         if let Err(err) = export_res {
@@ -950,6 +958,7 @@ impl OskitEngine {
         }
 
         let squash = req.query_bool("squash");
+        let flatten = req.query_bool("flatten");
         let repo = req.query_param("repo").map(str::trim).filter(|s| !s.is_empty());
         let tag = req.query_param("tag").map(str::trim).filter(|s| !s.is_empty());
         let temp_name = format!("oskit-commit-tmp:{}", Uuid::new_v4().simple());
@@ -977,15 +986,18 @@ impl OskitEngine {
                     seal_readonly: true,
                 })
             } else {
-                image_db.import_delta_image(DeltaImportRequest {
-                    parent_ref_or_id: parent_id,
-                    tag: has_repo.then_some(target_for_import),
-                    config: new_cfg,
-                    modified_disk_path: Some(staged_raw),
-                    boot_dir: None,
-                    pack_options: PackOptions::default(),
-                    seal_readonly: true,
-                })
+                image_db.import_delta_image_with_opts(
+                    DeltaImportRequest {
+                        parent_ref_or_id: parent_id,
+                        tag: has_repo.then_some(target_for_import),
+                        config: new_cfg,
+                        modified_disk_path: Some(staged_raw),
+                        boot_dir: None,
+                        pack_options: PackOptions::default(),
+                        seal_readonly: true,
+                    },
+                    flatten,
+                )
             }
         })
         .await
@@ -1019,6 +1031,7 @@ impl OskitEngine {
         let platform = req.query_param("platform").map(str::to_string);
         let no_cache = req.query_bool("nocache");
         let squash = req.query_bool("squash");
+        let flatten = req.query_bool("flatten");
         let build_args: HashMap<String, String> = match req.query_param("buildargs") {
             Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
                 .map_err(|e| HttpError::bad_request(format!("invalid `buildargs` JSON: {e}")))?,
@@ -1045,6 +1058,7 @@ impl OskitEngine {
             build_args,
             no_cache,
             squash,
+            flatten,
         };
         tokio::spawn(run_build_pipeline(
             engine,
@@ -1871,6 +1885,11 @@ impl OskitEngine {
                     self.handle_registry_mirror_remove(&body.upstream, body.mirror.as_deref())
                 }
             }
+            ("GET", "/oskit/v1/standby") => self.handle_standby_list().await,
+            ("POST", "/oskit/v1/standby") => {
+                let sreq: StandbyPoolSpec = req.json_body()?;
+                self.handle_standby_set(sreq).await
+            }
             ("GET", "/oskit/v1/doctor") => self.handle_doctor(),
             _ => {
                 if let Some(id) = path.strip_prefix("/oskit/v1/snapshots/")
@@ -1879,12 +1898,20 @@ impl OskitEngine {
                 {
                     return self.handle_snapshot_remove(id);
                 }
-                if let Some(rest) = path.strip_prefix("/oskit/v1/containers/")
-                    && let Some(id) = rest.strip_suffix("/vnc")
-                    && method == "GET"
-                    && !id.is_empty()
-                {
-                    return self.handle_container_vnc(id);
+                if let Some(rest) = path.strip_prefix("/oskit/v1/containers/") {
+                    if let Some(id) = rest.strip_suffix("/vnc")
+                        && method == "GET"
+                        && !id.is_empty()
+                    {
+                        return self.handle_container_vnc(id);
+                    }
+                    if let Some(id) = rest.strip_suffix("/fork")
+                        && method == "POST"
+                        && !id.is_empty()
+                    {
+                        let freq: ContainerForkRequest = req.json_body()?;
+                        return self.handle_container_fork(id, freq).await;
+                    }
                 }
                 Err(HttpError::not_found(format!("unknown OSKit endpoint: {method} {path}")))
             }

@@ -1113,3 +1113,195 @@ async fn edge_cases_mux_validation_tar_slip_and_100_continue() {
     assert_eq!(client.ping().await.unwrap(), "OK");
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn fork_standby_and_flatten_client_wire_roundtrip() {
+    use oskit_client::{
+        ContainerForkRequest, ContainerForkResponse, ForkedContainerInfo, StandbyPoolSpec,
+        StandbyPoolStatus, TarInput,
+    };
+
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let rec_srv = Arc::clone(&recorded);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let rec = Arc::clone(&rec_srv);
+            tokio::spawn(async move {
+                let Some(req) = read_http_request(&mut stream).await else {
+                    return;
+                };
+                rec.lock()
+                    .unwrap()
+                    .push((req.method.clone(), req.target.clone()));
+                let (path, _q) = req
+                    .target
+                    .split_once('?')
+                    .unwrap_or((req.target.as_str(), ""));
+                match (req.method.as_str(), path) {
+                    ("POST", "/oskit/v1/containers/src-1/fork") => {
+                        let parsed: ContainerForkRequest =
+                            serde_json::from_slice(&req.body).unwrap();
+                        assert!(parsed.live);
+                        assert_eq!(parsed.count, Some(2));
+                        let resp = ContainerForkResponse {
+                            source_id: "src-1".to_string(),
+                            live: true,
+                            capture_ms: Some(18),
+                            total_ms: 95,
+                            containers: vec![
+                                ForkedContainerInfo {
+                                    id: "child-1".to_string(),
+                                    name: "w-1".to_string(),
+                                    status: "running".to_string(),
+                                    boot_ms: Some(42),
+                                },
+                                ForkedContainerInfo {
+                                    id: "child-2".to_string(),
+                                    name: "w-2".to_string(),
+                                    status: "running".to_string(),
+                                    boot_ms: Some(44),
+                                },
+                            ],
+                        };
+                        let bytes = serde_json::to_vec(&resp).unwrap();
+                        write_response(&mut stream, "201 Created", "application/json", &bytes)
+                            .await;
+                    }
+                    ("POST", "/oskit/v1/standby") => {
+                        let parsed: StandbyPoolSpec = serde_json::from_slice(&req.body).unwrap();
+                        let resp = StandbyPoolStatus {
+                            image: parsed.image,
+                            image_id: "sha256:abc".to_string(),
+                            cpus: parsed.cpus.unwrap_or(2),
+                            memory_mib: parsed.memory_mib.unwrap_or(512),
+                            mem_merge: parsed.mem_merge,
+                            target_count: parsed.count,
+                            ready_count: parsed.count,
+                            hits: 0,
+                            avg_activate_ms: 0,
+                        };
+                        let bytes = serde_json::to_vec(&resp).unwrap();
+                        write_response(&mut stream, "200 OK", "application/json", &bytes).await;
+                    }
+                    ("GET", "/oskit/v1/standby") => {
+                        let resp = vec![StandbyPoolStatus {
+                            image: "oskit/linux:latest".to_string(),
+                            image_id: "sha256:abc".to_string(),
+                            cpus: 2,
+                            memory_mib: 512,
+                            mem_merge: true,
+                            target_count: 1,
+                            ready_count: 1,
+                            hits: 3,
+                            avg_activate_ms: 21,
+                        }];
+                        let bytes = serde_json::to_vec(&resp).unwrap();
+                        write_response(&mut stream, "200 OK", "application/json", &bytes).await;
+                    }
+                    ("POST", "/v1.48/images/create") => {
+                        let body = b"{\"status\":\"Pull complete\"}\n";
+                        write_response(&mut stream, "200 OK", "application/x-ndjson", body).await;
+                    }
+                    ("POST", "/v1.48/commit") => {
+                        write_response(
+                            &mut stream,
+                            "201 Created",
+                            "application/json",
+                            b"{\"Id\":\"sha256:flat123\"}",
+                        )
+                        .await;
+                    }
+                    ("POST", "/v1.48/build") => {
+                        let body = b"{\"stream\":\"Successfully built flat\"}\n";
+                        write_response(&mut stream, "200 OK", "application/x-ndjson", body).await;
+                    }
+                    _ => {
+                        write_response(
+                            &mut stream,
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"message\":\"not found\"}",
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = OskitClient::from_endpoint_str(&format!("http://{addr}")).unwrap();
+
+    let fork_resp = client
+        .fork_container(
+            "src-1",
+            &ContainerForkRequest {
+                name: Some("w".to_string()),
+                count: Some(2),
+                live: true,
+                start: true,
+                env: vec!["A=1".to_string()],
+                cmd: None,
+                mem_merge: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fork_resp.containers.len(), 2);
+    assert_eq!(fork_resp.capture_ms, Some(18));
+
+    let sb_set = client
+        .set_standby_pool(&StandbyPoolSpec {
+            image: "oskit/linux:latest".to_string(),
+            count: 1,
+            cpus: Some(2),
+            memory_mib: Some(512),
+            mem_merge: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sb_set.target_count, 1);
+
+    let sb_list = client.list_standby_pools().await.unwrap();
+    assert_eq!(sb_list.len(), 1);
+    assert_eq!(sb_list[0].hits, 3);
+    assert_eq!(sb_list[0].avg_activate_ms, 21);
+
+    let mut pull_stream = client
+        .pull_image_with_opts("oskit/linux", Some("v1"), None, None, true)
+        .await
+        .unwrap();
+    let first_pull = pull_stream.next().await.unwrap().unwrap();
+    assert_eq!(first_pull.status.as_deref(), Some("Pull complete"));
+
+    let committed = client
+        .commit_container_with_flatten("c1", Some("oskit/img"), Some("v1"), None, None, false, true)
+        .await
+        .unwrap();
+    assert_eq!(committed.id, "sha256:flat123");
+
+    let mut build_stream = client
+        .build_image_with_flatten(
+            TarInput::Bytes(Bytes::from_static(b"tar")),
+            None,
+            Some("oskit/img:v2"),
+            None,
+            None,
+            false,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    let first_build = build_stream.next().await.unwrap().unwrap();
+    assert!(first_build.stream.unwrap().contains("Successfully built"));
+
+    let seen = recorded.lock().unwrap();
+    assert!(seen.iter().any(|(m, t)| m == "POST" && t.starts_with("/v1.48/images/create") && t.contains("flatten=1")));
+    assert!(seen.iter().any(|(m, t)| m == "POST" && t.starts_with("/v1.48/commit") && t.contains("flatten=1")));
+    assert!(seen.iter().any(|(m, t)| m == "POST" && t.starts_with("/v1.48/build") && t.contains("flatten=1")));
+
+    server.abort();
+}
