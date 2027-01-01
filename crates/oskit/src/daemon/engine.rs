@@ -96,6 +96,7 @@ pub(crate) struct ActiveContainerRuntime {
     pub stopped_by_user: AtomicBool,
     pub killed_by_user: AtomicBool,
     pub finalized: AtomicBool,
+    pub finalized_done: watch::Sender<bool>,
     pub started_instant: Instant,
     pub main_signal_tx: Mutex<Option<mpsc::Sender<i32>>>,
     pub main_exit_notify: Notify,
@@ -2555,6 +2556,7 @@ impl OskitEngine {
 
         let now_ms = now_unix_millis();
         let (health_stop, health_stop_rx) = watch::channel(false);
+        let (finalized_done, _) = watch::channel(false);
         let runtime = Arc::new(ActiveContainerRuntime {
             vm: Arc::new(AsyncMutex::new(running_vm)),
             agent: agent.clone(),
@@ -2566,6 +2568,7 @@ impl OskitEngine {
             stopped_by_user: AtomicBool::new(false),
             killed_by_user: AtomicBool::new(false),
             finalized: AtomicBool::new(false),
+            finalized_done,
             started_instant: Instant::now(),
             main_signal_tx: Mutex::new(None),
             main_exit_notify: Notify::new(),
@@ -2984,42 +2987,61 @@ impl OskitEngine {
         exit_code: i64,
         error_msg: Option<String>,
     ) {
-        let rt_opt = match rt_hint {
-            Some(rt) => {
-                // Idempotent gate: only the FIRST caller (supervisor OR stop/kill) executes finalization!
-                if rt.finalized.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                let mut map = self.running.write().unwrap_or_else(|e| e.into_inner());
-                if map
-                    .get(container_id)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+        struct FinalizeDoneGuard {
+            engine: Arc<OskitEngine>,
+            container_id: String,
+            rt: Arc<ActiveContainerRuntime>,
+        }
+        impl Drop for FinalizeDoneGuard {
+            fn drop(&mut self) {
                 {
-                    map.remove(container_id);
-                }
-                Some(rt)
-            }
-            None => {
-                let removed = self
-                    .running
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(container_id);
-                match removed {
-                    Some(rt) => {
-                        if rt.finalized.swap(true, Ordering::SeqCst) {
-                            return;
-                        }
-                        Some(rt)
-                    }
-                    None => {
-                        // Already finalized by another caller; avoid emitting duplicate `die`
-                        // events or overwriting the recorded exit code.
-                        return;
+                    let mut map = self
+                        .engine
+                        .running
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if map
+                        .get(&self.container_id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &self.rt))
+                    {
+                        map.remove(&self.container_id);
                     }
                 }
+                let _ = self.rt.finalized_done.send(true);
             }
+        }
+
+        let target_rt = match rt_hint {
+            Some(rt) => Some(rt),
+            None => self
+                .running
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(container_id)
+                .cloned(),
         };
+
+        let Some(rt) = target_rt else {
+            // Already finalized and removed by another caller; avoid emitting duplicate `die`
+            // events or overwriting the recorded exit code.
+            return;
+        };
+
+        // Idempotent gate: only the FIRST caller (supervisor OR stop/kill) executes finalization.
+        // Subsequent callers MUST wait until the winner finishes persisting `state_db` so that
+        // `POST /stop` -> `DELETE /containers/{id}` never races on a stale `"running"` status.
+        if rt.finalized.swap(true, Ordering::SeqCst) {
+            let mut rx = rt.finalized_done.subscribe();
+            let _ = tokio::time::timeout(Duration::from_secs(30), rx.wait_for(|&done| done)).await;
+            return;
+        }
+
+        let _done_guard = FinalizeDoneGuard {
+            engine: Arc::clone(self),
+            container_id: container_id.to_string(),
+            rt: Arc::clone(&rt),
+        };
+        let rt_opt = Some(rt);
 
         if let Some(ref rt) = rt_opt {
             let _ = rt.health_stop.send(true);
