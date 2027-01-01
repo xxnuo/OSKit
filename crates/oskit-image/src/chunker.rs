@@ -214,6 +214,7 @@ pub struct SparseWriter {
     file: Arc<File>,
     #[cfg(not(unix))]
     file: Arc<Mutex<File>>,
+    virtual_size: u64,
     bytes_written: Arc<AtomicU64>,
     bytes_zero_skipped: Arc<AtomicU64>,
 }
@@ -236,9 +237,15 @@ impl SparseWriter {
             file: Arc::new(file),
             #[cfg(not(unix))]
             file: Arc::new(Mutex::new(file)),
+            virtual_size,
             bytes_written: Arc::new(AtomicU64::new(0)),
             bytes_zero_skipped: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Returns the logical virtual disk size configured for this sparse writer.
+    pub fn virtual_size(&self) -> u64 {
+        self.virtual_size
     }
 
     /// Writes `data` at `offset`, skipping any all-zero 64 KiB slice (and zero trailing slice).
@@ -338,6 +345,21 @@ impl<'a> StreamChunkWriter<'a> {
 
 impl Write for StreamChunkWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let end_pos = self
+            .next_offset
+            .checked_add(self.buffer.len() as u64)
+            .and_then(|v| v.checked_add(buf.len() as u64))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk offset overflow"))?;
+        if end_pos > self.writer.virtual_size() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed chunk extends past virtual disk size ({} > {})",
+                    end_pos,
+                    self.writer.virtual_size()
+                ),
+            ));
+        }
         self.raw_hasher.update(buf);
         self.total_bytes += buf.len() as u64;
 
@@ -867,31 +889,59 @@ fn collect_sorted_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf
     Ok(())
 }
 
-/// Unpacks a `tar+zstd` boot layer stream safely into `dest_dir`, verifying its compressed hash.
+/// Maximum uncompressed byte size allowed when unpacking a `tar+zstd` boot layer (2 GiB).
+pub const MAX_BOOT_LAYER_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Unpacks a `tar+zstd` boot layer stream safely into `dest_dir`, verifying its compressed hash
+/// **before** extracting any files to disk, enforcing an uncompressed size ceiling, and rejecting
+/// path traversal or escaping symlinks/hardlinks.
 pub fn unpack_boot_tar_zstd<R: Read>(
     reader: R,
     dest_dir: &Path,
     expected_digest: Option<&str>,
 ) -> Result<String> {
-    fs::create_dir_all(dest_dir)?;
-    let mut hashing = HashingReader::new(reader);
-    let decoder = zstd::stream::read::Decoder::new(&mut hashing)?;
-    let mut archive = Archive::new(decoder);
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let raw_path = entry.path()?.into_owned();
-        let rel = sanitize_archive_path(&raw_path)?;
-        if rel.as_os_str().is_empty() {
-            continue;
+    unpack_boot_tar_zstd_with_limit(reader, dest_dir, expected_digest, MAX_BOOT_LAYER_UNPACKED_BYTES)
+}
+
+fn unpack_boot_tar_zstd_with_limit<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+    expected_digest: Option<&str>,
+    max_unpacked_bytes: u64,
+) -> Result<String> {
+    // Buffer the compressed stream to a sibling temporary file while computing its SHA-256 so a
+    // bad digest never leaves partially unpacked files inside `dest_dir`.
+    let tmp_parent = dest_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(tmp_parent)?;
+    let tmp_blob = tmp_parent.join(format!(
+        ".boot-layer-{}-{}.tar.zst.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+
+    struct TempCleanup(PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
         }
-        let target = dest_dir.join(rel);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        entry.unpack(&target)?;
     }
-    io::copy(&mut hashing, &mut io::sink())?;
-    let (digest, _) = hashing.finalize();
+    let _cleanup = TempCleanup(tmp_blob.clone());
+
+    let digest = {
+        let mut hashing = HashingReader::new(reader);
+        let mut tmp_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_blob)?;
+        io::copy(&mut hashing, &mut tmp_file)?;
+        tmp_file.flush()?;
+        let (digest, _) = hashing.finalize();
+        digest
+    };
+
     if let Some(expected) = expected_digest {
         if digest != expected {
             return Err(ImageError::DigestMismatch {
@@ -899,6 +949,27 @@ pub fn unpack_boot_tar_zstd<R: Read>(
                 actual: digest,
             });
         }
+    }
+
+    fs::create_dir_all(dest_dir)?;
+    let dest_root = fs::canonicalize(dest_dir)?;
+    let verified_file = File::open(&tmp_blob)?;
+    let decoder = zstd::stream::read::Decoder::new(verified_file)?;
+    let mut limited = crate::spec::LimitedTarReader::new(decoder, max_unpacked_bytes);
+    let mut archive = Archive::new(&mut limited);
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let raw_path = entry.path()?.into_owned();
+        let rel = sanitize_archive_path(&raw_path)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        crate::spec::safe_unpack_tar_entry(&dest_root, &rel, &mut entry)?;
+    }
+    if limited.exceeded {
+        return Err(ImageError::InvalidManifest(format!(
+            "boot tar+zstd layer exceeds maximum unpacked size ({max_unpacked_bytes} bytes)"
+        )));
     }
     Ok(digest)
 }
@@ -948,5 +1019,87 @@ pub fn sparse_allocated_bytes(path: &Path) -> u64 {
     #[cfg(not(unix))]
     {
         meta.len()
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use tar::{Builder, EntryType, Header};
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-image")
+            .join(format!("{tag}-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn zstd_compress(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = zstd::stream::write::Encoder::new(&mut out, 3).unwrap();
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn unpack_boot_tar_zstd_verifies_digest_before_unpacking_and_enforces_limits() {
+        let dir = test_dir("boot-unpack-sec");
+
+        // Build a valid tar containing a file `vmlinuz`.
+        let mut tar_buf = Vec::new();
+        {
+            let mut b = Builder::new(&mut tar_buf);
+            let data = vec![0x42u8; 32 * 1024];
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Regular);
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "vmlinuz", &data[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let zst = zstd_compress(&tar_buf);
+
+        // 1. Wrong expected_digest must fail BEFORE writing anything into dest_dir.
+        let bad_dest = dir.join("bad-digest-dest");
+        let err = unpack_boot_tar_zstd(&zst[..], &bad_dest, Some("sha256:0000"));
+        assert!(matches!(err, Err(ImageError::DigestMismatch { .. })));
+        assert!(
+            !bad_dest.join("vmlinuz").exists(),
+            "file must not be extracted when digest verification fails"
+        );
+
+        // 2. Uncompressed size bomb exceeding cap must be rejected.
+        let bomb_dest = dir.join("bomb-dest");
+        let err = unpack_boot_tar_zstd_with_limit(&zst[..], &bomb_dest, None, 4096);
+        assert!(err.is_err(), "oversized boot tar must be rejected");
+
+        // 3. Escaping symlink inside boot tar+zstd must be rejected.
+        let mut bad_tar = Vec::new();
+        {
+            let mut b = Builder::new(&mut bad_tar);
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "evil", "/etc/shadow").unwrap();
+            b.finish().unwrap();
+        }
+        let bad_zst = zstd_compress(&bad_tar);
+        let esc_dest = dir.join("esc-dest");
+        let err = unpack_boot_tar_zstd(&bad_zst[..], &esc_dest, None);
+        assert!(matches!(err, Err(ImageError::UnsafeArchivePath(_))));
+
+        // 4. decompress_zstd_chunk_to_sparse must reject chunks expanding past virtual_size.
+        let raw_path = dir.join("disk.raw");
+        let sw = SparseWriter::create(&raw_path, 64 * 1024).unwrap();
+        let big_chunk = zstd_compress(&vec![0xABu8; 128 * 1024]);
+        let res = decompress_zstd_chunk_to_sparse(&big_chunk[..], &sw, 0, None, None);
+        assert!(res.is_err(), "chunk exceeding virtual_size must be rejected");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

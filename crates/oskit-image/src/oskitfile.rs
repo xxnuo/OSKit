@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -476,16 +476,51 @@ fn history_entry(created_by: &str, empty_layer: bool) -> VmHistoryEntry {
     }
 }
 
+/// Maximum recursion depth for nested `${VAR:-${...}}` variable expansion.
+const MAX_VAR_EXPAND_DEPTH: usize = 32;
+
+/// Validates that a `COPY`/`ADD` context source path is strictly relative and stays inside
+/// the build context root (rejecting absolute paths, drive prefixes, NUL bytes, and `..`).
+pub(crate) fn validate_context_source_path(src: &str) -> Result<PathBuf> {
+    if src.is_empty() || src.contains('\0') {
+        return Err(ImageError::UnsafeArchivePath(src.to_string()));
+    }
+    if src.starts_with('/') || src.starts_with('\\') {
+        return Err(ImageError::UnsafeArchivePath(src.to_string()));
+    }
+    // Also reject Windows drive-letter prefixes such as `C:\foo` or `C:/foo` on Unix hosts.
+    let bytes = src.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ImageError::UnsafeArchivePath(src.to_string()));
+    }
+    let normalized = src.replace('\\', "/");
+    let mut clean = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => clean.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ImageError::UnsafeArchivePath(src.to_string()));
+            }
+        }
+    }
+    Ok(clean)
+}
+
 /// Computes a deterministic SHA-256 hash over one or more files/directories inside `context_dir`.
 pub fn hash_context_sources(context_dir: &Path, sources: &[String]) -> Result<String> {
+    let canonical_root = fs::canonicalize(context_dir)?;
     let mut hasher = Sha256::new();
     for src in sources {
-        let full = context_dir.join(src);
-        if !full.exists() {
+        let rel_clean = validate_context_source_path(src)?;
+        let full = canonical_root.join(&rel_clean);
+        if fs::symlink_metadata(&full).is_err() {
             return Err(ImageError::ContextPathNotFound(full));
         }
+        // Verify no intermediate or terminal symlink escapes `canonical_root`.
+        ensure_within_context_root(&canonical_root, &rel_clean, src)?;
         let mut files = Vec::new();
-        collect_paths_sorted(&full, &full, &mut files)?;
+        collect_paths_sorted(&canonical_root, &full, &full, &mut files)?;
         hasher.update(src.as_bytes());
         hasher.update(b"\0");
         for (abs, rel) in files {
@@ -518,22 +553,62 @@ pub fn hash_context_sources(context_dir: &Path, sources: &[String]) -> Result<St
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+fn ensure_within_context_root(canonical_root: &Path, rel: &Path, raw_src: &str) -> Result<()> {
+    let mut cur = canonical_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                cur.push(part);
+                let meta = fs::symlink_metadata(&cur)?;
+                if meta.file_type().is_symlink() {
+                    let resolved = fs::canonicalize(&cur)
+                        .map_err(|_| ImageError::UnsafeArchivePath(raw_src.to_string()))?;
+                    if !resolved.starts_with(canonical_root) {
+                        return Err(ImageError::UnsafeArchivePath(raw_src.to_string()));
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ImageError::UnsafeArchivePath(raw_src.to_string()));
+            }
+        }
+    }
+    let resolved = fs::canonicalize(&cur)
+        .map_err(|_| ImageError::UnsafeArchivePath(raw_src.to_string()))?;
+    if !resolved.starts_with(canonical_root) {
+        return Err(ImageError::UnsafeArchivePath(raw_src.to_string()));
+    }
+    Ok(())
+}
+
 fn collect_paths_sorted(
+    canonical_root: &Path,
     root: &Path,
     path: &Path,
     out: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
+        let canon = fs::canonicalize(path)?;
+        if !canon.starts_with(canonical_root) {
+            return Err(ImageError::UnsafeArchivePath(path.display().to_string()));
+        }
         let mut children = Vec::new();
         for entry in fs::read_dir(path)? {
             children.push(entry?.path());
         }
         children.sort();
         for child in children {
-            collect_paths_sorted(root, &child, out)?;
+            collect_paths_sorted(canonical_root, root, &child, out)?;
         }
     } else {
+        if meta.file_type().is_symlink()
+            && let Ok(resolved) = fs::canonicalize(path)
+            && !resolved.starts_with(canonical_root)
+        {
+            return Err(ImageError::UnsafeArchivePath(path.display().to_string()));
+        }
         let rel = if path == root {
             path.file_name()
                 .map(PathBuf::from)
@@ -762,6 +837,15 @@ fn parse_copy_or_add(line_no: usize, rest: &str, allow_from: bool) -> Result<Cop
     }
     let destination = items.last().expect("checked").clone();
     let sources = items[..items.len() - 1].to_vec();
+    if from_stage.is_none() {
+        for src in &sources {
+            let is_http_add =
+                !allow_from && (src.starts_with("http://") || src.starts_with("https://"));
+            if !is_http_add {
+                validate_context_source_path(src)?;
+            }
+        }
+    }
     Ok(CopySpec {
         sources,
         destination,
@@ -875,8 +959,16 @@ fn unquote(s: &str) -> String {
     }
 }
 
-/// Expands `$VAR`, `${VAR}`, `${VAR:-default}`, and `${VAR:+alt}` while respecting `\$`.
+/// Expands `$VAR`, `${VAR}`, `${VAR:-default}`, and `${VAR:+alt}` while respecting `\$`,
+/// bounded to [`MAX_VAR_EXPAND_DEPTH`] nested expansions to prevent recursion stack overflow.
 pub fn expand_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
+    expand_vars_inner(input, vars, 0)
+}
+
+fn expand_vars_inner(input: &str, vars: &BTreeMap<String, String>, depth: usize) -> String {
+    if depth >= MAX_VAR_EXPAND_DEPTH {
+        return input.to_string();
+    }
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
@@ -899,13 +991,13 @@ pub fn expand_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
         if chars[i] == '{' {
             i += 1;
             let start = i;
-            let mut depth = 1usize;
-            while i < chars.len() && depth > 0 {
+            let mut brace_depth = 1usize;
+            while i < chars.len() && brace_depth > 0 {
                 if chars[i] == '{' {
-                    depth += 1;
+                    brace_depth += 1;
                 } else if chars[i] == '}' {
-                    depth -= 1;
-                    if depth == 0 {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
                         break;
                     }
                 }
@@ -915,7 +1007,7 @@ pub fn expand_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
             if i < chars.len() && chars[i] == '}' {
                 i += 1;
             }
-            out.push_str(&eval_brace_var(&expr, vars));
+            out.push_str(&eval_brace_var_inner(&expr, vars, depth + 1));
         } else if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
@@ -934,15 +1026,18 @@ pub fn expand_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
     out
 }
 
-fn eval_brace_var(expr: &str, vars: &BTreeMap<String, String>) -> String {
+fn eval_brace_var_inner(expr: &str, vars: &BTreeMap<String, String>, depth: usize) -> String {
+    if depth >= MAX_VAR_EXPAND_DEPTH {
+        return format!("${{{expr}}}");
+    }
     if let Some((name, default)) = expr.split_once(":-") {
         match vars.get(name) {
             Some(v) if !v.is_empty() => v.clone(),
-            _ => expand_vars(default, vars),
+            _ => expand_vars_inner(default, vars, depth),
         }
     } else if let Some((name, alt)) = expr.split_once(":+") {
         match vars.get(name) {
-            Some(v) if !v.is_empty() => expand_vars(alt, vars),
+            Some(v) if !v.is_empty() => expand_vars_inner(alt, vars, depth),
             _ => String::new(),
         }
     } else {
@@ -1004,7 +1099,7 @@ fn expand_vars_preserving_unknown(
                 .map(|(n, _)| n)
                 .unwrap_or(expr.as_str());
             if closed && declared.contains(var_name) {
-                out.push_str(&eval_brace_var(&expr, vars));
+                out.push_str(&eval_brace_var_inner(&expr, vars, 1));
             } else {
                 for ch in &chars[dollar_pos..i] {
                     out.push(*ch);
@@ -1078,5 +1173,65 @@ RUN export PATH="/usr/local/bin:$PATH" && /opt/bootstrap.sh --version "${RUNNER_
         assert!(cmd.contains(r#"--arch "arm64""#), "cmd={cmd}");
         assert!(cmd.contains("--sha256 deadbeef"), "cmd={cmd}");
         assert!(cmd.contains(r#"echo "$HOME""#), "cmd={cmd}");
+    }
+
+    #[test]
+    fn copy_and_hash_context_reject_escape_and_var_expansion_is_depth_bounded() {
+        // 1. COPY with absolute or parent-dir source must be rejected at parse time.
+        assert!(matches!(
+            parse_oskitfile("FROM oskit/base:1\nCOPY /etc/passwd /tmp/p\n"),
+            Err(ImageError::UnsafeArchivePath(_))
+        ));
+        assert!(matches!(
+            parse_oskitfile("FROM oskit/base:1\nCOPY ../secret.txt /tmp/s\n"),
+            Err(ImageError::UnsafeArchivePath(_))
+        ));
+        assert!(matches!(
+            parse_oskitfile("FROM oskit/base:1\nCOPY sub/../../secret.txt /tmp/s\n"),
+            Err(ImageError::UnsafeArchivePath(_))
+        ));
+        // Multi-stage COPY --from=builder /abs/path remains valid.
+        assert!(
+            parse_oskitfile("FROM oskit/base:1 AS builder\nFROM oskit/base:1\nCOPY --from=builder /out/app /app\n").is_ok()
+        );
+
+        // 2. hash_context_sources must reject absolute paths, `..`, and escaping symlinks.
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-image")
+            .join(format!("oskitfile-ctx-{}", uuid::Uuid::new_v4().simple()));
+        let ctx = dir.join("ctx");
+        fs::create_dir_all(&ctx).unwrap();
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        fs::write(ctx.join("ok.txt"), b"hello").unwrap();
+
+        assert!(hash_context_sources(&ctx, &["ok.txt".to_string()]).is_ok());
+        assert!(matches!(
+            hash_context_sources(&ctx, &[outside.to_string_lossy().into_owned()]),
+            Err(ImageError::UnsafeArchivePath(_))
+        ));
+        assert!(matches!(
+            hash_context_sources(&ctx, &["../outside.txt".to_string()]),
+            Err(ImageError::UnsafeArchivePath(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ctx.join("link-out")).unwrap();
+            assert!(matches!(
+                hash_context_sources(&ctx, &["link-out".to_string()]),
+                Err(ImageError::UnsafeArchivePath(_))
+            ));
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        // 3. Deeply nested variable expansion must terminate without stack overflow.
+        let mut nested = "leaf".to_string();
+        for _ in 0..80 {
+            nested = format!("${{UNSET:-{nested}}}");
+        }
+        let vars = BTreeMap::new();
+        let expanded = expand_vars(&nested, &vars);
+        assert!(!expanded.is_empty());
     }
 }

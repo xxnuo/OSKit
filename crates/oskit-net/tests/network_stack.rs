@@ -1237,3 +1237,425 @@ fn tap_vhost_validation_attachment_qemu_args_and_capability_diagnostics() {
         }
     }
 }
+
+#[tokio::test]
+async fn internal_network_blocks_gateway_and_host_alias_tcp_bypass() {
+    // Bind a host loopback TCP listener to prove an --internal guest cannot reach 127.0.0.1
+    // via either gateway_ip or host_alias_ip.
+    let host_srv = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let host_port = host_srv.local_addr().unwrap().port();
+
+    let mgr = NetworkManager::new().unwrap();
+    let mut iso_cfg = NetworkConfig::new("iso-hardened");
+    iso_cfg.internal = true;
+    let iso = mgr.create_network(iso_cfg).unwrap();
+
+    let vm = iso
+        .attach_vm(VmEndpointConfig {
+            vm_id: "vm-iso-sec".into(),
+            name: "iso-sec".into(),
+            mac: [0x52, 0x55, 0x0a, 0x59, 0x01, 0x10],
+            ip: None,
+            aliases: vec![],
+        })
+        .unwrap();
+    let mut ep = vm.connect_memory().unwrap();
+
+    for (idx, target_ip) in [iso.gateway_ip(), iso.host_alias_ip()].into_iter().enumerate() {
+        let mut syn = [0u8; 20];
+        let src_port = 42000u16 + idx as u16;
+        syn[0..2].copy_from_slice(&src_port.to_be_bytes());
+        syn[2..4].copy_from_slice(&host_port.to_be_bytes());
+        syn[4..8].copy_from_slice(&200u32.to_be_bytes());
+        syn[12] = 0x50;
+        syn[13] = 0x02; // SYN
+        let syn_frame = build_eth_ipv4(
+            GATEWAY_MAC,
+            vm.mac(),
+            vm.ip().octets(),
+            target_ip.octets(),
+            IPPROTO_TCP,
+            &syn,
+        );
+        ep.send_frame(syn_frame).await;
+        let rst = ep
+            .recv_frame_timeout(Duration::from_secs(1))
+            .await
+            .expect("expected immediate TCP RST+ACK on --internal bypass attempt");
+        assert_eq!(rst[14 + 9], IPPROTO_TCP);
+        assert_eq!(rst[14 + 20 + 13], 0x14, "expected RST|ACK for {target_ip}");
+    }
+
+    // Internal DNS on gateway:53 still resolves same-network peers.
+    let q = build_dns_query(0x2222, "iso-sec", QTYPE_A);
+    ep.send_frame(build_udp_frame(
+        GATEWAY_MAC,
+        vm.mac(),
+        vm.ip().octets(),
+        53100,
+        iso.gateway_ip().octets(),
+        53,
+        &q,
+    ))
+    .await;
+    let dns_resp = ep.recv_frame_timeout(Duration::from_secs(1)).await.unwrap();
+    let (_, _, _, _, dns_udp) = extract_udp_payload(&dns_resp).unwrap();
+    assert_eq!(parse_a_answers(dns_udp), vec![vm.ip()]);
+
+    // Confirm host listener never received any connection.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), host_srv.accept())
+            .await
+            .is_err()
+    );
+
+    vm.detach().await;
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn slow_vm_queue_tail_drops_without_head_of_line_deadlock() {
+    let mgr = NetworkManager::new().unwrap();
+    let net = mgr.create_network(NetworkConfig::new("no-deadlock")).unwrap();
+
+    // Slow VM never drains its RX channel.
+    let slow_vm = net
+        .attach_vm(VmEndpointConfig {
+            vm_id: "vm-slow".into(),
+            name: "slow".into(),
+            mac: [0x52, 0x55, 0x0a, 0x59, 0x02, 0x01],
+            ip: None,
+            aliases: vec![],
+        })
+        .unwrap();
+    let _slow_ep = slow_vm.connect_memory().unwrap();
+
+    let fast_vm = net
+        .attach_vm(VmEndpointConfig {
+            vm_id: "vm-fast".into(),
+            name: "fast".into(),
+            mac: [0x52, 0x55, 0x0a, 0x59, 0x02, 0x02],
+            ip: None,
+            aliases: vec![],
+        })
+        .unwrap();
+    let mut fast_ep = fast_vm.connect_memory().unwrap();
+
+    // Flood 1500 unicast frames (> 1024 channel capacity) to slow_vm: must complete rapidly without blocking.
+    let payload = vec![0x42u8; 64];
+    let frame = build_eth_ipv4(
+        slow_vm.mac(),
+        fast_vm.mac(),
+        fast_vm.ip().octets(),
+        slow_vm.ip().octets(),
+        IPPROTO_UDP,
+        &payload,
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for _ in 0..1500 {
+            fast_ep.send_frame(frame.clone()).await;
+        }
+    })
+    .await
+    .expect("unicast flood to slow VM must never deadlock");
+
+    assert!(
+        net.dropped_frames() > 0,
+        "dropped_frames counter should reflect tail-dropped frames on full queue"
+    );
+
+    // Fast VM can still talk to the gateway immediately (zero HOL blocking).
+    fast_ep
+        .send_frame(build_arp_request(
+            fast_vm.mac(),
+            fast_vm.ip(),
+            net.gateway_ip(),
+        ))
+        .await;
+    let reply = fast_ep
+        .recv_frame_timeout(Duration::from_secs(1))
+        .await
+        .expect("gateway must remain responsive while peer VM is stalled");
+    assert_eq!(eth_type_and_offset(&reply), Some((ETH_P_ARP, 14)));
+
+    slow_vm.detach().await;
+    fast_vm.detach().await;
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn oversized_frame_and_huge_dns_reply_do_not_disconnect_qemu_stream() {
+    // Mock upstream DNS server that sets TC=1 on UDP and returns a huge (> 17 KiB) reply over TCP.
+    let udp_up = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let up_port = udp_up.local_addr().unwrap().port();
+    let tcp_up = TcpListener::bind((Ipv4Addr::LOCALHOST, up_port)).await.unwrap();
+    let up_addr = udp_up.local_addr().unwrap();
+
+    let udp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((n, from)) = udp_up.recv_from(&mut buf).await else { break };
+            let q = parse_question(&buf[..n]).unwrap();
+            let mut tc_reply = buf[..q.end].to_vec();
+            tc_reply[2] |= 0x82; // QR=1, TC=1
+            tc_reply[3] = 0x80; // RA=1, NOERROR
+            tc_reply[6..12].fill(0);
+            let _ = udp_up.send_to(&tc_reply, from).await;
+        }
+    });
+    let tcp_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = tcp_up.accept().await else { break };
+            tokio::spawn(async move {
+                let mut lbuf = [0u8; 2];
+                if s.read_exact(&mut lbuf).await.is_err() {
+                    return;
+                }
+                let qlen = u16::from_be_bytes(lbuf) as usize;
+                let mut qbuf = vec![0u8; qlen];
+                if s.read_exact(&mut qbuf).await.is_err() {
+                    return;
+                }
+                let q = parse_question(&qbuf).unwrap();
+                // Build a 18,000-byte TCP DNS response (> MAX_FRAME_LEN = 16,384).
+                let mut big = qbuf[..q.end].to_vec();
+                big[2] = 0x81; // QR=1, RD=1
+                big[3] = 0x80; // RA=1, NOERROR
+                big[6..8].copy_from_slice(&1u16.to_be_bytes());
+                big.resize(18_000, 0x33);
+                let _ = s.write_all(&(big.len() as u16).to_be_bytes()).await;
+                let _ = s.write_all(&big).await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+
+    let mgr = NetworkManager::new().unwrap();
+    let mut cfg = NetworkConfig::new("big-dns");
+    cfg.upstream_dns = Some(vec![up_addr]);
+    let net = mgr.create_network(cfg).unwrap();
+
+    let att = net
+        .attach_vm(VmEndpointConfig {
+            vm_id: "测试容器非ASCII-ID-123456".into(),
+            name: "stream-vm".into(),
+            mac: [0x52, 0x55, 0x0a, 0x59, 0x03, 0x01],
+            ip: None,
+            aliases: vec![],
+        })
+        .unwrap();
+
+    let (backend, handle) = att.serve_tcp_stream(0).await.unwrap();
+    let addr = match backend {
+        NetBackendAttachment::StreamTcp { addr, .. } => addr,
+        other => panic!("expected StreamTcp, got {other:?}"),
+    };
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+    // 1. Send UDP DNS query triggering the 18 KiB upstream TCP fallback -> must return TC=1 UDP reply, NOT disconnect!
+    let q = build_dns_query(0xabcd, "huge.example.test", QTYPE_A);
+    let dns_frame = build_udp_frame(
+        GATEWAY_MAC,
+        att.mac(),
+        att.ip().octets(),
+        53444,
+        net.gateway_ip().octets(),
+        53,
+        &q,
+    );
+    write_frame(&mut client, &dns_frame).await.unwrap();
+    let dns_reply_frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut client))
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("truncated DNS reply over intact QEMU stream");
+    assert!(dns_reply_frame.len() <= oskit_net::MAX_FRAME_LEN);
+    let (_, _, _, _, dns_udp) = extract_udp_payload(&dns_reply_frame).unwrap();
+    assert_ne!(dns_udp[2] & 0x02, 0, "oversized DNS reply must set TC=1");
+
+    // 2. Also inject an oversized frame directly through dispatch_from_port; verify stream stays healthy.
+    let oversized = vec![0xffu8; oskit_net::MAX_FRAME_LEN + 500];
+    att.send_frame(oversized).await;
+    assert!(net.dropped_frames() >= 1);
+
+    // 3. Verify QEMU stream connection is still completely alive via ARP roundtrip!
+    write_frame(
+        &mut client,
+        &build_arp_request(att.mac(), att.ip(), net.gateway_ip()),
+    )
+    .await
+    .unwrap();
+    let arp_reply = tokio::time::timeout(Duration::from_secs(1), read_frame(&mut client))
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("ARP reply proving QEMU stream did not disconnect");
+    assert_eq!(eth_type_and_offset(&arp_reply), Some((ETH_P_ARP, 14)));
+
+    udp_task.abort();
+    tcp_task.abort();
+    handle.shutdown().await;
+    att.detach().await;
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn remove_port_forward_interrupts_active_tcp_connection() {
+    let mgr = NetworkManager::new().unwrap();
+    let net = mgr.default_network();
+    let guest_ip = Ipv4Addr::new(10, 88, 0, 77);
+    let guest_mac = mac_for_ip(guest_ip);
+    let att = net
+        .attach_vm(VmEndpointConfig {
+            vm_id: "vm-pf-abort".into(),
+            name: "pf-abort".into(),
+            mac: guest_mac,
+            ip: Some(guest_ip),
+            aliases: vec![],
+        })
+        .unwrap();
+    let mut ep = att.connect_memory().unwrap();
+
+    let bound = att
+        .add_port_forward(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, 8081, Protocol::Tcp)
+        .await
+        .unwrap();
+    let host_addr = bound.actual_host_addr;
+
+    // Connect host client and keep socket open waiting for data.
+    let mut client = tokio::net::TcpStream::connect(host_addr).await.unwrap();
+    client.write_all(b"ping").await.unwrap();
+
+    // Drive guest smoltcp until handshake completes and receives "ping".
+    let (mut dev, mut iface) =
+        build_guest_iface(guest_mac, guest_ip, 16, net.gateway_ip(), DEFAULT_MTU);
+    let mut sockets = SocketSet::new(vec![]);
+    let mut srv = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+        tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+    );
+    srv.listen(8081).unwrap();
+    let srv_h = sockets.add(srv);
+
+    let start = Instant::now();
+    let mut got = Vec::new();
+    while got.len() < 4 {
+        assert!(start.elapsed() < Duration::from_secs(3), "handshake timed out");
+        let now = SmolInstant::from_micros(start.elapsed().as_micros() as i64);
+        iface.poll(now, &mut dev, &mut sockets);
+        {
+            let s = sockets.get_mut::<tcp::Socket>(srv_h);
+            while s.can_recv() {
+                let _ = s.recv(|buf| {
+                    got.extend_from_slice(buf);
+                    (buf.len(), ())
+                });
+            }
+        }
+        iface.poll(now, &mut dev, &mut sockets);
+        while let Some(txf) = dev.tx.pop_front() {
+            ep.send_frame(Bytes::from(txf)).await;
+        }
+        while let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(5), ep.recv_frame()).await
+        {
+            dev.rx.push_back(f.to_vec());
+        }
+    }
+    assert_eq!(got, b"ping");
+
+    // Now remove the port forward -> active host TCP connection MUST be interrupted promptly!
+    assert!(net.remove_port_forward(bound.id).await.is_some());
+    let mut buf = [0u8; 32];
+    let read_res = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
+        .await
+        .expect("removing port forward must interrupt active TCP connection");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "expected EOF or reset after port forward removal, got {read_res:?}"
+    );
+
+    att.detach().await;
+    mgr.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stream_handle_drop_removes_unix_socket_and_vnet_drop_cleans_resources() {
+    let dir = test_tmp_dir("drop-cleanup");
+    let sock_path = dir.join("drop-test.sock");
+
+    let mgr = NetworkManager::new().unwrap();
+    let net = mgr.create_network(NetworkConfig::new("ephemeral-net")).unwrap();
+    let att = net
+        .attach_vm(VmEndpointConfig {
+            vm_id: "vm-drop".into(),
+            name: "drop-vm".into(),
+            mac: [0x52, 0x55, 0x0a, 0x59, 0x04, 0x01],
+            ip: None,
+            aliases: vec![],
+        })
+        .unwrap();
+
+    let (_backend, handle) = att.serve_unix_stream(&sock_path).unwrap();
+    assert!(sock_path.exists(), "unix socket should exist while serving");
+
+    // Dropping StreamServerHandle without .shutdown().await must clean up the socket file.
+    drop(handle);
+    assert!(
+        !sock_path.exists(),
+        "unix socket file should be removed when StreamServerHandle is dropped"
+    );
+
+    let bound = att
+        .add_port_forward(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, 8082, Protocol::Tcp)
+        .await
+        .unwrap();
+    let bound_addr = bound.actual_host_addr;
+    let net_id = net.id().to_string();
+    let dns_reg = mgr.dns_registry().clone();
+    assert_eq!(dns_reg.lookup(&net_id, "drop-vm"), Some(att.ip()));
+
+    // Drop the network without calling shutdown() -> Drop must clean DNS and stop port forwards.
+    att.detach().await;
+    drop(net);
+    mgr.remove_network("ephemeral-net").await.unwrap();
+    assert_eq!(dns_reg.lookup(&net_id, "drop-vm"), None);
+    assert!(
+        TcpListener::bind(bound_addr).await.is_ok(),
+        "port forward listener must be released"
+    );
+
+    // Also verify raw Drop of VirtualNetwork (without calling shutdown_all) releases port forwards & DNS.
+    let mgr2 = NetworkManager::new().unwrap();
+    let net2 = mgr2.create_network(NetworkConfig::new("raw-drop-net")).unwrap();
+    let att2 = net2
+        .attach_vm(VmEndpointConfig {
+            vm_id: "vm-raw-drop".into(),
+            name: "raw-drop-vm".into(),
+            mac: [0x52, 0x55, 0x0a, 0x59, 0x04, 0x02],
+            ip: None,
+            aliases: vec![],
+        })
+        .unwrap();
+    let bound2 = att2
+        .add_port_forward(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, 8083, Protocol::Tcp)
+        .await
+        .unwrap();
+    let bound_addr2 = bound2.actual_host_addr;
+    let net2_id = net2.id().to_string();
+    let dns_reg2 = mgr2.dns_registry().clone();
+    assert_eq!(dns_reg2.lookup(&net2_id, "raw-drop-vm"), Some(att2.ip()));
+    drop(att2);
+    drop(net2);
+    drop(mgr2);
+    // Allow aborted listener task a brief tick to release the OS socket.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(dns_reg2.lookup(&net2_id, "raw-drop-vm"), None);
+    assert!(
+        TcpListener::bind(bound_addr2).await.is_ok(),
+        "VirtualNetwork::Drop must stop port forward listeners and release host port"
+    );
+
+    mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

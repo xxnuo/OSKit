@@ -551,11 +551,16 @@ mod unix_impl {
             }
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_nonblocking(true);
+                    #[cfg(target_os = "macos")]
+                    set_nosigpipe(stream.as_raw_fd());
                     debug!("vhost-user-fs client connected on {socket_path:?}");
-                    if let Err(e) =
-                        serve_client(stream, Arc::clone(&server), &stop_flag, &stop_wake)
-                    {
+                    if let Err(e) = serve_client(
+                        stream,
+                        Arc::clone(&server),
+                        Arc::clone(&stop_flag),
+                        Arc::clone(&stop_wake),
+                    ) {
                         debug!("vhost-user-fs client session ended on {socket_path:?}: {e}");
                     }
                     debug!("vhost-user-fs client disconnected on {socket_path:?}");
@@ -868,8 +873,10 @@ mod unix_impl {
             let mem = ctx.mem_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let used_bytes = 4 + qsize * 8;
             match mem.hva_to_ptr(ctx.addr.used_hva, used_bytes) {
-                Some(used_ptr) => unsafe { ptr::read_volatile((used_ptr.add(2)) as *const u16) },
-                None => 0,
+                Some(used_ptr) if is_aligned_ptr::<u32>(used_ptr) => unsafe {
+                    ptr::read_volatile((used_ptr.add(2)) as *const u16)
+                },
+                _ => 0,
             }
         };
 
@@ -885,55 +892,62 @@ mod unix_impl {
                     mem.hva_to_ptr(ctx.addr.avail_hva, avail_bytes),
                     mem.hva_to_ptr(ctx.addr.used_hva, used_bytes),
                 ) {
-                    let mut processed_any = false;
-                    loop {
-                        if ctx.stop_flag.load(Ordering::SeqCst)
-                            || !ctx.enabled.load(Ordering::SeqCst)
-                        {
-                            break;
-                        }
-                        let avail_idx =
-                            unsafe { ptr::read_volatile(avail_ptr.add(2) as *const u16) };
-                        fence(Ordering::Acquire);
-                        if last_avail_idx == avail_idx {
-                            break;
-                        }
-                        let ring_slot = (last_avail_idx as usize) % qsize;
-                        let head = unsafe {
-                            ptr::read_unaligned(avail_ptr.add(4 + ring_slot * 2) as *const u16)
-                        };
-                        last_avail_idx = last_avail_idx.wrapping_add(1);
-                        ctx.last_avail_idx.store(last_avail_idx, Ordering::Release);
-
-                        let written = process_descriptor_chain(
-                            &mem,
-                            desc_ptr,
-                            qsize,
-                            head,
-                            &ctx.fuse,
+                    if !is_vring_aligned(desc_ptr, avail_ptr, used_ptr) {
+                        warn!(
+                            "vq{} ring HVA pointers misaligned (desc={:p}, avail={:p}, used={:p}); skipping poll",
+                            ctx.queue_index, desc_ptr, avail_ptr, used_ptr
                         );
+                    } else {
+                        let mut processed_any = false;
+                        loop {
+                            if ctx.stop_flag.load(Ordering::SeqCst)
+                                || !ctx.enabled.load(Ordering::SeqCst)
+                            {
+                                break;
+                            }
+                            let avail_idx =
+                                unsafe { ptr::read_volatile(avail_ptr.add(2) as *const u16) };
+                            fence(Ordering::Acquire);
+                            if last_avail_idx == avail_idx {
+                                break;
+                            }
+                            let ring_slot = (last_avail_idx as usize) % qsize;
+                            let head = unsafe {
+                                ptr::read_unaligned(avail_ptr.add(4 + ring_slot * 2) as *const u16)
+                            };
+                            last_avail_idx = last_avail_idx.wrapping_add(1);
+                            ctx.last_avail_idx.store(last_avail_idx, Ordering::Release);
 
-                        let used_slot = (used_idx as usize) % qsize;
-                        unsafe {
-                            let elem_ptr = used_ptr.add(4 + used_slot * 8);
-                            ptr::write_unaligned(elem_ptr as *mut u32, head as u32);
-                            ptr::write_unaligned(elem_ptr.add(4) as *mut u32, written);
-                            fence(Ordering::SeqCst);
-                            used_idx = used_idx.wrapping_add(1);
-                            ptr::write_volatile(used_ptr.add(2) as *mut u16, used_idx);
-                            fence(Ordering::SeqCst);
-                        }
-                        processed_any = true;
-                    }
+                            let written = process_descriptor_chain(
+                                &mem,
+                                desc_ptr,
+                                qsize,
+                                head,
+                                &ctx.fuse,
+                            );
 
-                    if processed_any {
-                        let avail_flags = unsafe { ptr::read_volatile(avail_ptr as *const u16) };
-                        if (avail_flags & VRING_AVAIL_F_NO_INTERRUPT) == 0
-                            && let Some(ref call_fd) = ctx.call_fd
-                        {
-                            signal_event_fd(call_fd.as_raw());
+                            let used_slot = (used_idx as usize) % qsize;
+                            unsafe {
+                                let elem_ptr = used_ptr.add(4 + used_slot * 8);
+                                ptr::write_unaligned(elem_ptr as *mut u32, head as u32);
+                                ptr::write_unaligned(elem_ptr.add(4) as *mut u32, written);
+                                fence(Ordering::SeqCst);
+                                used_idx = used_idx.wrapping_add(1);
+                                ptr::write_volatile(used_ptr.add(2) as *mut u16, used_idx);
+                                fence(Ordering::SeqCst);
+                            }
+                            processed_any = true;
                         }
-                        continue;
+
+                        if processed_any {
+                            let avail_flags = unsafe { ptr::read_volatile(avail_ptr as *const u16) };
+                            if (avail_flags & VRING_AVAIL_F_NO_INTERRUPT) == 0
+                                && let Some(ref call_fd) = ctx.call_fd
+                            {
+                                signal_event_fd(call_fd.as_raw());
+                            }
+                            continue;
+                        }
                     }
                 } else {
                     debug!("vq{} ring addresses not mapped in current memory table", ctx.queue_index);
@@ -1165,10 +1179,17 @@ mod unix_impl {
         queues: Vec<QueueState>,
         queue_enabled_flags: Vec<Arc<AtomicBool>>,
         fuse: Arc<FuseDispatcher>,
+        stop_flag: Arc<AtomicBool>,
+        stop_wake: Arc<WakeSignal>,
     }
 
     impl VhostUserSession {
-        fn new(stream: UnixStream, server: Arc<HostFsServer>) -> io::Result<Self> {
+        fn new(
+            stream: UnixStream,
+            server: Arc<HostFsServer>,
+            stop_flag: Arc<AtomicBool>,
+            stop_wake: Arc<WakeSignal>,
+        ) -> io::Result<Self> {
             let num_queues = VHOST_USER_QUEUE_NUM as usize;
             let mut queues = Vec::with_capacity(num_queues);
             let mut queue_enabled_flags = Vec::with_capacity(num_queues);
@@ -1183,6 +1204,8 @@ mod unix_impl {
                 queues,
                 queue_enabled_flags,
                 fuse: Arc::new(FuseDispatcher::new(server)),
+                stop_flag,
+                stop_wake,
             })
         }
 
@@ -1306,6 +1329,18 @@ mod unix_impl {
                 }
                 VHOST_USER_SET_VRING_ADDR => {
                     let (index, addr) = read_vring_addr(payload)?;
+                    if !addr.desc_hva.is_multiple_of(16)
+                        || !addr.avail_hva.is_multiple_of(2)
+                        || !addr.used_hva.is_multiple_of(4)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "misaligned vring HVA addresses (desc={:#x}, avail={:#x}, used={:#x})",
+                                addr.desc_hva, addr.avail_hva, addr.used_hva
+                            ),
+                        ));
+                    }
                     let q = self.queue_mut(index)?;
                     q.stop_worker();
                     q.addr = Some(addr);
@@ -1546,7 +1581,12 @@ mod unix_impl {
             buf.extend_from_slice(&(VHOST_USER_VERSION | VHOST_USER_REPLY_MASK).to_le_bytes());
             buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
             buf.extend_from_slice(body);
-            send_all(self.stream.as_raw_fd(), &buf)
+            send_all(
+                self.stream.as_raw_fd(),
+                &buf,
+                &self.stop_flag,
+                &self.stop_wake,
+            )
         }
     }
 
@@ -1559,11 +1599,16 @@ mod unix_impl {
     fn serve_client(
         stream: UnixStream,
         server: Arc<HostFsServer>,
-        stop_flag: &AtomicBool,
-        stop_wake: &WakeSignal,
+        stop_flag: Arc<AtomicBool>,
+        stop_wake: Arc<WakeSignal>,
     ) -> io::Result<()> {
         let client_fd = stream.as_raw_fd();
-        let mut session = VhostUserSession::new(stream, server)?;
+        let mut session = VhostUserSession::new(
+            stream,
+            server,
+            Arc::clone(&stop_flag),
+            Arc::clone(&stop_wake),
+        )?;
 
         while !stop_flag.load(Ordering::SeqCst) {
             let mut pfds = [
@@ -1588,7 +1633,7 @@ mod unix_impl {
 
             let mut hdr_buf = [0u8; VHOST_USER_HEADER_LEN];
             let mut fds = Vec::new();
-            match recv_exact_with_fds(client_fd, &mut hdr_buf, &mut fds)? {
+            match recv_exact_with_fds(client_fd, &mut hdr_buf, &mut fds, &stop_flag, &stop_wake)? {
                 RecvStatus::Eof => break,
                 RecvStatus::Ok => {}
             }
@@ -1602,7 +1647,12 @@ mod unix_impl {
                 ));
             }
             let mut payload = vec![0u8; size as usize];
-            if size > 0 && matches!(recv_exact_with_fds(client_fd, &mut payload, &mut fds)?, RecvStatus::Eof) {
+            if size > 0
+                && matches!(
+                    recv_exact_with_fds(client_fd, &mut payload, &mut fds, &stop_flag, &stop_wake)?,
+                    RecvStatus::Eof
+                )
+            {
                 break;
             }
             session.handle_message(request, flags, &payload, fds)?;
@@ -1619,6 +1669,8 @@ mod unix_impl {
         fd: RawFd,
         buf: &mut [u8],
         out_fds: &mut Vec<OwnedFd>,
+        stop_flag: &AtomicBool,
+        stop_wake: &WakeSignal,
     ) -> io::Result<RecvStatus> {
         let cmsg_space = unsafe {
             libc::CMSG_SPACE((MAX_FDS_PER_MSG * std::mem::size_of::<RawFd>()) as _) as usize
@@ -1627,6 +1679,9 @@ mod unix_impl {
         let mut offset = 0usize;
 
         while offset < buf.len() {
+            if stop_flag.load(Ordering::SeqCst) {
+                return Ok(RecvStatus::Eof);
+            }
             let mut iov = libc::iovec {
                 iov_base: unsafe { buf.as_mut_ptr().add(offset) } as *mut libc::c_void,
                 iov_len: buf.len() - offset,
@@ -1638,7 +1693,7 @@ mod unix_impl {
             msg.msg_controllen = (cmsg_buf.len() * 8) as _;
 
             #[cfg(target_os = "linux")]
-            let recv_flags = libc::MSG_CMSG_CLOEXEC;
+            let recv_flags = libc::MSG_CMSG_CLOEXEC | libc::MSG_NOSIGNAL;
             #[cfg(not(target_os = "linux"))]
             let recv_flags = 0;
 
@@ -1646,6 +1701,25 @@ mod unix_impl {
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: stop_wake.read_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    poll_fds(&mut pfds, -1)?;
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return Ok(RecvStatus::Eof);
+                    }
                     continue;
                 }
                 return Err(err);
@@ -1700,20 +1774,58 @@ mod unix_impl {
         Ok(RecvStatus::Ok)
     }
 
-    fn send_all(fd: RawFd, data: &[u8]) -> io::Result<()> {
+    fn send_all(
+        fd: RawFd,
+        data: &[u8],
+        stop_flag: &AtomicBool,
+        stop_wake: &WakeSignal,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        let send_flags = libc::MSG_NOSIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        let send_flags = 0;
+
         let mut offset = 0usize;
         while offset < data.len() {
+            if stop_flag.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "vhost-user-fs daemon stopping",
+                ));
+            }
             let n = unsafe {
                 libc::send(
                     fd,
                     data.as_ptr().add(offset) as *const libc::c_void,
                     data.len() - offset,
-                    0,
+                    send_flags,
                 )
             };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: stop_wake.read_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    poll_fds(&mut pfds, -1)?;
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "vhost-user-fs daemon stopping",
+                        ));
+                    }
                     continue;
                 }
                 return Err(err);
@@ -1727,6 +1839,30 @@ mod unix_impl {
             offset += n as usize;
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_nosigpipe(fd: RawFd) {
+        let on: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                &on as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
+    fn is_aligned_ptr<T>(ptr: *const u8) -> bool {
+        (ptr as usize).is_multiple_of(std::mem::align_of::<T>())
+    }
+
+    fn is_vring_aligned(desc_ptr: *const u8, avail_ptr: *const u8, used_ptr: *const u8) -> bool {
+        (desc_ptr as usize).is_multiple_of(16)
+            && is_aligned_ptr::<u16>(avail_ptr)
+            && is_aligned_ptr::<u32>(used_ptr)
     }
 
     fn read_u64_exact(payload: &[u8]) -> io::Result<u64> {
@@ -2341,7 +2477,8 @@ mod unix_impl {
             }
             let fuse_fh = u64::from_le_bytes(body[0..8].try_into().unwrap());
             let offset = u64::from_le_bytes(body[8..16].try_into().unwrap());
-            let size = u32::from_le_bytes(body[16..20].try_into().unwrap());
+            let size = u32::from_le_bytes(body[16..20].try_into().unwrap())
+                .min(crate::l3_bind::MAX_PREAD_LEN);
             let server_fh = self.resolve_fh(fuse_fh)?;
             self.server
                 .pread(server_fh, offset, size)
@@ -2498,14 +2635,23 @@ mod unix_impl {
                         return if out.is_empty() { Err(L_EINVAL) } else { Ok(out) };
                     }
                     let child_rel = join_rel(&dir_rel, &entry.name);
-                    let (ino, generation) = self
-                        .inodes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert(&child_rel, plus);
-                    if plus {
+                    let ino = if plus {
+                        let (ino, generation) = self
+                            .inodes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert(&child_rel, true);
                         out.extend_from_slice(&encode_entry_out(ino, generation, &entry.attr));
-                    }
+                        ino
+                    } else {
+                        // Plain FUSE_READDIR does not increment lookup count and the kernel will
+                        // never emit FUSE_FORGET for these entries, so do not insert into InodeTable.
+                        self.inodes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_ino(&child_rel)
+                            .unwrap_or_else(|| stable_dirent_ino(entry.attr.ino, &child_rel))
+                    };
                     out.extend_from_slice(&encode_dirent(
                         ino,
                         entry.cookie + 2,
@@ -2714,11 +2860,24 @@ mod unix_impl {
         Ok((first, &data[nul + 1..]))
     }
 
+    fn stable_dirent_ino(host_ino: u64, rel_path: &str) -> u64 {
+        if host_ino > FUSE_ROOT_ID {
+            return host_ino;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in rel_path.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h.max(FUSE_ROOT_ID + 1)
+    }
+
     fn validate_entry_name(name: &str) -> Result<(), i32> {
         if name.is_empty()
             || name == "."
             || name == ".."
             || name.contains('/')
+            || name.contains('\\')
             || name.contains('\0')
         {
             return Err(L_EINVAL);
@@ -2787,5 +2946,111 @@ mod unix_impl {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    mod hardening_tests {
+        use super::*;
+        use std::io::Write;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        fn make_fuse_req(opcode: u32, unique: u64, nodeid: u64, body: &[u8]) -> Vec<u8> {
+            let total = FUSE_IN_HEADER_LEN + body.len();
+            let mut req = Vec::with_capacity(total);
+            req.extend_from_slice(&(total as u32).to_le_bytes());
+            req.extend_from_slice(&opcode.to_le_bytes());
+            req.extend_from_slice(&unique.to_le_bytes());
+            req.extend_from_slice(&nodeid.to_le_bytes());
+            req.extend_from_slice(&[0u8; 16]);
+            req.extend_from_slice(body);
+            req
+        }
+
+        #[test]
+        fn validate_entry_name_rejects_backslash_and_alignment_check_works() {
+            assert_eq!(validate_entry_name("sub\\file"), Err(L_EINVAL));
+            assert_eq!(validate_entry_name("sub/file"), Err(L_EINVAL));
+            assert_eq!(validate_entry_name(".."), Err(L_EINVAL));
+            assert_eq!(validate_entry_name("ok.txt"), Ok(()));
+
+            assert!(is_vring_aligned(0x1000 as *const u8, 0x2000 as *const u8, 0x3000 as *const u8));
+            assert!(!is_vring_aligned(0x1001 as *const u8, 0x2000 as *const u8, 0x3000 as *const u8));
+            assert!(!is_vring_aligned(0x1000 as *const u8, 0x2001 as *const u8, 0x3000 as *const u8));
+            assert!(!is_vring_aligned(0x1000 as *const u8, 0x2000 as *const u8, 0x3002 as *const u8));
+        }
+
+        #[test]
+        fn plain_readdir_does_not_leak_inodes_and_op_read_clamps_4gib() {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.tmp/test-store")
+                .join(format!("vhost-unit-{}", uuid::Uuid::new_v4().simple()));
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..8 {
+                fs::write(dir.join(format!("f-{i}.txt")), format!("payload-{i}")).unwrap();
+            }
+            let server = Arc::new(HostFsServer::new(&dir, false).unwrap());
+            let disp = FuseDispatcher::new(server);
+
+            // Open directory & run plain FUSE_READDIR (plus = false).
+            let od_resp = disp.dispatch(&make_fuse_req(FUSE_OPENDIR, 1, FUSE_ROOT_ID, &[0u8; 8])).unwrap();
+            assert_eq!(i32::from_le_bytes(od_resp[4..8].try_into().unwrap()), 0);
+            let dir_fh = u64::from_le_bytes(od_resp[16..24].try_into().unwrap());
+
+            let mut rd_body = [0u8; 40];
+            rd_body[0..8].copy_from_slice(&dir_fh.to_le_bytes());
+            rd_body[16..20].copy_from_slice(&4096u32.to_le_bytes());
+            let rd_resp = disp.dispatch(&make_fuse_req(FUSE_READDIR, 2, FUSE_ROOT_ID, &rd_body)).unwrap();
+            assert_eq!(i32::from_le_bytes(rd_resp[4..8].try_into().unwrap()), 0);
+            assert!(rd_resp.len() > FUSE_OUT_HEADER_LEN);
+
+            // InodeTable must still only contain FUSE_ROOT_ID (no leaked nlookup == 0 entries).
+            assert_eq!(disp.inodes.lock().unwrap().by_ino.len(), 1);
+
+            // FUSE_READ with size = u32::MAX must clamp and return actual bytes without OOM.
+            let lk = disp.dispatch(&make_fuse_req(FUSE_LOOKUP, 3, FUSE_ROOT_ID, b"f-0.txt\0")).unwrap();
+            let file_ino = u64::from_le_bytes(lk[16..24].try_into().unwrap());
+            let op = disp.dispatch(&make_fuse_req(FUSE_OPEN, 4, file_ino, &[0u8; 8])).unwrap();
+            let file_fh = u64::from_le_bytes(op[16..24].try_into().unwrap());
+
+            let mut read_body = [0u8; 40];
+            read_body[0..8].copy_from_slice(&file_fh.to_le_bytes());
+            read_body[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+            let read_resp = disp.dispatch(&make_fuse_req(FUSE_READ, 5, file_ino, &read_body)).unwrap();
+            assert_eq!(i32::from_le_bytes(read_resp[4..8].try_into().unwrap()), 0);
+            assert_eq!(&read_resp[16..], b"payload-0");
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn daemon_drop_unblocks_partial_recvmsg_without_deadlock() {
+            let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/test-store");
+            fs::create_dir_all(&base).unwrap();
+            let base = fs::canonicalize(&base).unwrap_or(base);
+            let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let dir = base.join(format!("vd-{short_id}"));
+            fs::create_dir_all(&dir).unwrap();
+            let sock = dir.join("s.sock");
+
+            let server = Arc::new(HostFsServer::new(&dir, false).unwrap());
+            let daemon = crate::vhost_user_fs::VhostUserFsDaemon::spawn(&sock, server).unwrap();
+
+            // Connect and send only 4 bytes of a 12-byte vhost-user header, keeping the socket open.
+            let mut client = UnixStream::connect(&sock).unwrap();
+            client.write_all(&[1, 0, 0, 0]).unwrap();
+            thread::sleep(Duration::from_millis(50));
+
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                drop(daemon);
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("VhostUserFsDaemon::drop deadlocked waiting on partial recvmsg");
+
+            drop(client);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

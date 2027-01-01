@@ -427,6 +427,26 @@ fn map_open_device_err(device: &'static str, err: std::io::Error) -> TapError {
     }
 }
 
+/// Size of `struct virtio_net_hdr_mrg_rxbuf` (required when QEMU passes `mrg_rxbuf=on`).
+#[cfg(target_os = "linux")]
+const VIRTIO_NET_HDR_MRG_RXBUF_LEN: libc::c_int = 12;
+
+/// Pure flag selection helper for Linux `TUNSETIFF` ensuring mutually exclusive
+/// `IFF_ONE_QUEUE` and `IFF_MULTI_QUEUE` are never set simultaneously.
+#[cfg(target_os = "linux")]
+pub(crate) fn select_tun_iff_flags(features: u32, queues: u16) -> libc::c_short {
+    let mut flags: libc::c_short = IFF_TAP | IFF_NO_PI;
+    if queues > 1 && (features & (IFF_MULTI_QUEUE as u32)) != 0 {
+        flags |= IFF_MULTI_QUEUE;
+    } else if (features & (IFF_ONE_QUEUE as u32)) != 0 {
+        flags |= IFF_ONE_QUEUE;
+    }
+    if (features & (IFF_VNET_HDR as u32)) != 0 {
+        flags |= IFF_VNET_HDR;
+    }
+    flags
+}
+
 #[cfg(target_os = "linux")]
 fn compute_tun_iff_flags(tun_fd: libc::c_int, queues: u16) -> libc::c_short {
     let mut features: libc::c_uint = 0;
@@ -434,21 +454,7 @@ fn compute_tun_iff_flags(tun_fd: libc::c_int, queues: u16) -> libc::c_short {
     if rc < 0 {
         features = 0;
     }
-    let mut flags: libc::c_short = IFF_TAP | IFF_NO_PI;
-    if (features & (IFF_ONE_QUEUE as libc::c_uint)) != 0 {
-        flags |= IFF_ONE_QUEUE;
-    }
-    if (features & (IFF_VNET_HDR as libc::c_uint)) != 0 {
-        flags |= IFF_VNET_HDR;
-        let vnet_hdr_len: libc::c_int = 10; // sizeof(struct virtio_net_hdr)
-        unsafe {
-            let _ = libc::ioctl(tun_fd, TUNSETVNETHDRSZ as _, &vnet_hdr_len);
-        }
-    }
-    if queues > 1 && (features & (IFF_MULTI_QUEUE as libc::c_uint)) != 0 {
-        flags |= IFF_MULTI_QUEUE;
-    }
-    flags
+    select_tun_iff_flags(features as u32, queues)
 }
 
 #[cfg(target_os = "linux")]
@@ -491,9 +497,16 @@ fn prepare_tap_vhost_linux(cfg: &TapVhostConfig) -> Result<TapVhostHandle, TapEr
         });
     }
 
+    if !template.contains('%') && std::path::Path::new("/sys/class/net").join(template).exists() {
+        return Err(TapError::InvalidConfig(format!(
+            "TAP interface '{template}' already exists"
+        )));
+    }
+
     let tun_fd = tun_file.as_raw_fd();
     let mut ifr = RawIfreq::zeroed_with_name(template);
-    ifr.ifr_ifru.flags = compute_tun_iff_flags(tun_fd, cfg.queues);
+    let iff_flags = compute_tun_iff_flags(tun_fd, cfg.queues);
+    ifr.ifr_ifru.flags = iff_flags;
 
     let rc = unsafe { libc::ioctl(tun_fd, TUNSETIFF as _, &mut ifr) };
     if rc < 0 {
@@ -512,6 +525,20 @@ fn prepare_tap_vhost_linux(cfg: &TapVhostConfig) -> Result<TapVhostHandle, TapEr
     }
 
     let actual_ifname = ifr.extract_name();
+
+    // TUNSETVNETHDRSZ must be invoked AFTER TUNSETIFF (and set to 12 bytes for mrg_rxbuf=on).
+    if (iff_flags & IFF_VNET_HDR) != 0 {
+        let rc = unsafe {
+            libc::ioctl(tun_fd, TUNSETVNETHDRSZ as _, &VIRTIO_NET_HDR_MRG_RXBUF_LEN)
+        };
+        if rc < 0 {
+            return Err(TapError::Ioctl {
+                op: "TUNSETVNETHDRSZ",
+                ifname: actual_ifname,
+                source: std::io::Error::last_os_error(),
+            });
+        }
+    }
 
     let rc = unsafe { libc::ioctl(tun_fd, TUNSETPERSIST as _, 1 as libc::c_int) };
     if rc < 0 {
@@ -753,5 +780,32 @@ impl NetBackendAttachment {
                 ]
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tun_iff_flags_never_combine_one_queue_and_multi_queue() {
+        let all_features =
+            (IFF_ONE_QUEUE as u32) | (IFF_MULTI_QUEUE as u32) | (IFF_VNET_HDR as u32);
+
+        let mq_flags = select_tun_iff_flags(all_features, 4);
+        assert_ne!(mq_flags & IFF_MULTI_QUEUE, 0);
+        assert_eq!(
+            mq_flags & IFF_ONE_QUEUE,
+            0,
+            "IFF_ONE_QUEUE and IFF_MULTI_QUEUE must not be set simultaneously"
+        );
+        assert_ne!(mq_flags & IFF_VNET_HDR, 0);
+
+        let sq_flags = select_tun_iff_flags(all_features, 1);
+        assert_ne!(sq_flags & IFF_ONE_QUEUE, 0);
+        assert_eq!(sq_flags & IFF_MULTI_QUEUE, 0);
+        assert_ne!(sq_flags & IFF_VNET_HDR, 0);
+
+        assert_eq!(VIRTIO_NET_HDR_MRG_RXBUF_LEN, 12);
     }
 }

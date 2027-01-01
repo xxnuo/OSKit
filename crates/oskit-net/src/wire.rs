@@ -343,6 +343,12 @@ pub fn recompute_ipv4_l4_checksums(frame: &mut [u8]) {
     let ip_csum = ip_checksum(&frame[l3_off..l3_off + ihl]);
     frame[l3_off + 10..l3_off + 12].copy_from_slice(&ip_csum.to_be_bytes());
 
+    // Skip L4 checksum recomputation on fragmented IPv4 datagrams (MF bit or non-zero offset).
+    let flags_frag = u16::from_be_bytes([frame[l3_off + 6], frame[l3_off + 7]]);
+    if (flags_frag & 0x3fff) != 0 {
+        return;
+    }
+
     let l4 = &mut frame[l3_off + ihl..l3_off + total_len];
     match proto {
         IPPROTO_TCP if l4.len() >= 20 => {

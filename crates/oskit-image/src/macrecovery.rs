@@ -33,6 +33,14 @@ pub const CHUNKLIST_FILE_VER_V1: u8 = 1;
 pub const CHUNKLIST_METHOD_SHA256: u8 = 1;
 /// Byte size of one chunk entry (`u32 chunk_size` + `32-byte SHA-256`).
 pub const CHUNKLIST_ENTRY_SIZE: u64 = 36;
+/// Maximum allowed `.chunklist` file size (64 MiB).
+const MAX_CHUNKLIST_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum allowed single chunk size in a `.chunklist` entry (64 MiB, preventing 4 GiB OOM).
+const MAX_CHUNKLIST_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum uncompressed size of a single ZIP entry extracted by OpenCore/kext helpers (128 MiB).
+const MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum total uncompressed bytes across all entries in one ZIP archive (512 MiB).
+const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Public board-id / MLB recovery preset for an official macOS release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -356,6 +364,13 @@ pub fn parse_recovery_image_response(text: &str) -> Result<RecoveryImageInfo> {
 /// Parses an Apple Chunklist v1 file (`CNKL` magic, `0x4C4B4E43` LE) and verifies
 /// every SHA-256 chunk digest against `dmg_path`.
 pub fn verify_apple_chunklist(dmg_path: &Path, chunklist_path: &Path) -> Result<ChunklistReport> {
+    let cl_meta = fs::metadata(chunklist_path)?;
+    if cl_meta.len() > MAX_CHUNKLIST_FILE_BYTES {
+        return Err(ImageError::InvalidManifest(format!(
+            "chunklist file size {} exceeds {MAX_CHUNKLIST_FILE_BYTES}-byte limit",
+            cl_meta.len()
+        )));
+    }
     let cl_bytes = fs::read(chunklist_path)?;
     if cl_bytes.len() < CHUNKLIST_HEADER_SIZE as usize {
         return Err(ImageError::InvalidManifest(format!(
@@ -422,9 +437,12 @@ pub fn verify_apple_chunklist(dmg_path: &Path, chunklist_path: &Path) -> Result<
         let chunk_size = u32::from_le_bytes(cl_bytes[off..off + 4].try_into().unwrap()) as u64;
         let expected = &cl_bytes[off + 4..off + 36];
 
-        if chunk_size == 0 || verified_bytes.saturating_add(chunk_size) > dmg_len {
+        if chunk_size == 0
+            || chunk_size > MAX_CHUNKLIST_CHUNK_BYTES
+            || verified_bytes.saturating_add(chunk_size) > dmg_len
+        {
             return Err(ImageError::InvalidManifest(format!(
-                "chunk {idx} size {chunk_size} exceeds DMG length {dmg_len} at offset {verified_bytes}"
+                "chunk {idx} size {chunk_size} invalid or exceeds DMG/limit (limit={MAX_CHUNKLIST_CHUNK_BYTES}, dmg_len={dmg_len}, offset={verified_bytes})"
             )));
         }
 
@@ -1250,22 +1268,39 @@ pub async fn ensure_opencore_x64_tree(dest_dir: &Path) -> Result<PathBuf> {
 
 fn iter_zip_entries(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     use flate2::read::DeflateDecoder;
+    if zip.len() < 22 {
+        return Err(ImageError::InvalidManifest(
+            "invalid ZIP archive: shorter than 22-byte EOCD".into(),
+        ));
+    }
     // Locate End of Central Directory (PK\x05\x06) scanning backwards up to 64 KiB comment window.
     let min_off = zip.len().saturating_sub(65_557);
-    let eocd = (min_off..=zip.len().saturating_sub(22))
+    let max_eocd_start = zip.len() - 22;
+    let eocd = (min_off..=max_eocd_start)
         .rev()
-        .find(|&i| &zip[i..i + 4] == b"PK\x05\x06")
+        .find(|&i| zip.get(i..i + 4) == Some(b"PK\x05\x06".as_slice()))
         .ok_or_else(|| ImageError::InvalidManifest("invalid ZIP archive: missing EOCD".into()))?;
     let total_entries = u16::from_le_bytes([zip[eocd + 10], zip[eocd + 11]]) as usize;
     let cd_offset =
         u32::from_le_bytes([zip[eocd + 16], zip[eocd + 17], zip[eocd + 18], zip[eocd + 19]])
             as usize;
+    if cd_offset > zip.len() {
+        return Err(ImageError::InvalidManifest(
+            "corrupt ZIP central directory offset out of bounds".into(),
+        ));
+    }
 
     let mut pos = cd_offset;
-    let mut out = Vec::with_capacity(total_entries);
+    let mut out = Vec::with_capacity(total_entries.min(4096));
+    let mut total_uncompressed: u64 = 0;
     for _ in 0..total_entries {
-        if pos + 46 > zip.len() || &zip[pos..pos + 4] != b"PK\x01\x02" {
-            return Err(ImageError::InvalidManifest("corrupt ZIP central directory".into()));
+        let header_end = pos
+            .checked_add(46)
+            .ok_or_else(|| ImageError::InvalidManifest("ZIP central directory overflow".into()))?;
+        if header_end > zip.len() || &zip[pos..pos + 4] != b"PK\x01\x02" {
+            return Err(ImageError::InvalidManifest(
+                "corrupt ZIP central directory".into(),
+            ));
         }
         let method = u16::from_le_bytes([zip[pos + 10], zip[pos + 11]]);
         let comp_size =
@@ -1277,29 +1312,64 @@ fn iter_zip_entries(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         let lfh_off =
             u32::from_le_bytes([zip[pos + 42], zip[pos + 43], zip[pos + 44], zip[pos + 45]])
                 as usize;
-        let name = String::from_utf8_lossy(&zip[pos + 46..pos + 46 + name_len]).into_owned();
-        pos += 46 + name_len + extra_len + comment_len;
+        let name_end = header_end
+            .checked_add(name_len)
+            .ok_or_else(|| ImageError::InvalidManifest("ZIP entry name length overflow".into()))?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| ImageError::InvalidManifest("ZIP entry length overflow".into()))?;
+        if next_pos > zip.len() {
+            return Err(ImageError::InvalidManifest(
+                "corrupt ZIP central directory entry truncated".into(),
+            ));
+        }
+        let name = String::from_utf8_lossy(&zip[header_end..name_end]).into_owned();
+        pos = next_pos;
 
         if name.ends_with('/') {
             continue;
         }
-        if lfh_off + 30 > zip.len() || &zip[lfh_off..lfh_off + 4] != b"PK\x03\x04" {
-            return Err(ImageError::InvalidManifest("corrupt ZIP local file header".into()));
+        let lfh_hdr_end = lfh_off
+            .checked_add(30)
+            .ok_or_else(|| ImageError::InvalidManifest("ZIP local header overflow".into()))?;
+        if lfh_hdr_end > zip.len() || &zip[lfh_off..lfh_off + 4] != b"PK\x03\x04" {
+            return Err(ImageError::InvalidManifest(
+                "corrupt ZIP local file header".into(),
+            ));
         }
         let lfh_name_len = u16::from_le_bytes([zip[lfh_off + 26], zip[lfh_off + 27]]) as usize;
         let lfh_extra_len = u16::from_le_bytes([zip[lfh_off + 28], zip[lfh_off + 29]]) as usize;
-        let data_start = lfh_off + 30 + lfh_name_len + lfh_extra_len;
-        let data_end = data_start.saturating_add(comp_size);
+        let data_start = lfh_hdr_end
+            .checked_add(lfh_name_len)
+            .and_then(|v| v.checked_add(lfh_extra_len))
+            .ok_or_else(|| ImageError::InvalidManifest("ZIP data offset overflow".into()))?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| ImageError::InvalidManifest("ZIP entry size overflow".into()))?;
         if data_end > zip.len() {
             return Err(ImageError::InvalidManifest("ZIP entry truncated".into()));
         }
         let raw_slice = &zip[data_start..data_end];
         let payload = match method {
-            0 => raw_slice.to_vec(),
+            0 => {
+                if (raw_slice.len() as u64) > MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES {
+                    return Err(ImageError::InvalidManifest(format!(
+                        "ZIP entry '{name}' exceeds {MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES}-byte limit"
+                    )));
+                }
+                raw_slice.to_vec()
+            }
             8 => {
-                let mut dec = DeflateDecoder::new(raw_slice);
+                let dec = DeflateDecoder::new(raw_slice);
                 let mut buf = Vec::new();
-                dec.read_to_end(&mut buf)?;
+                dec.take(MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES + 1)
+                    .read_to_end(&mut buf)?;
+                if (buf.len() as u64) > MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES {
+                    return Err(ImageError::InvalidManifest(format!(
+                        "ZIP entry '{name}' decompressed size exceeds {MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES}-byte limit"
+                    )));
+                }
                 buf
             }
             other => {
@@ -1308,6 +1378,12 @@ fn iter_zip_entries(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
                 )));
             }
         };
+        total_uncompressed = total_uncompressed.saturating_add(payload.len() as u64);
+        if total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(ImageError::InvalidManifest(format!(
+                "ZIP archive total decompressed size exceeds {MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES}-byte limit"
+            )));
+        }
         out.push((name, payload));
     }
     Ok(out)
@@ -1554,8 +1630,9 @@ pub fn extract_and_patch_headless_recovery_dmg(
                     dec_buf.extend_from_slice(&comp_buf);
                 } else {
                     dec_buf.reserve(run.expected_len);
-                    let mut z = ZlibDecoder::new(&comp_buf[..]);
-                    z.read_to_end(&mut dec_buf)?;
+                    let z = ZlibDecoder::new(&comp_buf[..]);
+                    z.take((run.expected_len as u64).saturating_add(1))
+                        .read_to_end(&mut dec_buf)?;
                 }
                 if dec_buf.len() != run.expected_len {
                     return Err(ImageError::InvalidManifest(format!(
@@ -1747,4 +1824,61 @@ fn patch_recovery_chunk_in_place(buf: &mut [u8]) -> Result<(usize, usize, usize)
     }
 
     Ok((rc_hits, rec_hits, rec_seen))
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn chunklist_rejects_oversized_chunk_size_without_oom() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-image")
+            .join(format!("macrec-cl-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let dmg = dir.join("fake.dmg");
+        // Sparse 256 MiB DMG so `verified_bytes + chunk_size <= dmg_len` passes, forcing the
+        // explicit `MAX_CHUNKLIST_CHUNK_BYTES` (64 MiB) check to fire.
+        let f = File::create(&dmg).unwrap();
+        f.set_len(256 * 1024 * 1024).unwrap();
+
+        let cl = dir.join("bad.chunklist");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&CHUNKLIST_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&CHUNKLIST_HEADER_SIZE.to_le_bytes());
+        bytes.push(CHUNKLIST_FILE_VER_V1);
+        bytes.push(CHUNKLIST_METHOD_SHA256);
+        bytes.push(0); // sig_method
+        bytes.push(0); // reserved
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // chunk_count = 1
+        bytes.extend_from_slice(&36u64.to_le_bytes()); // chunk_offset = 36
+        bytes.extend_from_slice(&72u64.to_le_bytes()); // sig_offset = 72
+        // Entry 0: 128 MiB chunk_size (> 64 MiB cap) + 32-byte digest
+        bytes.extend_from_slice(&(128u32 * 1024 * 1024).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 32]);
+        fs::write(&cl, &bytes).unwrap();
+
+        let err = verify_apple_chunklist(&dmg, &cl);
+        assert!(err.is_err(), "oversized chunklist chunk_size must be rejected");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iter_zip_entries_rejects_short_and_truncated_zips_without_panic() {
+        // Short buffers (< 22 bytes) previously panicked slicing `&zip[0..4]`.
+        assert!(iter_zip_entries(&[]).is_err());
+        assert!(iter_zip_entries(&[0x50, 0x4B]).is_err());
+        assert!(iter_zip_entries(&[0u8; 21]).is_err());
+
+        // Malformed EOCD pointing to truncated CD entry with huge name_len must not panic.
+        let mut bad = vec![0u8; 46 + 22];
+        bad[0..4].copy_from_slice(b"PK\x01\x02");
+        bad[28..30].copy_from_slice(&u16::MAX.to_le_bytes()); // huge name_len
+        let eocd = 46;
+        bad[eocd..eocd + 4].copy_from_slice(b"PK\x05\x06");
+        bad[eocd + 10..eocd + 12].copy_from_slice(&1u16.to_le_bytes()); // total_entries = 1
+        bad[eocd + 16..eocd + 20].copy_from_slice(&0u32.to_le_bytes()); // cd_offset = 0
+        assert!(iter_zip_entries(&bad).is_err());
+    }
 }

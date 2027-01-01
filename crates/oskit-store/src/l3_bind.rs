@@ -11,6 +11,8 @@ use crate::error::{StoreError, StoreResult};
 pub const HANDLE_SHARDS: usize = 16;
 pub const OPENDIR_PLUS_MAX_BYTES: usize = 256 * 1024;
 pub const BATCH_MAX_ITEMS: usize = 64;
+/// Upper bound for a single `pread` allocation to prevent guest-triggered host OOM.
+pub const MAX_PREAD_LEN: u32 = 16 * 1024 * 1024;
 const MAX_SYMLINK_DEPTH: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,19 +290,37 @@ impl HostFsServer {
     pub fn setattr(&self, path: &str, req: &SetAttrReq) -> StoreResult<FileAttr> {
         self.ensure_writable()?;
         let resolved = self.resolve_safe_path(path, false)?;
+        let initial_meta =
+            fs::symlink_metadata(&resolved).map_err(|e| StoreError::io_path(&resolved, e))?;
+
+        // For size/mode mutations, never follow an escaping terminal symlink. If the terminal
+        // entry is a symlink, validate and resolve it strictly within `self.root_dir` first,
+        // and open the resulting non-symlink path with `O_NOFOLLOW` on Unix to prevent TOCTOU.
+        let target = if (req.size.is_some() || req.mode.is_some())
+            && initial_meta.file_type().is_symlink()
+        {
+            self.resolve_safe_path(path, true)?
+        } else {
+            resolved.clone()
+        };
+
         if let Some(size) = req.size {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&resolved)
-                .map_err(|e| StoreError::io_path(&resolved, e))?;
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let file = opts
+                .open(&target)
+                .map_err(|e| StoreError::io_path(&target, e))?;
             file.set_len(size)
-                .map_err(|e| StoreError::io_path(&resolved, e))?;
+                .map_err(|e| StoreError::io_path(&target, e))?;
         }
         #[cfg(unix)]
         if let Some(mode) = req.mode {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&resolved, fs::Permissions::from_mode(mode & 0o7777))
-                .map_err(|e| StoreError::io_path(&resolved, e))?;
+            set_file_mode_nofollow_unix(&target, mode & 0o7777)?;
         }
         #[cfg(unix)]
         if req.atime_sec.is_some() || req.mtime_sec.is_some() {
@@ -429,9 +449,9 @@ impl HostFsServer {
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(flags.mode & 0o7777);
-            if flags.no_follow {
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
+            // `resolve_safe_path` has already resolved any allowed in-sandbox symlinks, so
+            // always passing `O_NOFOLLOW` prevents TOCTOU symlink swaps at open time.
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
         let file = opts
             .open(&resolved)
@@ -454,7 +474,8 @@ impl HostFsServer {
 
     pub fn pread(&self, fh: u64, offset: u64, len: u32) -> StoreResult<Vec<u8>> {
         let file = self.clone_file_handle(fh)?.0;
-        let mut buf = vec![0u8; len as usize];
+        let clamped_len = len.min(MAX_PREAD_LEN) as usize;
+        let mut buf = vec![0u8; clamped_len];
         let n = read_at(&file, &mut buf, offset)?;
         buf.truncate(n);
         Ok(buf)
@@ -558,12 +579,20 @@ impl HostFsServer {
         for (index, item) in items.into_iter().enumerate() {
             let res = (|| -> StoreResult<usize> {
                 let resolved = self.resolve_safe_path(&item.path, false)?;
+                if let Ok(meta) = fs::symlink_metadata(&resolved)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(StoreError::PathEscape {
+                        path: item.path.clone(),
+                    });
+                }
                 let mut opts = OpenOptions::new();
                 opts.write(true).create(true).truncate(true);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
                     opts.mode(item.mode & 0o7777);
+                    opts.custom_flags(libc::O_NOFOLLOW);
                 }
                 let file = opts
                     .open(&resolved)
@@ -983,6 +1012,56 @@ fn meta_to_attr(meta: &fs::Metadata) -> FileAttr {
             ctime_sec: mtime_sec,
         }
     }
+}
+
+#[cfg(unix)]
+fn set_file_mode_nofollow_unix(path: &Path, mode: u32) -> StoreResult<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| StoreError::InvalidArgument("path contains NUL".to_string()))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        let rc = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
+        let err = if rc != 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe {
+            libc::close(fd);
+        }
+        return match err {
+            None => Ok(()),
+            Some(e) => Err(StoreError::io_path(path, e)),
+        };
+    }
+    let open_err = std::io::Error::last_os_error();
+    if open_err.raw_os_error() == Some(libc::ELOOP) {
+        return Err(StoreError::PathEscape {
+            path: path.display().to_string(),
+        });
+    }
+    if open_err.raw_os_error() == Some(libc::EACCES) {
+        // Handle files with mode `0o000` that cannot be opened `O_RDONLY`, after verifying
+        // the terminal entry is still not a symlink.
+        let meta = fs::symlink_metadata(path).map_err(|e| StoreError::io_path(path, e))?;
+        if meta.file_type().is_symlink() {
+            return Err(StoreError::PathEscape {
+                path: path.display().to_string(),
+            });
+        }
+        return fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| StoreError::io_path(path, e));
+    }
+    Err(StoreError::io_path(path, open_err))
 }
 
 #[cfg(unix)]

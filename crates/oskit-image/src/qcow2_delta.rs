@@ -1,12 +1,12 @@
 //! Pure-Rust zero-`qemu-img` standalone `qcow2 v3` delta packer (`256 KiB` clusters + multithreaded
 //! `zstd`) and CoW/sparse raw disk delta merger.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use flate2::read::DeflateDecoder;
 use sha2::{Digest, Sha256};
@@ -40,6 +40,16 @@ const QCOW2_OFLAG_COPIED: u64 = 1 << 63;
 const QCOW2_OFLAG_COMPRESSED: u64 = 1 << 62;
 const QCOW2_OFLAG_ZERO: u64 = 1;
 const QCOW2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
+const QCOW2_MIN_CLUSTER_BITS: u32 = 9;
+const QCOW2_MAX_CLUSTER_BITS: u32 = 21;
+/// qcow2 specification maximum backing file name length (1023 bytes).
+const QCOW2_MAX_BACKING_SIZE: usize = 1023;
+/// Hard ceiling on L1 table allocation (64 MiB) to prevent malformed-header OOM.
+const QCOW2_MAX_L1_TABLE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum backing-file chain depth when reading multi-layer local qcow2 overlays.
+const MAX_BACKING_CHAIN_DEPTH: usize = 16;
+/// Maximum uncompressed byte size allowed when decompressing a `qcow2+zstd` delta blob (16 GiB).
+pub const MAX_DELTA_QCOW2_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Metadata produced when packing a `qcow2+zstd` delta disk layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,7 +302,8 @@ pub fn clone_raw_cow_or_sparse(src_raw: &Path, dst_raw: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// Pure-Rust reader for `qcow2` v2/v3 images (standard L2, `extended_l2=on`, deflate/zstd clusters).
+/// Pure-Rust reader for `qcow2` v2/v3 images (standard L2, `extended_l2=on`, deflate/zstd clusters),
+/// with optional cycle-checked and depth-bounded backing-file chain resolution.
 struct Qcow2Reader {
     file: File,
     file_len: u64,
@@ -302,6 +313,7 @@ struct Qcow2Reader {
     l1_entries: Vec<u64>,
     ext_l2: bool,
     compression_type: u8,
+    backing: Option<Box<Qcow2Reader>>,
 }
 
 impl Qcow2Reader {
@@ -312,9 +324,51 @@ impl Qcow2Reader {
         Ok(n == 4 && &magic == QCOW2_MAGIC)
     }
 
-    fn open(path: &Path) -> Result<Self> {
+    /// Opens a qcow2 image without following any `backing_file` reference (validating header
+    /// bounds only). Used by `apply_qcow2_delta_to_raw`, where the caller supplies `base_raw`
+    /// explicitly so an untrusted delta blob can never cause arbitrary host file reads.
+    fn open_ignore_backing(path: &Path) -> Result<Self> {
+        let mut visited = HashSet::new();
+        Self::open_inner(path, false, None, 0, &mut visited)
+    }
+
+    /// Opens a local qcow2 overlay and safely resolves any intermediate qcow2 `backing_file` chain
+    /// up to `MAX_BACKING_CHAIN_DEPTH` (stopping at `stop_at_base` or any raw backing file).
+    fn open_with_backing(path: &Path, stop_at_base: Option<&Path>) -> Result<Self> {
+        let mut visited = HashSet::new();
+        let stop_canon = stop_at_base.and_then(|p| fs::canonicalize(p).ok());
+        Self::open_inner(path, true, stop_canon.as_deref(), 0, &mut visited)
+    }
+
+    fn open_inner(
+        path: &Path,
+        allow_backing: bool,
+        stop_at_canon: Option<&Path>,
+        depth: usize,
+        visited: &mut HashSet<PathBuf>,
+    ) -> Result<Self> {
+        if depth >= MAX_BACKING_CHAIN_DEPTH {
+            return Err(ImageError::InvalidManifest(format!(
+                "qcow2 backing chain depth exceeds limit ({MAX_BACKING_CHAIN_DEPTH})"
+            )));
+        }
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !visited.insert(canon) {
+            return Err(ImageError::InvalidManifest(format!(
+                "qcow2 backing chain cycle detected at '{}'",
+                path.display()
+            )));
+        }
+
         let file = File::open(path)?;
-        let file_len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(ImageError::InvalidManifest(format!(
+                "qcow2 path '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        let file_len = meta.len();
         if file_len < 72 {
             return Err(ImageError::InvalidManifest(
                 "qcow2 image header truncated (< 72 bytes)".to_string(),
@@ -336,8 +390,15 @@ impl Qcow2Reader {
                 "unsupported qcow2 version {version}"
             )));
         }
+        let backing_offset = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+        let backing_size = u32::from_be_bytes(hdr[16..20].try_into().unwrap()) as usize;
+        if backing_size > QCOW2_MAX_BACKING_SIZE {
+            return Err(ImageError::InvalidManifest(format!(
+                "qcow2 backing_file_size {backing_size} exceeds {QCOW2_MAX_BACKING_SIZE}-byte limit"
+            )));
+        }
         let cluster_bits = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
-        if !(9..=21).contains(&cluster_bits) {
+        if !(QCOW2_MIN_CLUSTER_BITS..=QCOW2_MAX_CLUSTER_BITS).contains(&cluster_bits) {
             return Err(ImageError::InvalidManifest(format!(
                 "invalid qcow2 cluster_bits {cluster_bits}"
             )));
@@ -394,9 +455,45 @@ impl Qcow2Reader {
             (false, 0)
         };
 
-        let mut l1_entries = Vec::with_capacity(l1_size);
+        // Validate L1 table bounds before allocating to prevent header-triggered OOM.
+        let l2_entry_sz = if ext_l2 { 16u64 } else { 8u64 };
+        let l2_per_cluster = cluster_size / l2_entry_sz;
+        let l1_coverage = l2_per_cluster
+            .checked_mul(cluster_size)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| ImageError::InvalidManifest("qcow2 l1 coverage overflow".to_string()))?;
+        let l1_table_bytes = (l1_size as u64)
+            .checked_mul(8)
+            .ok_or_else(|| ImageError::InvalidManifest("qcow2 l1_size overflow".to_string()))?;
+        if l1_table_bytes > QCOW2_MAX_L1_TABLE_BYTES {
+            return Err(ImageError::InvalidManifest(format!(
+                "qcow2 L1 table size ({l1_table_bytes} bytes) exceeds {QCOW2_MAX_L1_TABLE_BYTES}-byte limit"
+            )));
+        }
+
+        let mut l1_entries = Vec::new();
         if l1_size > 0 && virtual_size > 0 {
-            let mut raw = vec![0u8; l1_size * 8];
+            let min_l1_entries = virtual_size.div_ceil(l1_coverage);
+            let entries_per_l1_cluster = cluster_size / 8;
+            let max_reasonable_l1 = min_l1_entries
+                .max(1)
+                .div_ceil(entries_per_l1_cluster)
+                .saturating_mul(entries_per_l1_cluster);
+            if (l1_size as u64) > max_reasonable_l1 {
+                return Err(ImageError::InvalidManifest(format!(
+                    "qcow2 l1_size {l1_size} exceeds maximum {max_reasonable_l1} for virtual_size {virtual_size}"
+                )));
+            }
+            if l1_table_offset
+                .checked_add(l1_table_bytes)
+                .is_none_or(|end| end > file_len)
+            {
+                return Err(ImageError::InvalidManifest(
+                    "qcow2 L1 table extends beyond end of file".to_string(),
+                ));
+            }
+            l1_entries.reserve_exact(l1_size);
+            let mut raw = vec![0u8; l1_table_bytes as usize];
             let n = pread_exact_or_eof(&file, l1_table_offset, &mut raw)?;
             if n < raw.len() {
                 return Err(ImageError::InvalidManifest(
@@ -408,6 +505,76 @@ impl Qcow2Reader {
             }
         }
 
+        let backing = if backing_offset != 0 && backing_size > 0 {
+            if backing_offset
+                .checked_add(backing_size as u64)
+                .is_none_or(|end| end > file_len)
+            {
+                return Err(ImageError::InvalidManifest(
+                    "qcow2 backing file path exceeds file bounds".to_string(),
+                ));
+            }
+            if !allow_backing {
+                // Explicitly do NOT open or read the header's backing_file path; caller provides
+                // `base_raw` directly when applying a delta layer.
+                None
+            } else {
+                let mut bpath_bytes = vec![0u8; backing_size];
+                let n = pread_exact_or_eof(&file, backing_offset, &mut bpath_bytes)?;
+                if n < bpath_bytes.len() || bpath_bytes.contains(&0) {
+                    return Err(ImageError::InvalidManifest(
+                        "invalid or truncated qcow2 backing file path".to_string(),
+                    ));
+                }
+                let raw_str = std::str::from_utf8(&bpath_bytes).map_err(|e| {
+                    ImageError::InvalidManifest(format!("invalid UTF-8 qcow2 backing path: {e}"))
+                })?;
+                let candidate = Path::new(raw_str);
+                if !candidate.is_absolute()
+                    && candidate
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir))
+                {
+                    return Err(ImageError::UnsafeArchivePath(raw_str.to_string()));
+                }
+                let resolved_backing = if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    path.parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(candidate)
+                };
+                let backing_canon = fs::canonicalize(&resolved_backing).map_err(|e| {
+                    ImageError::InvalidManifest(format!(
+                        "failed to resolve qcow2 backing file '{}': {e}",
+                        resolved_backing.display()
+                    ))
+                })?;
+                if !fs::metadata(&backing_canon)?.is_file() {
+                    return Err(ImageError::InvalidManifest(format!(
+                        "qcow2 backing file '{}' is not a regular file",
+                        backing_canon.display()
+                    )));
+                }
+                if stop_at_canon.is_some_and(|stop| stop == backing_canon.as_path()) {
+                    None
+                } else if Self::is_qcow2_file(&backing_canon)? {
+                    Some(Box::new(Self::open_inner(
+                        &backing_canon,
+                        true,
+                        stop_at_canon,
+                        depth + 1,
+                        visited,
+                    )?))
+                } else {
+                    // Backing is a raw base file; caller supplies `base.raw`.
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             file,
             file_len,
@@ -417,6 +584,7 @@ impl Qcow2Reader {
             l1_entries,
             ext_l2,
             compression_type,
+            backing,
         })
     }
 
@@ -429,11 +597,18 @@ impl Qcow2Reader {
     }
 
     /// Collects every `256 KiB` (`DELTA_QCOW2_CLUSTER_SIZE`) cluster index touched by any allocated
-    /// or explicitly zeroed cluster/subcluster in this qcow2 image.
+    /// or explicitly zeroed cluster/subcluster in this qcow2 image (and any intermediate qcow2 backing chain).
     fn touched_delta_clusters(&self) -> Result<Vec<u64>> {
         let mut set = BTreeSet::new();
+        if let Some(ref backing) = self.backing {
+            for dc in backing.touched_delta_clusters()? {
+                if dc * DELTA_QCOW2_CLUSTER_SIZE < self.virtual_size {
+                    set.insert(dc);
+                }
+            }
+        }
         if self.virtual_size == 0 || self.l1_entries.is_empty() {
-            return Ok(Vec::new());
+            return Ok(set.into_iter().collect());
         }
         let l2_entry_sz = self.l2_entry_size();
         let l2_count = self.l2_entries_per_cluster() as usize;
@@ -480,10 +655,19 @@ impl Qcow2Reader {
         Ok(set.into_iter().collect())
     }
 
-    /// Overlays allocated and explicitly zeroed ranges from this qcow2 onto `buf` (which already
-    /// holds the underlying `base.raw` bytes for `[start_offset .. start_offset + buf.len()]`).
+    /// Overlays allocated and explicitly zeroed ranges from this qcow2 (and any intermediate
+    /// qcow2 backing layers, bottom-up) onto `buf` (which already holds `base.raw` bytes).
     fn overlay_onto_buffer(&self, start_offset: u64, buf: &mut [u8]) -> Result<()> {
-        if buf.is_empty() || start_offset >= self.virtual_size || self.l1_entries.is_empty() {
+        if buf.is_empty() || start_offset >= self.virtual_size {
+            return Ok(());
+        }
+        if let Some(ref backing) = self.backing {
+            let valid_backing = backing.virtual_size.saturating_sub(start_offset).min(buf.len() as u64) as usize;
+            if valid_backing > 0 {
+                backing.overlay_onto_buffer(start_offset, &mut buf[..valid_backing])?;
+            }
+        }
+        if self.l1_entries.is_empty() {
             return Ok(());
         }
         let end_offset = (start_offset + buf.len() as u64).min(self.virtual_size);
@@ -659,7 +843,7 @@ impl Qcow2Reader {
                     if alloc_bits == 0 && zero_bits == 0 {
                         continue;
                     }
-                    if alloc_bits == 0xffff_ffff {
+                    if alloc_bits == 0xffff_ffff && zero_bits == 0 {
                         if host_off == 0 {
                             return Err(ImageError::InvalidManifest(
                                 "corrupt qcow2 extended L2 cluster with zero host offset"
@@ -748,6 +932,7 @@ impl Qcow2Reader {
                 let mut cursor = io::Cursor::new(&cbuf[..]);
                 let mut filled = 0usize;
                 while filled < dst.len() {
+                    let before_pos = cursor.position();
                     let mut dec =
                         ruzstd::decoding::StreamingDecoder::new(&mut cursor).map_err(|e| {
                             ImageError::InvalidManifest(format!("qcow2 zstd cluster error: {e}"))
@@ -759,7 +944,7 @@ impl Qcow2Reader {
                         }
                         filled += n;
                     }
-                    if cursor.position() as usize >= cbuf.len() {
+                    if cursor.position() as usize >= cbuf.len() || cursor.position() == before_pos {
                         break;
                     }
                 }
@@ -798,7 +983,7 @@ pub fn pack_delta_qcow2_zstd(
     let is_qcow2 = Qcow2Reader::is_qcow2_file(modified_disk)?;
 
     if is_qcow2 {
-        let qreader = Qcow2Reader::open(modified_disk)?;
+        let qreader = Qcow2Reader::open_with_backing(modified_disk, Some(base_raw))?;
         let virtual_size = qreader.virtual_size;
         let touched = qreader.touched_delta_clusters()?;
         let mut diffs: Vec<(u64, ClusterDeltaKind)> = Vec::new();
@@ -1173,6 +1358,22 @@ pub fn apply_qcow2_delta_to_raw(
     output_raw: &Path,
     seal_readonly: bool,
 ) -> Result<()> {
+    apply_qcow2_delta_to_raw_with_limit(
+        base_raw,
+        delta_zstd_path,
+        output_raw,
+        seal_readonly,
+        MAX_DELTA_QCOW2_UNCOMPRESSED_BYTES,
+    )
+}
+
+fn apply_qcow2_delta_to_raw_with_limit(
+    base_raw: &Path,
+    delta_zstd_path: &Path,
+    output_raw: &Path,
+    seal_readonly: bool,
+    max_uncompressed_bytes: u64,
+) -> Result<()> {
     let parent = output_raw
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1186,15 +1387,21 @@ pub fn apply_qcow2_delta_to_raw(
     let outcome = (|| -> Result<()> {
         {
             let input = File::open(delta_zstd_path)?;
-            let mut decoder = zstd::stream::read::Decoder::new(input)?;
+            let decoder = zstd::stream::read::Decoder::new(input)?;
+            let mut bounded = decoder.take(max_uncompressed_bytes.saturating_add(1));
             let mut out = File::create(&tmp_qcow2)?;
-            io::copy(&mut decoder, &mut out)?;
+            let copied = io::copy(&mut bounded, &mut out)?;
+            if copied > max_uncompressed_bytes {
+                return Err(ImageError::InvalidManifest(format!(
+                    "qcow2+zstd delta exceeds maximum decompressed size ({max_uncompressed_bytes} bytes)"
+                )));
+            }
             out.flush()?;
         }
 
         clone_raw_cow_or_sparse(base_raw, &tmp_raw)?;
         let target_file = OpenOptions::new().read(true).write(true).open(&tmp_raw)?;
-        let reader = Qcow2Reader::open(&tmp_qcow2)?;
+        let reader = Qcow2Reader::open_ignore_backing(&tmp_qcow2)?;
         reader.apply_in_place(&target_file)?;
         target_file.sync_all()?;
         drop(target_file);
@@ -1226,4 +1433,151 @@ pub fn apply_delta_qcow2_zstd(
     seal_readonly: bool,
 ) -> Result<()> {
     apply_qcow2_delta_to_raw(base_raw, delta_zstd_path, output_raw, seal_readonly)
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom};
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-image")
+            .join(format!("{tag}-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_minimal_qcow2_with_cluster(
+        path: &Path,
+        backing: Option<&Path>,
+        virtual_size: u64,
+        cluster_idx: u64,
+        fill_byte: u8,
+    ) {
+        let cluster_bits = 18u32; // 256 KiB
+        let cluster_size = 1u64 << cluster_bits;
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        // Layout: c0=header, c1=L1, c2=L2, c3=data
+        f.set_len(4 * cluster_size).unwrap();
+
+        let mut hdr = vec![0u8; cluster_size as usize];
+        hdr[0..4].copy_from_slice(QCOW2_MAGIC);
+        hdr[4..8].copy_from_slice(&QCOW2_VERSION_3.to_be_bytes());
+        if let Some(b) = backing {
+            let bbytes = b.to_string_lossy().into_owned().into_bytes();
+            let boff = 128u64;
+            hdr[8..16].copy_from_slice(&boff.to_be_bytes());
+            hdr[16..20].copy_from_slice(&(bbytes.len() as u32).to_be_bytes());
+            hdr[boff as usize..boff as usize + bbytes.len()].copy_from_slice(&bbytes);
+        }
+        hdr[20..24].copy_from_slice(&cluster_bits.to_be_bytes());
+        hdr[24..32].copy_from_slice(&virtual_size.to_be_bytes());
+        hdr[36..40].copy_from_slice(&1u32.to_be_bytes()); // l1_size = 1
+        hdr[40..48].copy_from_slice(&cluster_size.to_be_bytes()); // l1_table_offset = c1
+        hdr[96..100].copy_from_slice(&QCOW2_REFCOUNT_ORDER_16BIT.to_be_bytes());
+        hdr[100..104].copy_from_slice(&QCOW2_HEADER_LEN_V3.to_be_bytes());
+        f.write_all(&hdr).unwrap();
+
+        // L1[0] -> c2
+        f.seek(SeekFrom::Start(cluster_size)).unwrap();
+        f.write_all(&(QCOW2_OFLAG_COPIED | (2 * cluster_size)).to_be_bytes())
+            .unwrap();
+
+        // L2[cluster_idx] -> c3
+        f.seek(SeekFrom::Start(2 * cluster_size + cluster_idx * 8))
+            .unwrap();
+        f.write_all(&(QCOW2_OFLAG_COPIED | (3 * cluster_size)).to_be_bytes())
+            .unwrap();
+
+        // c3 data
+        f.seek(SeekFrom::Start(3 * cluster_size)).unwrap();
+        f.write_all(&vec![fill_byte; cluster_size as usize]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    #[test]
+    fn multilayer_qcow2_backing_chain_preserves_intermediate_layer_data() {
+        let dir = test_dir("qcow2-multilayer");
+        let base_raw = dir.join("base.raw");
+        let mid_qcow2 = dir.join("mid.qcow2");
+        let top_qcow2 = dir.join("top.qcow2");
+        let out_dir = dir.join("blobs");
+        let merged_raw = dir.join("merged.raw");
+
+        let csz = DELTA_QCOW2_CLUSTER_SIZE;
+        let vsize = 3 * csz;
+        {
+            let mut bf = File::create(&base_raw).unwrap();
+            bf.write_all(&vec![0x11u8; csz as usize]).unwrap();
+            bf.write_all(&vec![0x22u8; csz as usize]).unwrap();
+            bf.write_all(&vec![0x33u8; csz as usize]).unwrap();
+            bf.sync_all().unwrap();
+        }
+        // mid modifies cluster 0 to 0xAA; top modifies cluster 1 to 0xBB; cluster 2 stays 0x33.
+        write_minimal_qcow2_with_cluster(&mid_qcow2, Some(&base_raw), vsize, 0, 0xAA);
+        write_minimal_qcow2_with_cluster(&top_qcow2, Some(&mid_qcow2), vsize, 1, 0xBB);
+
+        let packed = pack_delta_qcow2_zstd(&base_raw, &top_qcow2, &out_dir, 1, &PackOptions::default())
+            .unwrap()
+            .expect("expected non-empty delta");
+        assert_eq!(packed.data_clusters, 2, "must capture both mid and top clusters");
+
+        apply_qcow2_delta_to_raw(&base_raw, &packed.blob_path, &merged_raw, false).unwrap();
+        let merged = fs::read(&merged_raw).unwrap();
+        assert!(merged[0..csz as usize].iter().all(|&b| b == 0xAA));
+        assert!(merged[csz as usize..(2 * csz) as usize].iter().all(|&b| b == 0xBB));
+        assert!(merged[(2 * csz) as usize..(3 * csz) as usize].iter().all(|&b| b == 0x33));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qcow2_delta_rejects_backing_cycle_huge_l1_and_zstd_bomb() {
+        let dir = test_dir("qcow2-delta-sec");
+
+        // 1. Backing cycle a.qcow2 -> b.qcow2 -> a.qcow2 must be rejected.
+        let a = dir.join("a.qcow2");
+        let b = dir.join("b.qcow2");
+        write_minimal_qcow2_with_cluster(&a, Some(&b), DELTA_QCOW2_CLUSTER_SIZE, 0, 0x11);
+        write_minimal_qcow2_with_cluster(&b, Some(&a), DELTA_QCOW2_CLUSTER_SIZE, 0, 0x22);
+        let cycle_err = Qcow2Reader::open_with_backing(&a, None);
+        assert!(cycle_err.is_err(), "backing cycle must be rejected");
+
+        // 2. Huge l1_size header must be rejected without allocating.
+        let bad_l1 = dir.join("huge-l1.qcow2");
+        let mut hdr = vec![0u8; 4096];
+        hdr[0..4].copy_from_slice(QCOW2_MAGIC);
+        hdr[4..8].copy_from_slice(&QCOW2_VERSION_3.to_be_bytes());
+        hdr[20..24].copy_from_slice(&16u32.to_be_bytes());
+        hdr[24..32].copy_from_slice(&(1024 * 1024u64).to_be_bytes());
+        hdr[36..40].copy_from_slice(&u32::MAX.to_be_bytes());
+        hdr[40..48].copy_from_slice(&512u64.to_be_bytes());
+        hdr[100..104].copy_from_slice(&QCOW2_HEADER_LEN_V3.to_be_bytes());
+        fs::write(&bad_l1, &hdr).unwrap();
+        assert!(Qcow2Reader::open_ignore_backing(&bad_l1).is_err());
+
+        // 3. zstd bomb exceeding max_uncompressed_bytes must be rejected cleanly.
+        let base_raw = dir.join("base.raw");
+        fs::write(&base_raw, vec![0u8; 64 * 1024]).unwrap();
+        let bomb_zst = dir.join("bomb.qcow2.zst");
+        {
+            let f = File::create(&bomb_zst).unwrap();
+            let mut enc = zstd::stream::write::Encoder::new(f, 3).unwrap();
+            enc.write_all(&vec![0u8; 512 * 1024]).unwrap();
+            enc.finish().unwrap();
+        }
+        let out_raw = dir.join("out.raw");
+        let err = apply_qcow2_delta_to_raw_with_limit(&base_raw, &bomb_zst, &out_raw, false, 64 * 1024);
+        assert!(err.is_err(), "zstd bomb must exceed 64 KiB cap");
+        assert!(!out_raw.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

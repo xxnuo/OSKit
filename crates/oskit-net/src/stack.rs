@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -23,27 +24,38 @@ use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tracing::{debug, trace, warn};
 
 use crate::dhcp::{extract_dhcp_from_frame, handle_dhcp_payload, DhcpLease};
-use crate::dns::DnsResolver;
+use crate::dns::{truncate_dns_udp_reply, DnsResolver};
 use crate::nat::{NatDecision, NatPolicy, TcpDnatTable, TcpFlowKey, UdpFlowKey, UdpNatEngine};
 use crate::port_forward::{InboundTcpCmd, InboundUdpCmd};
 use crate::wire::{
     build_arp_reply, build_icmp_echo_reply, build_tcp_rst_ack, build_udp_frame,
     configure_fast_tcp, eth_src_mac, eth_type_and_offset, recompute_ipv4_l4_checksums,
     ETHERNET_HEADER_LEN, ETH_P_ARP, ETH_P_IPV4, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
+    MAX_FRAME_LEN, MIN_FRAME_LEN,
 };
 
-/// Default per-direction TCP socket buffer size (4 MiB -> RFC 7323 window scaling).
-pub const DEFAULT_TCP_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+/// Default per-direction TCP socket buffer size (512 KiB -> 1 MiB per relay, supporting full MTU 9000 throughput).
+pub const DEFAULT_TCP_BUFFER_SIZE: usize = 512 * 1024;
+/// Default maximum number of concurrent TCP relays per virtual network gateway.
+pub const MAX_CONCURRENT_TCP_RELAYS: usize = 512;
 /// Maximum number of buffered chunks in each direction between `smoltcp` and a host stream.
 const RELAY_CHANNEL_CAP: usize = 64;
 /// Chunk size read from host TCP streams.
 const RELAY_READ_CHUNK: usize = 64 * 1024;
 /// TCP socket idle/retransmission timeout inside `smoltcp`.
 const TCP_TIMEOUT_SECS: u64 = 30;
+/// TCP keepalive probe interval inside `smoltcp` to reclaim silently dead connections.
+const TCP_KEEPALIVE_SECS: u64 = 15;
+/// Timeout for outbound host TCP `connect()` calls.
+const OUTBOUND_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Background reap cadence for idle UDP NAT flows and inbound UDP mappings.
+const UDP_REAP_INTERVAL: Duration = Duration::from_secs(15);
+/// Maximum concurrent in-flight UDP DNS handler tasks spawned by the gateway.
+const MAX_CONCURRENT_UDP_DNS_TASKS: usize = 256;
 /// Maximum sleep when `smoltcp` timers are active.
 const MAX_ACTIVE_POLL_MS: u64 = 25;
 
@@ -177,14 +189,22 @@ enum HostMsg {
     Abort,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingGuestCtrl {
+    Eof,
+    Abort,
+}
+
 struct TcpRelay {
     handle: SocketHandle,
     dnat_port: Option<u16>,
     inbound_port: Option<u16>,
     to_host_tx: mpsc::Sender<GuestMsg>,
     from_host_rx: mpsc::Receiver<HostMsg>,
+    force_abort: Arc<AtomicBool>,
     pending_to_smol: Bytes,
     pending_offset: usize,
+    pending_guest_ctrl: Option<PendingGuestCtrl>,
     to_host_closed: bool,
     from_host_eof: bool,
     host_abort: bool,
@@ -224,6 +244,7 @@ struct GatewayRunner {
     network_id: String,
     policy: NatPolicy,
     gw_mac: [u8; 6],
+    mtu: u16,
     tcp_buffer_size: usize,
     dns_resolver: DnsResolver,
     directory: Arc<NetworkDirectory>,
@@ -232,9 +253,12 @@ struct GatewayRunner {
     frame_in_rx: mpsc::Receiver<Bytes>,
     inbound_tcp_rx: mpsc::Receiver<InboundTcpCmd>,
     inbound_udp_rx: mpsc::Receiver<InboundUdpCmd>,
+    inbound_tcp_closed: bool,
+    inbound_udp_closed: bool,
     shutdown_rx: watch::Receiver<bool>,
 
     start_time: Instant,
+    last_udp_reap: Instant,
     device: VirtualGatewayDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -244,6 +268,7 @@ struct GatewayRunner {
     relays: Vec<TcpRelay>,
     relay_notify: Arc<Notify>,
     udp_nat: UdpNatEngine,
+    dns_udp_sem: Arc<Semaphore>,
 }
 
 impl GatewayRunner {
@@ -273,6 +298,7 @@ impl GatewayRunner {
             network_id: cfg.network_id,
             policy: cfg.policy,
             gw_mac: cfg.gateway_mac,
+            mtu: cfg.mtu,
             tcp_buffer_size: cfg.tcp_buffer_size.max(64 * 1024),
             dns_resolver: cfg.dns_resolver,
             directory: cfg.directory,
@@ -280,8 +306,11 @@ impl GatewayRunner {
             frame_in_rx,
             inbound_tcp_rx,
             inbound_udp_rx,
+            inbound_tcp_closed: false,
+            inbound_udp_closed: false,
             shutdown_rx,
             start_time,
+            last_udp_reap: start_time,
             device,
             iface,
             sockets: SocketSet::new(Vec::with_capacity(64)),
@@ -290,12 +319,30 @@ impl GatewayRunner {
             relays: Vec::new(),
             relay_notify: Arc::new(Notify::new()),
             udp_nat: UdpNatEngine::new(),
+            dns_udp_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_DNS_TASKS)),
         }
     }
 
     #[inline]
     fn now(&self) -> SmolInstant {
         SmolInstant::from_micros(self.start_time.elapsed().as_micros() as i64)
+    }
+
+    /// Emits a frame from the gateway stack back to the L2 switch using non-blocking
+    /// `try_send` so a slow VM cannot cause a bounded-channel circular deadlock.
+    fn emit_to_switch(&self, frame: Vec<u8>) {
+        if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame.len()) {
+            warn!(
+                network_id = %self.network_id,
+                len = frame.len(),
+                max = MAX_FRAME_LEN,
+                "dropping invalid-length gateway frame"
+            );
+            return;
+        }
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.switch_out_tx.try_send(Bytes::from(frame)) {
+            trace!(network_id = %self.network_id, "switch_out_tx full; dropping gateway frame");
+        }
     }
 
     async fn run(&mut self) {
@@ -308,28 +355,49 @@ impl GatewayRunner {
             while let Ok(frame) = self.frame_in_rx.try_recv() {
                 self.handle_inbound_frame(&frame).await;
             }
-            while let Ok(cmd) = self.inbound_tcp_rx.try_recv() {
-                self.handle_inbound_tcp(cmd);
+            while !self.inbound_tcp_closed {
+                match self.inbound_tcp_rx.try_recv() {
+                    Ok(cmd) => self.handle_inbound_tcp(cmd),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        self.inbound_tcp_closed = true;
+                    }
+                }
             }
-            while let Ok(cmd) = self.inbound_udp_rx.try_recv() {
-                self.handle_inbound_udp(cmd).await;
+            while !self.inbound_udp_closed {
+                match self.inbound_udp_rx.try_recv() {
+                    Ok(cmd) => self.handle_inbound_udp(cmd).await,
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        self.inbound_udp_closed = true;
+                    }
+                }
             }
 
-            self.poll_stack().await;
+            if self.last_udp_reap.elapsed() >= UDP_REAP_INTERVAL {
+                self.udp_nat.reap();
+                self.last_udp_reap = Instant::now();
+            }
 
-            // Compute next wake timeout from smoltcp timers.
-            let sleep_dur = match self.iface.poll_delay(self.now(), &self.sockets) {
+            self.poll_stack();
+
+            // Compute next wake timeout from smoltcp timers and UDP NAT reap schedule.
+            let mut sleep_dur = match self.iface.poll_delay(self.now(), &self.sockets) {
                 Some(d) => {
                     let ms = d.total_micros().div_ceil(1000).clamp(1, MAX_ACTIVE_POLL_MS);
                     Duration::from_millis(ms)
                 }
                 None => Duration::from_secs(3600),
             };
+            if self.udp_nat.has_active_entries() {
+                let until_reap = UDP_REAP_INTERVAL.saturating_sub(self.last_udp_reap.elapsed());
+                sleep_dur = sleep_dur.min(until_reap.max(Duration::from_millis(50)));
+            }
 
             tokio::select! {
                 biased;
-                _ = self.shutdown_rx.changed() => {
-                    if *self.shutdown_rx.borrow() {
+                res = self.shutdown_rx.changed() => {
+                    if res.is_err() || *self.shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -340,14 +408,16 @@ impl GatewayRunner {
                         None => break,
                     }
                 }
-                maybe_tcp = self.inbound_tcp_rx.recv() => {
-                    if let Some(cmd) = maybe_tcp {
-                        self.handle_inbound_tcp(cmd);
+                maybe_tcp = self.inbound_tcp_rx.recv(), if !self.inbound_tcp_closed => {
+                    match maybe_tcp {
+                        Some(cmd) => self.handle_inbound_tcp(cmd),
+                        None => self.inbound_tcp_closed = true,
                     }
                 }
-                maybe_udp = self.inbound_udp_rx.recv() => {
-                    if let Some(cmd) = maybe_udp {
-                        self.handle_inbound_udp(cmd).await;
+                maybe_udp = self.inbound_udp_rx.recv(), if !self.inbound_udp_closed => {
+                    match maybe_udp {
+                        Some(cmd) => self.handle_inbound_udp(cmd).await,
+                        None => self.inbound_udp_closed = true,
                     }
                 }
                 _ = tokio::time::sleep(sleep_dur) => {}
@@ -356,19 +426,19 @@ impl GatewayRunner {
         debug!(network_id = %self.network_id, "gateway stack exited cleanly");
     }
 
-    async fn poll_stack(&mut self) {
+    fn poll_stack(&mut self) {
         for _ in 0..4 {
             self.iface.poll(self.now(), &mut self.device, &mut self.sockets);
             self.pump_relays();
             self.iface.poll(self.now(), &mut self.device, &mut self.sockets);
-            let answered_arp = self.flush_tx().await;
+            let answered_arp = self.flush_tx();
             if !answered_arp {
                 break;
             }
         }
     }
 
-    async fn flush_tx(&mut self) -> bool {
+    fn flush_tx(&mut self) -> bool {
         let mut answered_arp = false;
         while let Some(mut frame) = self.device.tx_queue.pop_front() {
             // Fast-path: answer smoltcp's own ARP requests from the switch directory to avoid RTT.
@@ -377,7 +447,7 @@ impl GatewayRunner {
                 continue;
             }
             self.apply_snat(&mut frame);
-            let _ = self.switch_out_tx.send(Bytes::from(frame)).await;
+            self.emit_to_switch(frame);
         }
         answered_arp
     }
@@ -467,7 +537,7 @@ impl GatewayRunner {
         let target_ip = Ipv4Addr::new(arp[24], arp[25], arp[26], arp[27]);
         if self.policy.is_gateway_or_host_alias(target_ip) {
             let reply = build_arp_reply(sender_mac, self.gw_mac, target_ip.octets(), sender_ip);
-            let _ = self.switch_out_tx.send(Bytes::from(reply)).await;
+            self.emit_to_switch(reply);
         }
     }
 
@@ -478,6 +548,11 @@ impl GatewayRunner {
         let ihl = ((frame[l3] & 0x0f) as usize) * 4;
         let total_len = u16::from_be_bytes([frame[l3 + 2], frame[l3 + 3]]) as usize;
         if ihl < 20 || total_len < ihl || l3 + total_len > frame.len() {
+            return;
+        }
+        // Ignore fragmented IPv4 packets (MF flag or non-zero fragment offset).
+        let flags_frag = u16::from_be_bytes([frame[l3 + 6], frame[l3 + 7]]);
+        if (flags_frag & 0x3fff) != 0 {
             return;
         }
         let proto = frame[l3 + 9];
@@ -512,7 +587,7 @@ impl GatewayRunner {
                         src_ip.octets(),
                         l4,
                     ) {
-                        let _ = self.switch_out_tx.send(Bytes::from(reply)).await;
+                        self.emit_to_switch(reply);
                     }
                 }
             }
@@ -541,7 +616,7 @@ impl GatewayRunner {
                 if let Some(reply) =
                     handle_dhcp_payload(dhcp_payload, req_mac, self.gw_mac, &lease)
                 {
-                    let _ = self.switch_out_tx.send(Bytes::from(reply)).await;
+                    self.emit_to_switch(reply);
                 }
             }
             return;
@@ -569,18 +644,27 @@ impl GatewayRunner {
         // 3. Apply NAT policy.
         match self.policy.decide(dst_ip, dst_port) {
             NatDecision::LocalDns => {
+                let Ok(permit) = self.dns_udp_sem.clone().try_acquire_owned() else {
+                    trace!(%src_ip, "UDP DNS concurrency cap reached; dropping query");
+                    return;
+                };
                 let resolver = self.dns_resolver.clone();
                 let net_id = self.network_id.clone();
                 let host_alias = self.policy.host_alias_ip;
                 let allow_external = !self.policy.internal;
                 let out_tx = self.switch_out_tx.clone();
                 let gw_mac = self.gw_mac;
+                let max_dns_udp_len = (self.mtu as usize)
+                    .saturating_sub(20 + 8)
+                    .clamp(512, MAX_FRAME_LEN - ETHERNET_HEADER_LEN - 20 - 8);
                 let query = payload.to_vec();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Some(answer) = resolver
                         .resolve_query(&query, &net_id, host_alias, allow_external)
                         .await
                     {
+                        let safe_answer = truncate_dns_udp_reply(&answer, max_dns_udp_len);
                         let frame = build_udp_frame(
                             guest_mac,
                             gw_mac,
@@ -588,9 +672,11 @@ impl GatewayRunner {
                             dst_port,
                             src_ip.octets(),
                             src_port,
-                            &answer,
+                            &safe_answer,
                         );
-                        let _ = out_tx.send(Bytes::from(frame)).await;
+                        if (MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame.len()) {
+                            let _ = out_tx.try_send(Bytes::from(frame));
+                        }
                     }
                 });
             }
@@ -668,7 +754,7 @@ impl GatewayRunner {
 
         let decision = self.policy.decide(dst_ip, dst_port);
         if decision == NatDecision::Drop {
-            trace!(%src_ip, %dst_ip, dst_port, "rejected outbound TCP on --internal network");
+            trace!(%src_ip, %dst_ip, dst_port, "rejected outbound TCP on --internal/isolated policy");
             let rst = build_tcp_rst_ack(
                 guest_mac,
                 self.gw_mac,
@@ -679,7 +765,30 @@ impl GatewayRunner {
                 0,
                 seq.wrapping_add(1),
             );
-            let _ = self.switch_out_tx.send(Bytes::from(rst)).await;
+            self.emit_to_switch(rst);
+            return;
+        }
+
+        if self.relays.len() >= MAX_CONCURRENT_TCP_RELAYS {
+            warn!(
+                network_id = %self.network_id,
+                limit = MAX_CONCURRENT_TCP_RELAYS,
+                %src_ip,
+                %dst_ip,
+                dst_port,
+                "active TCP relay concurrency limit reached; rejecting outbound SYN"
+            );
+            let rst = build_tcp_rst_ack(
+                guest_mac,
+                self.gw_mac,
+                dst_ip.octets(),
+                dst_port,
+                src_ip.octets(),
+                src_port,
+                0,
+                seq.wrapping_add(1),
+            );
+            self.emit_to_switch(rst);
             return;
         }
 
@@ -699,6 +808,8 @@ impl GatewayRunner {
         let (to_host_tx, to_host_rx) = mpsc::channel::<GuestMsg>(RELAY_CHANNEL_CAP);
         let (from_host_tx, from_host_rx) = mpsc::channel::<HostMsg>(RELAY_CHANNEL_CAP);
         let notify = Arc::clone(&self.relay_notify);
+        let force_abort = Arc::new(AtomicBool::new(false));
+        let force_abort_task = Arc::clone(&force_abort);
 
         match decision {
             NatDecision::LocalDns => {
@@ -714,20 +825,48 @@ impl GatewayRunner {
                         host_alias,
                         allow_external,
                     ));
-                    relay_async_stream(a, to_host_rx, from_host_tx, notify).await;
+                    relay_async_stream(
+                        a,
+                        to_host_rx,
+                        from_host_tx,
+                        notify,
+                        None,
+                        force_abort_task,
+                    )
+                    .await;
                     dns_task.abort();
                 });
             }
             NatDecision::LoopbackProxy(target) | NatDecision::Direct(target) => {
                 tokio::spawn(async move {
-                    match TcpStream::connect(target).await {
-                        Ok(stream) => {
+                    match tokio::time::timeout(
+                        OUTBOUND_TCP_CONNECT_TIMEOUT,
+                        TcpStream::connect(target),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => {
                             let _ = configure_fast_tcp(&stream);
-                            relay_async_stream(stream, to_host_rx, from_host_tx, notify).await;
+                            relay_async_stream(
+                                stream,
+                                to_host_rx,
+                                from_host_tx,
+                                notify,
+                                None,
+                                force_abort_task,
+                            )
+                            .await;
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             trace!(error = %e, %target, "outbound NAT TCP connect failed");
-                            let _ = from_host_tx.send(HostMsg::Abort).await;
+                            force_abort_task.store(true, Ordering::Release);
+                            let _ = from_host_tx.try_send(HostMsg::Abort);
+                            notify.notify_one();
+                        }
+                        Err(_) => {
+                            trace!(%target, "outbound NAT TCP connect timed out");
+                            force_abort_task.store(true, Ordering::Release);
+                            let _ = from_host_tx.try_send(HostMsg::Abort);
                             notify.notify_one();
                         }
                     }
@@ -742,8 +881,10 @@ impl GatewayRunner {
             inbound_port: None,
             to_host_tx,
             from_host_rx,
+            force_abort,
             pending_to_smol: Bytes::new(),
             pending_offset: 0,
+            pending_guest_ctrl: None,
             to_host_closed: false,
             from_host_eof: false,
             host_abort: false,
@@ -757,6 +898,16 @@ impl GatewayRunner {
     }
 
     fn handle_inbound_tcp(&mut self, cmd: InboundTcpCmd) {
+        if self.relays.len() >= MAX_CONCURRENT_TCP_RELAYS {
+            warn!(
+                network_id = %self.network_id,
+                limit = MAX_CONCURRENT_TCP_RELAYS,
+                guest_ip = %cmd.guest_ip,
+                guest_port = cmd.guest_port,
+                "active TCP relay concurrency limit reached; dropping inbound connection"
+            );
+            return;
+        }
         let Some(local_port) = self.dnat.alloc_inbound_port(&self.inbound_ports) else {
             warn!("inbound TCP ephemeral port pool exhausted");
             return;
@@ -777,8 +928,19 @@ impl GatewayRunner {
         let (to_host_tx, to_host_rx) = mpsc::channel::<GuestMsg>(RELAY_CHANNEL_CAP);
         let (from_host_tx, from_host_rx) = mpsc::channel::<HostMsg>(RELAY_CHANNEL_CAP);
         let notify = Arc::clone(&self.relay_notify);
+        let force_abort = Arc::new(AtomicBool::new(false));
+        let force_abort_task = Arc::clone(&force_abort);
+        let cancel_rx = cmd.cancel_rx;
         tokio::spawn(async move {
-            relay_async_stream(cmd.stream, to_host_rx, from_host_tx, notify).await;
+            relay_async_stream(
+                cmd.stream,
+                to_host_rx,
+                from_host_tx,
+                notify,
+                cancel_rx,
+                force_abort_task,
+            )
+            .await;
         });
 
         self.relays.push(TcpRelay {
@@ -787,8 +949,10 @@ impl GatewayRunner {
             inbound_port: Some(local_port),
             to_host_tx,
             from_host_rx,
+            force_abort,
             pending_to_smol: Bytes::new(),
             pending_offset: 0,
+            pending_guest_ctrl: None,
             to_host_closed: false,
             from_host_eof: false,
             host_abort: false,
@@ -796,6 +960,16 @@ impl GatewayRunner {
     }
 
     async fn handle_inbound_udp(&mut self, cmd: InboundUdpCmd) {
+        let max_udp_payload = MAX_FRAME_LEN - ETHERNET_HEADER_LEN - 20 - 8;
+        if cmd.payload.len() > max_udp_payload {
+            warn!(
+                network_id = %self.network_id,
+                len = cmd.payload.len(),
+                max = max_udp_payload,
+                "dropping oversized inbound UDP datagram"
+            );
+            return;
+        }
         let Some(vport) = self.udp_nat.register_inbound_datagram(
             cmd.guest_ip,
             cmd.guest_port,
@@ -816,7 +990,7 @@ impl GatewayRunner {
             cmd.guest_port,
             &cmd.payload,
         );
-        let _ = self.switch_out_tx.send(Bytes::from(frame)).await;
+        self.emit_to_switch(frame);
     }
 
     fn new_tcp_socket(&self) -> tcp::Socket<'static> {
@@ -826,6 +1000,7 @@ impl GatewayRunner {
         sock.set_nagle_enabled(false);
         sock.set_ack_delay(None);
         sock.set_congestion_control(tcp::CongestionControl::Cubic);
+        sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_KEEPALIVE_SECS)));
         sock.set_timeout(Some(SmolDuration::from_secs(TCP_TIMEOUT_SECS)));
         sock
     }
@@ -837,6 +1012,26 @@ impl GatewayRunner {
             {
                 let relay = &mut self.relays[i];
                 let sock = self.sockets.get_mut::<tcp::Socket>(relay.handle);
+
+                // Immediate abort check (bypasses full data queues on port-forward removal / cancel).
+                if relay.force_abort.load(Ordering::Acquire) {
+                    relay.host_abort = true;
+                }
+
+                // Flush any previously deferred Eof/Abort control signal first.
+                if let Some(ctrl) = relay.pending_guest_ctrl {
+                    let msg = match ctrl {
+                        PendingGuestCtrl::Eof => GuestMsg::Eof,
+                        PendingGuestCtrl::Abort => GuestMsg::Abort,
+                    };
+                    match relay.to_host_tx.try_send(msg) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                            relay.pending_guest_ctrl = None;
+                            relay.to_host_closed = true;
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                    }
+                }
 
                 // Drain messages coming from the host stream.
                 while !relay.host_abort && relay.pending_offset >= relay.pending_to_smol.len() && !relay.from_host_eof {
@@ -857,9 +1052,16 @@ impl GatewayRunner {
 
                 if relay.host_abort {
                     sock.abort();
-                    if !relay.to_host_closed {
-                        let _ = relay.to_host_tx.try_send(GuestMsg::Abort);
-                        relay.to_host_closed = true;
+                    if !relay.to_host_closed && relay.pending_guest_ctrl != Some(PendingGuestCtrl::Abort) {
+                        match relay.to_host_tx.try_send(GuestMsg::Abort) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                                relay.pending_guest_ctrl = None;
+                                relay.to_host_closed = true;
+                            }
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                relay.pending_guest_ctrl = Some(PendingGuestCtrl::Abort);
+                            }
+                        }
                     }
                 } else {
                     // Push pending host bytes into smoltcp.
@@ -905,7 +1107,12 @@ impl GatewayRunner {
                     }
 
                     // Pull guest bytes from smoltcp into host channel with bounded backpressure.
-                    while sock.can_recv() && !relay.to_host_closed && relay.to_host_tx.capacity() > 0 {
+                    // Always reserve 1 slot (`capacity() > 1`) so trailing Eof/Abort never gets dropped.
+                    while sock.can_recv()
+                        && !relay.to_host_closed
+                        && relay.pending_guest_ctrl.is_none()
+                        && relay.to_host_tx.capacity() > 1
+                    {
                         let mut out = None;
                         match sock.recv(|buf| {
                             let n = buf.len().min(RELAY_READ_CHUNK);
@@ -916,10 +1123,19 @@ impl GatewayRunner {
                         }) {
                             Ok(()) => {
                                 if let Some(chunk) = out {
-                                    if relay.to_host_tx.try_send(GuestMsg::Data(chunk)).is_err() {
-                                        relay.to_host_closed = true;
-                                        sock.abort();
-                                        break;
+                                    match relay.to_host_tx.try_send(GuestMsg::Data(chunk)) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            relay.to_host_closed = true;
+                                            sock.abort();
+                                            break;
+                                        }
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            // Should not happen with capacity() > 1, but abort safely if ever hit.
+                                            relay.host_abort = true;
+                                            sock.abort();
+                                            break;
+                                        }
                                     }
                                 } else {
                                     break;
@@ -929,8 +1145,9 @@ impl GatewayRunner {
                         }
                     }
 
-                    // Guest sent FIN and we drained all bytes -> propagate EOF to host.
+                    // Guest sent FIN and we drained all bytes -> propagate EOF to host reliably.
                     if !relay.to_host_closed
+                        && relay.pending_guest_ctrl.is_none()
                         && !sock.can_recv()
                         && !sock.may_recv()
                         && !matches!(
@@ -938,12 +1155,21 @@ impl GatewayRunner {
                             tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived
                         )
                     {
-                        let _ = relay.to_host_tx.try_send(GuestMsg::Eof);
-                        relay.to_host_closed = true;
+                        match relay.to_host_tx.try_send(GuestMsg::Eof) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                                relay.to_host_closed = true;
+                            }
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                relay.pending_guest_ctrl = Some(PendingGuestCtrl::Eof);
+                            }
+                        }
                     }
                 }
 
-                if sock.state() == tcp::State::Closed {
+                // Keep relay alive until any pending GuestMsg::Eof has been delivered (unless aborted).
+                let eof_still_pending =
+                    relay.pending_guest_ctrl == Some(PendingGuestCtrl::Eof) && !relay.host_abort;
+                if sock.state() == tcp::State::Closed && !eof_still_pending {
                     remove = true;
                 }
             }
@@ -964,63 +1190,264 @@ impl GatewayRunner {
     }
 }
 
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn relay_async_stream<S>(
     stream: S,
     mut to_host_rx: mpsc::Receiver<GuestMsg>,
     from_host_tx: mpsc::Sender<HostMsg>,
     notify: Arc<Notify>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    force_abort: Arc<AtomicBool>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut rd, mut wr) = tokio::io::split(stream);
+    let read_done_flag = Arc::new(AtomicBool::new(false));
+    let read_done_notify = Arc::new(Notify::new());
+
     let notify_r = Arc::clone(&notify);
+    let read_done_flag_r = Arc::clone(&read_done_flag);
+    let read_done_notify_r = Arc::clone(&read_done_notify);
+    let from_host_tx_r = from_host_tx.clone();
     let read_task = tokio::spawn(async move {
         let mut buf = vec![0u8; RELAY_READ_CHUNK];
         loop {
             match rd.read(&mut buf).await {
                 Ok(0) => {
-                    let _ = from_host_tx.send(HostMsg::Eof).await;
+                    let _ = from_host_tx_r.send(HostMsg::Eof).await;
                     notify_r.notify_one();
                     break;
                 }
                 Ok(n) => {
                     let chunk = Bytes::copy_from_slice(&buf[..n]);
-                    if from_host_tx.send(HostMsg::Data(chunk)).await.is_err() {
+                    if from_host_tx_r.send(HostMsg::Data(chunk)).await.is_err() {
                         break;
                     }
                     notify_r.notify_one();
                 }
                 Err(_) => {
-                    let _ = from_host_tx.send(HostMsg::Abort).await;
+                    let _ = from_host_tx_r.send(HostMsg::Abort).await;
                     notify_r.notify_one();
                     break;
                 }
             }
         }
+        read_done_flag_r.store(true, Ordering::Release);
+        read_done_notify_r.notify_one();
     });
 
     let read_abort = read_task.abort_handle();
+    let read_abort_w = read_abort.clone();
+    let notify_w = Arc::clone(&notify);
+    let read_done_flag_w = Arc::clone(&read_done_flag);
+    let read_done_notify_w = Arc::clone(&read_done_notify);
     let write_task = tokio::spawn(async move {
-        while let Some(msg) = to_host_rx.recv().await {
-            notify.notify_one();
-            match msg {
-                GuestMsg::Data(chunk) => {
-                    if wr.write_all(&chunk).await.is_err() {
-                        read_abort.abort();
-                        break;
-                    }
-                }
-                GuestMsg::Eof => {
-                    let _ = wr.shutdown().await;
+        let mut wr_shut_down = false;
+        loop {
+            if wr_shut_down {
+                if read_done_flag_w.load(Ordering::Acquire) {
                     break;
                 }
-                GuestMsg::Abort => {
-                    read_abort.abort();
+                tokio::select! {
+                    _ = read_done_notify_w.notified() => {
+                        if read_done_flag_w.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    maybe_msg = to_host_rx.recv() => {
+                        notify_w.notify_one();
+                        match maybe_msg {
+                            Some(GuestMsg::Abort) | None => {
+                                read_abort_w.abort();
+                                break;
+                            }
+                            Some(GuestMsg::Data(_) | GuestMsg::Eof) => {}
+                        }
+                    }
+                }
+                continue;
+            }
+
+            match to_host_rx.recv().await {
+                Some(msg) => {
+                    notify_w.notify_one();
+                    match msg {
+                        GuestMsg::Data(chunk) => {
+                            if wr.write_all(&chunk).await.is_err() {
+                                read_abort_w.abort();
+                                break;
+                            }
+                        }
+                        GuestMsg::Eof => {
+                            let _ = wr.shutdown().await;
+                            wr_shut_down = true;
+                        }
+                        GuestMsg::Abort => {
+                            read_abort_w.abort();
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    // Gateway dropped the relay (timeout/abort/shutdown): always abort read_task to prevent leaks.
+                    read_abort_w.abort();
                     break;
                 }
             }
         }
+        // Final safeguard: never leave read_task dangling after write_task exits.
+        if !read_done_flag_w.load(Ordering::Acquire) {
+            read_abort_w.abort();
+        }
     });
 
-    let _ = tokio::join!(read_task, write_task);
+    let write_abort = write_task.abort_handle();
+
+    if let Some(mut crx) = cancel_rx {
+        tokio::select! {
+            _ = async {
+                let _ = tokio::join!(read_task, write_task);
+            } => {}
+            _ = wait_for_cancel(&mut crx) => {
+                read_abort.abort();
+                write_abort.abort();
+                force_abort.store(true, Ordering::Release);
+                let _ = from_host_tx.try_send(HostMsg::Abort);
+                notify.notify_one();
+            }
+        }
+    } else {
+        let _ = tokio::join!(read_task, write_task);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::DnsRegistry;
+
+    #[test]
+    fn default_tcp_buffer_size_is_512kib() {
+        assert_eq!(DEFAULT_TCP_BUFFER_SIZE, 512 * 1024);
+        assert_eq!(MAX_CONCURRENT_TCP_RELAYS, 512);
+    }
+
+    #[tokio::test]
+    async fn gateway_exits_when_shutdown_sender_dropped_without_sending_true() {
+        let subnet = crate::ipam::Ipv4Subnet::default_bridge();
+        let policy = NatPolicy {
+            subnet,
+            gateway_ip: crate::ipam::DEFAULT_BRIDGE_GATEWAY,
+            host_alias_ip: crate::ipam::DEFAULT_BRIDGE_HOST_ALIAS,
+            internal: false,
+        };
+        let (switch_out_tx, _switch_out_rx) = mpsc::channel::<Bytes>(16);
+        let cfg = GatewayConfig {
+            network_id: "net-watch-test".to_string(),
+            policy,
+            gateway_mac: crate::wire::GATEWAY_MAC,
+            mtu: crate::wire::DEFAULT_MTU,
+            tcp_buffer_size: DEFAULT_TCP_BUFFER_SIZE,
+            dns_resolver: DnsResolver::new(DnsRegistry::new(), policy.gateway_ip, None),
+            directory: Arc::new(NetworkDirectory::new()),
+        };
+
+        let (frame_in_tx, frame_in_rx) = mpsc::channel::<Bytes>(16);
+        let (inbound_tcp_tx, inbound_tcp_rx) = mpsc::channel::<InboundTcpCmd>(16);
+        let (inbound_udp_tx, inbound_udp_rx) = mpsc::channel::<InboundUdpCmd>(16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let task = tokio::spawn(async move {
+            let mut runner = GatewayRunner::new(
+                cfg,
+                switch_out_tx,
+                frame_in_rx,
+                inbound_tcp_rx,
+                inbound_udp_rx,
+                shutdown_rx,
+            );
+            runner.run().await;
+        });
+
+        // Keep frame/tcp/udp senders alive, drop ONLY shutdown_tx without sending `true`.
+        drop(shutdown_tx);
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("GatewayRunner must exit cleanly when shutdown_tx is dropped")
+            .unwrap();
+        drop((frame_in_tx, inbound_tcp_tx, inbound_udp_tx));
+    }
+
+    #[tokio::test]
+    async fn relay_aborts_read_task_when_to_host_tx_dropped() {
+        // Peer side stays open and never writes (simulates silent/stalled remote host).
+        let (a, _b) = tokio::io::duplex(4096);
+        let (to_host_tx, to_host_rx) = mpsc::channel::<GuestMsg>(4);
+        let (from_host_tx, _from_host_rx) = mpsc::channel::<HostMsg>(4);
+        let notify = Arc::new(Notify::new());
+        let force_abort = Arc::new(AtomicBool::new(false));
+
+        let relay_task = tokio::spawn(relay_async_stream(
+            a,
+            to_host_rx,
+            from_host_tx,
+            notify,
+            None,
+            force_abort,
+        ));
+
+        // Dropping to_host_tx simulates gateway removing a timed-out/closed TcpRelay.
+        drop(to_host_tx);
+        tokio::time::timeout(Duration::from_millis(500), relay_task)
+            .await
+            .expect("relay_async_stream must abort read_task and exit when to_host_tx drops")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_delivers_eof_and_exits_cleanly_on_cancel_rx() {
+        let (a, mut b) = tokio::io::duplex(4096);
+        let (to_host_tx, to_host_rx) = mpsc::channel::<GuestMsg>(4);
+        let (from_host_tx, _from_host_rx) = mpsc::channel::<HostMsg>(4);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let notify = Arc::new(Notify::new());
+        let force_abort = Arc::new(AtomicBool::new(false));
+
+        let relay_task = tokio::spawn(relay_async_stream(
+            a,
+            to_host_rx,
+            from_host_tx,
+            notify,
+            Some(cancel_rx),
+            Arc::clone(&force_abort),
+        ));
+
+        to_host_tx.send(GuestMsg::Data(Bytes::from_static(b"hello"))).await.unwrap();
+        to_host_tx.send(GuestMsg::Eof).await.unwrap();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_millis(500), b.read_to_end(&mut received))
+            .await
+            .expect("host side should receive EOF after GuestMsg::Eof")
+            .unwrap();
+        assert_eq!(received, b"hello");
+
+        // Trigger cancel_rx -> relay exits promptly and sets force_abort.
+        cancel_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_millis(500), relay_task)
+            .await
+            .expect("relay_async_stream must exit immediately on cancel_rx")
+            .unwrap();
+        assert!(force_abort.load(Ordering::Acquire));
+    }
 }

@@ -32,13 +32,13 @@ pub use l3_bind::{
     BATCH_MAX_ITEMS, BatchCreateWriteCloseResp, BatchCreateWriteItem, BatchItemStatus,
     BatchReleaseResp, BatchUnlinkResp, BatchWriteCloseResp, BatchWriteItem, BindMountSpec,
     BindMountTransport, DirEntryPlus, FileAttr, FileKind, HANDLE_SHARDS, HostFsServer,
-    OPENDIR_PLUS_MAX_BYTES, OpenFlags, OpendirPlusResp, SetAttrReq, StatFsResp,
+    MAX_PREAD_LEN, OPENDIR_PLUS_MAX_BYTES, OpenFlags, OpendirPlusResp, SetAttrReq, StatFsResp,
     VhostUserFsDescriptor,
 };
 pub use qcow2::{
     QCOW2_CLUSTER_BITS, QCOW2_CLUSTER_SIZE, QCOW2_CREATE_OPTIONS, QCOW2_SUBCLUSTER_SIZE,
-    Qcow2CreateMethod, convert_qcow2_to_raw, create_qcow2_overlay, create_qcow2_overlay_native,
-    find_qemu_img, resize_qcow2,
+    Qcow2CreateMethod, convert_qcow2_to_raw, convert_qcow2_to_raw_native, create_qcow2_overlay,
+    create_qcow2_overlay_native, find_qemu_img, resize_qcow2, resize_qcow2_native,
 };
 pub use reflink::{
     CloneOutcome, FilesystemKind, PunchStats, ReflinkCapability, ReflinkMechanism, allocated_bytes,

@@ -25,6 +25,12 @@ const QCOW2_INCOMPAT_EXTL2: u64 = 1 << 4;
 const QCOW2_REFCOUNT_ORDER_16BIT: u32 = 4;
 const QCOW2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 const QCOW2_OFLAG_COMPRESSED: u64 = 1 << 62;
+const QCOW2_MIN_CLUSTER_BITS: u32 = 9;
+const QCOW2_MAX_CLUSTER_BITS: u32 = 21;
+/// qcow2 specification maximum backing file name length (1023 bytes).
+const QCOW2_MAX_BACKING_SIZE: usize = 1023;
+/// Hard ceiling on L1 table allocation (64 MiB = 8,388,608 entries) to prevent header OOM.
+const QCOW2_MAX_L1_TABLE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +145,11 @@ pub fn create_qcow2_overlay_native(
     if backing_bytes.is_empty() {
         return Err(StoreError::Qcow2("backing file path is empty".to_string()));
     }
+    if backing_bytes.len() > QCOW2_MAX_BACKING_SIZE {
+        return Err(StoreError::Qcow2(format!(
+            "backing file path exceeds qcow2 {QCOW2_MAX_BACKING_SIZE}-byte limit"
+        )));
+    }
 
     // Header (104B) + backing format ext (16B) + end-of-ext marker (8B) = 128B.
     let backing_offset = 128u64;
@@ -151,11 +162,13 @@ pub fn create_qcow2_overlay_native(
     // With extended_l2=on, each L2 entry is 16 bytes (64-bit addr + 64-bit subcluster bitmap).
     let l2_entries_per_cluster = QCOW2_CLUSTER_SIZE / 16;
     let l1_coverage = l2_entries_per_cluster * QCOW2_CLUSTER_SIZE; // 4 GiB per L1 entry
-    let l1_size = if virtual_size_bytes == 0 {
-        0u32
+    let l1_size_u64 = if virtual_size_bytes == 0 {
+        0u64
     } else {
-        virtual_size_bytes.div_ceil(l1_coverage) as u32
+        virtual_size_bytes.div_ceil(l1_coverage)
     };
+    let l1_size = u32::try_from(l1_size_u64)
+        .map_err(|_| StoreError::Qcow2("virtual disk size overflows qcow2 l1_size".to_string()))?;
     let l1_table_bytes = u64::from(l1_size) * 8;
     let l1_clusters = if l1_table_bytes == 0 {
         1u64
@@ -258,18 +271,48 @@ pub fn resize_qcow2(overlay_path: &Path, target_size_bytes: u64) -> StoreResult<
         }
         return Ok(());
     }
+    resize_qcow2_native(overlay_path, target_size_bytes)
+}
+
+/// Pure-Rust in-place qcow2 header resize (when the new L1 table fits in the existing L1 clusters).
+pub fn resize_qcow2_native(overlay_path: &Path, target_size_bytes: u64) -> StoreResult<()> {
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
         .open(overlay_path)
         .map_err(|e| StoreError::io_path(overlay_path, e))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| StoreError::io_path(overlay_path, e))?
+        .len();
+    if file_len < 72 {
+        return Err(StoreError::Qcow2(
+            "qcow2 header truncated (< 72 bytes)".to_string(),
+        ));
+    }
     let mut hdr = [0u8; 104];
-    read_exact_at(&mut f, overlay_path, 0, &mut hdr)?;
+    let hdr_read = file_len.min(104) as usize;
+    read_exact_at(&mut f, overlay_path, 0, &mut hdr[..hdr_read])?;
     if &hdr[0..4] != QCOW2_MAGIC {
         return Err(StoreError::Qcow2("invalid qcow2 magic".to_string()));
     }
     let version = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+    if version != QCOW2_VERSION_2 && version != QCOW2_VERSION_3 {
+        return Err(StoreError::Qcow2(format!(
+            "unsupported qcow2 version {version}"
+        )));
+    }
+    if version == QCOW2_VERSION_3 && hdr_read < 104 {
+        return Err(StoreError::Qcow2(
+            "qcow2 v3 header truncated (< 104 bytes)".to_string(),
+        ));
+    }
     let cluster_bits = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
+    if !(QCOW2_MIN_CLUSTER_BITS..=QCOW2_MAX_CLUSTER_BITS).contains(&cluster_bits) {
+        return Err(StoreError::Qcow2(format!(
+            "invalid qcow2 cluster_bits {cluster_bits}"
+        )));
+    }
     let cur_size = u64::from_be_bytes(hdr[24..32].try_into().unwrap());
     if target_size_bytes < cur_size {
         return Err(StoreError::CannotShrink {
@@ -284,11 +327,33 @@ pub fn resize_qcow2(overlay_path: &Path, target_size_bytes: u64) -> StoreResult<
     let cluster_size = 1u64 << cluster_bits;
     let ext_l2 = version == QCOW2_VERSION_3
         && (u64::from_be_bytes(hdr[72..80].try_into().unwrap()) & QCOW2_INCOMPAT_EXTL2) != 0;
+    if ext_l2 && cluster_bits < 14 {
+        return Err(StoreError::Qcow2(
+            "extended_l2 requires cluster_bits >= 14".to_string(),
+        ));
+    }
     let l2_entry_bytes = if ext_l2 { 16u64 } else { 8u64 };
-    let l1_coverage = (cluster_size / l2_entry_bytes) * cluster_size;
-    let new_l1_size = target_size_bytes.div_ceil(l1_coverage) as u32;
-    let old_l1_clusters = (u64::from(old_l1_size) * 8).max(1).div_ceil(cluster_size);
-    let new_l1_clusters = (u64::from(new_l1_size) * 8).max(1).div_ceil(cluster_size);
+    let l2_entries_per_cluster = cluster_size / l2_entry_bytes;
+    let l1_coverage = l2_entries_per_cluster
+        .checked_mul(cluster_size)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| StoreError::Qcow2("qcow2 l1 coverage overflow".to_string()))?;
+    let new_l1_size_u64 = target_size_bytes.div_ceil(l1_coverage);
+    let new_l1_size = u32::try_from(new_l1_size_u64)
+        .map_err(|_| StoreError::Qcow2("target size overflows qcow2 l1_size".to_string()))?;
+    let old_l1_bytes = u64::from(old_l1_size)
+        .checked_mul(8)
+        .ok_or_else(|| StoreError::Qcow2("qcow2 old l1 table size overflow".to_string()))?;
+    let new_l1_bytes = u64::from(new_l1_size)
+        .checked_mul(8)
+        .ok_or_else(|| StoreError::Qcow2("qcow2 new l1 table size overflow".to_string()))?;
+    if new_l1_bytes > QCOW2_MAX_L1_TABLE_BYTES {
+        return Err(StoreError::Qcow2(format!(
+            "qcow2 resized L1 table ({new_l1_bytes} bytes) exceeds limit"
+        )));
+    }
+    let old_l1_clusters = old_l1_bytes.max(1).div_ceil(cluster_size);
+    let new_l1_clusters = new_l1_bytes.max(1).div_ceil(cluster_size);
     if new_l1_clusters > old_l1_clusters {
         return Err(StoreError::Qcow2(
             "qemu-img required to reallocate multi-cluster qcow2 L1 table".to_string(),
@@ -376,10 +441,25 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
     let backing_offset = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
     let backing_size = u32::from_be_bytes(hdr[16..20].try_into().unwrap()) as usize;
     let cluster_bits = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
-    if !(9..=21).contains(&cluster_bits) {
+    if !(QCOW2_MIN_CLUSTER_BITS..=QCOW2_MAX_CLUSTER_BITS).contains(&cluster_bits) {
         return Err(StoreError::Qcow2(format!(
             "invalid qcow2 cluster_bits {cluster_bits}"
         )));
+    }
+    if backing_size > QCOW2_MAX_BACKING_SIZE {
+        return Err(StoreError::Qcow2(format!(
+            "qcow2 backing_file_size {backing_size} exceeds {QCOW2_MAX_BACKING_SIZE}-byte limit"
+        )));
+    }
+    if backing_offset != 0
+        && backing_size > 0
+        && backing_offset
+            .checked_add(backing_size as u64)
+            .is_none_or(|end| end > ov_len)
+    {
+        return Err(StoreError::Qcow2(
+            "qcow2 backing file name exceeds file bounds".to_string(),
+        ));
     }
     let cluster_size = 1u64 << cluster_bits;
     let virtual_size = u64::from_be_bytes(hdr[24..32].try_into().unwrap());
@@ -432,6 +512,89 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
         (false, 0u8)
     };
 
+    // Validate L1 table size against virtual_size, hard cap, and actual file size before allocating.
+    let l2_entry_size = if ext_l2 { 16usize } else { 8usize };
+    let l2_entries = (cluster_size as usize) / l2_entry_size;
+    let l1_coverage = (l2_entries as u64)
+        .checked_mul(cluster_size)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| StoreError::Qcow2("qcow2 l1 coverage overflow".to_string()))?;
+    let l1_table_bytes = (l1_size as u64)
+        .checked_mul(8)
+        .ok_or_else(|| StoreError::Qcow2("qcow2 l1_size overflow".to_string()))?;
+    if l1_table_bytes > QCOW2_MAX_L1_TABLE_BYTES {
+        return Err(StoreError::Qcow2(format!(
+            "qcow2 L1 table size ({l1_table_bytes} bytes) exceeds limit"
+        )));
+    }
+    if l1_size > 0 {
+        let min_l1_entries = if virtual_size == 0 {
+            0u64
+        } else {
+            virtual_size.div_ceil(l1_coverage)
+        };
+        let entries_per_l1_cluster = cluster_size / 8;
+        let max_reasonable_l1 = min_l1_entries
+            .max(1)
+            .div_ceil(entries_per_l1_cluster)
+            .saturating_mul(entries_per_l1_cluster);
+        if (l1_size as u64) > max_reasonable_l1 {
+            return Err(StoreError::Qcow2(format!(
+                "qcow2 l1_size {l1_size} exceeds maximum {max_reasonable_l1} for virtual_size {virtual_size}"
+            )));
+        }
+        if l1_table_offset
+            .checked_add(l1_table_bytes)
+            .is_none_or(|end| end > ov_len)
+        {
+            return Err(StoreError::Qcow2(
+                "qcow2 L1 table extends beyond end of file".to_string(),
+            ));
+        }
+    }
+
+    // Validate backing path BEFORE creating/truncating output file.
+    let validated_backing_path = if backing_offset != 0 && backing_size > 0 {
+        let mut bpath_bytes = vec![0u8; backing_size];
+        read_exact_at(&mut ov, overlay_path, backing_offset, &mut bpath_bytes)?;
+        if bpath_bytes.contains(&0) {
+            return Err(StoreError::Qcow2(
+                "qcow2 backing path contains NUL byte".to_string(),
+            ));
+        }
+        let raw_str = std::str::from_utf8(&bpath_bytes)
+            .map_err(|e| StoreError::Qcow2(format!("invalid UTF-8 backing path: {e}")))?;
+        let candidate = Path::new(raw_str);
+        if !candidate.is_absolute()
+            && candidate
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(StoreError::PathEscape {
+                path: raw_str.to_string(),
+            });
+        }
+        let backing_path = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            overlay_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(candidate)
+        };
+        let bmeta = fs::metadata(&backing_path)
+            .map_err(|e| StoreError::io_path(&backing_path, e))?;
+        if !bmeta.is_file() {
+            return Err(StoreError::Qcow2(format!(
+                "qcow2 backing path {:?} is not a regular file",
+                backing_path
+            )));
+        }
+        Some(backing_path)
+    } else {
+        None
+    };
+
     let mut out = OpenOptions::new()
         .write(true)
         .create(true)
@@ -443,20 +606,7 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
 
     // 1. Sparse-copy raw backing file up to `min(backing_len, virtual_size)`.
     let mut backing_copied_limit = 0u64;
-    if backing_offset != 0 && backing_size > 0 {
-        let mut bpath_bytes = vec![0u8; backing_size];
-        read_exact_at(&mut ov, overlay_path, backing_offset, &mut bpath_bytes)?;
-        let raw_str = std::str::from_utf8(&bpath_bytes)
-            .map_err(|e| StoreError::Qcow2(format!("invalid UTF-8 backing path: {e}")))?;
-        let candidate = Path::new(raw_str);
-        let backing_path = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            overlay_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(candidate)
-        };
+    if let Some(backing_path) = validated_backing_path {
         let mut bf = File::open(&backing_path).map_err(|e| StoreError::io_path(&backing_path, e))?;
         let bf_len = bf
             .metadata()
@@ -494,11 +644,9 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
     }
 
     // 2. Apply allocated & zeroed overlay clusters / extended-L2 subclusters.
-    let mut l1_raw = vec![0u8; l1_size * 8];
+    let mut l1_raw = vec![0u8; l1_table_bytes as usize];
     read_exact_at(&mut ov, overlay_path, l1_table_offset, &mut l1_raw)?;
 
-    let l2_entry_size = if ext_l2 { 16usize } else { 8usize };
-    let l2_entries = (cluster_size as usize) / l2_entry_size;
     let mut l2_buf = vec![0u8; cluster_size as usize];
     let mut data_buf = vec![0u8; cluster_size as usize];
     let zero_cluster = vec![0u8; cluster_size as usize];
@@ -565,7 +713,7 @@ pub fn convert_qcow2_to_raw_native(overlay_path: &Path, output_raw: &Path) -> St
                 if alloc_bits == 0 && zero_bits == 0 {
                     continue;
                 }
-                if alloc_bits == 0xffff_ffff {
+                if alloc_bits == 0xffff_ffff && zero_bits == 0 {
                     if host_off == 0 {
                         return Err(StoreError::Qcow2(
                             "corrupt qcow2 extended L2 cluster with zero host offset".to_string(),
@@ -643,6 +791,7 @@ fn decompress_qcow2_cluster(
             let mut cursor = std::io::Cursor::new(compressed);
             let mut filled = 0usize;
             while filled < dst.len() {
+                let before_pos = cursor.position();
                 let mut dec = ruzstd::decoding::StreamingDecoder::new(&mut cursor)
                     .map_err(|e| StoreError::Qcow2(format!("qcow2 zstd cluster init error: {e}")))?;
                 loop {
@@ -657,7 +806,8 @@ fn decompress_qcow2_cluster(
                     }
                     filled += n;
                 }
-                if cursor.position() as usize >= compressed.len() {
+                if cursor.position() as usize >= compressed.len() || cursor.position() == before_pos
+                {
                     break;
                 }
             }
@@ -861,6 +1011,84 @@ mod tests {
             convert_qcow2_to_raw_native(&qcow, &out_raw).unwrap();
             assert_eq!(fs::read(&out_raw).unwrap(), raw_data, "mismatch for {ctype}");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qcow2_rejects_malformed_cluster_bits_huge_l1_long_backing_and_parent_escape() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".tmp")
+            .join(format!("qcow2-hardening-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_header = |cluster_bits: u32,
+                           virtual_size: u64,
+                           l1_size: u32,
+                           l1_off: u64,
+                           backing_off: u64,
+                           backing_size: u32| {
+            let mut hdr = vec![0u8; 4096];
+            hdr[0..4].copy_from_slice(QCOW2_MAGIC);
+            hdr[4..8].copy_from_slice(&QCOW2_VERSION_3.to_be_bytes());
+            hdr[8..16].copy_from_slice(&backing_off.to_be_bytes());
+            hdr[16..20].copy_from_slice(&backing_size.to_be_bytes());
+            hdr[20..24].copy_from_slice(&cluster_bits.to_be_bytes());
+            hdr[24..32].copy_from_slice(&virtual_size.to_be_bytes());
+            hdr[36..40].copy_from_slice(&l1_size.to_be_bytes());
+            hdr[40..48].copy_from_slice(&l1_off.to_be_bytes());
+            hdr[96..100].copy_from_slice(&QCOW2_REFCOUNT_ORDER_16BIT.to_be_bytes());
+            hdr[100..104].copy_from_slice(&QCOW2_HEADER_LEN_V3.to_be_bytes());
+            hdr
+        };
+
+        let out_raw = dir.join("out.raw");
+
+        // 1. Invalid cluster_bits (64 -> shift panic if unchecked, 4 -> < 9).
+        for bad_bits in [0u32, 4, 22, 64, 255] {
+            let p = dir.join(format!("bad-bits-{bad_bits}.qcow2"));
+            fs::write(&p, make_header(bad_bits, 1024 * 1024, 1, 512, 0, 0)).unwrap();
+            assert!(matches!(
+                resize_qcow2_native(&p, 2 * 1024 * 1024),
+                Err(StoreError::Qcow2(_))
+            ));
+            assert!(matches!(
+                convert_qcow2_to_raw_native(&p, &out_raw),
+                Err(StoreError::Qcow2(_))
+            ));
+        }
+
+        // 2. Huge l1_size (u32::MAX -> 32 GiB OOM if unchecked).
+        let huge_l1 = dir.join("huge-l1.qcow2");
+        fs::write(&huge_l1, make_header(16, 1024 * 1024, u32::MAX, 512, 0, 0)).unwrap();
+        assert!(matches!(
+            convert_qcow2_to_raw_native(&huge_l1, &out_raw),
+            Err(StoreError::Qcow2(_))
+        ));
+
+        // 3. backing_size > 1023 must be rejected.
+        let long_backing = dir.join("long-backing.qcow2");
+        fs::write(&long_backing, make_header(16, 1024 * 1024, 0, 0, 128, 2000)).unwrap();
+        assert!(matches!(
+            convert_qcow2_to_raw_native(&long_backing, &out_raw),
+            Err(StoreError::Qcow2(_))
+        ));
+
+        // 4. Relative backing path with `..` traversal must be rejected as PathEscape.
+        let escape_backing = dir.join("escape-backing.qcow2");
+        let bstr = b"../../etc/passwd";
+        let mut hdr = make_header(16, 1024 * 1024, 0, 0, 128, bstr.len() as u32);
+        hdr[128..128 + bstr.len()].copy_from_slice(bstr);
+        fs::write(&escape_backing, hdr).unwrap();
+        assert!(matches!(
+            convert_qcow2_to_raw_native(&escape_backing, &out_raw),
+            Err(StoreError::PathEscape { .. })
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -602,12 +602,25 @@ pub fn prepare_linux_bootstrap(opts: &LinuxBootstrapOpts) -> Result<LinuxBootstr
             if let Ok(raw_k) = fs::read(&k_dst)
                 && raw_k.starts_with(&[0x1F, 0x8B])
             {
+                const MAX_LINUX_KERNEL_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
                 use flate2::read::GzDecoder;
                 use std::io::Read;
-                let mut dec = GzDecoder::new(&raw_k[..]);
+                let dec = GzDecoder::new(&raw_k[..]);
                 let mut uncomp = Vec::new();
-                if dec.read_to_end(&mut uncomp).is_ok() && uncomp.starts_with(b"MZ") {
-                    write_bytes_atomic(&k_dst, &uncomp)?;
+                if dec
+                    .take(MAX_LINUX_KERNEL_UNCOMPRESSED_BYTES + 1)
+                    .read_to_end(&mut uncomp)
+                    .is_ok()
+                {
+                    if (uncomp.len() as u64) > MAX_LINUX_KERNEL_UNCOMPRESSED_BYTES {
+                        return Err(ImageError::InvalidManifest(
+                            "gzipped Linux kernel exceeds 256 MiB decompressed size limit"
+                                .to_string(),
+                        ));
+                    }
+                    if uncomp.starts_with(b"MZ") {
+                        write_bytes_atomic(&k_dst, &uncomp)?;
+                    }
                 }
             }
             extracted_kernel_path = Some(k_dst);
@@ -784,7 +797,8 @@ pub fn inspect_macos_ipsw_metadata(ipsw_path: &Path) -> Result<MacosIpswMetadata
             ipsw_path.display()
         ))
     })?;
-    if comp_sz > 16 * 1024 * 1024 || uncomp_sz > 32 * 1024 * 1024 {
+    const MAX_RESTORE_PLIST_BYTES: u64 = 32 * 1024 * 1024;
+    if comp_sz > 16 * 1024 * 1024 || uncomp_sz > MAX_RESTORE_PLIST_BYTES {
         return Err(ImageError::InvalidManifest(
             "Restore.plist unexpectedly large".to_string(),
         ));
@@ -806,9 +820,14 @@ pub fn inspect_macos_ipsw_metadata(ipsw_path: &Path) -> Result<MacosIpswMetadata
     let plist_bytes = match method {
         0 => raw_comp,
         8 => {
-            let mut dec = DeflateDecoder::new(&raw_comp[..]);
-            let mut out = Vec::with_capacity(uncomp_sz as usize);
-            dec.read_to_end(&mut out)?;
+            let dec = DeflateDecoder::new(&raw_comp[..]);
+            let mut out = Vec::with_capacity((uncomp_sz as usize).min(1024 * 1024));
+            dec.take(MAX_RESTORE_PLIST_BYTES + 1).read_to_end(&mut out)?;
+            if (out.len() as u64) > MAX_RESTORE_PLIST_BYTES {
+                return Err(ImageError::InvalidManifest(
+                    "Restore.plist decompressed payload exceeds 32 MiB limit".to_string(),
+                ));
+            }
             out
         }
         other => {
@@ -1267,37 +1286,50 @@ fn load_or_render_autounattend(arch: &str, opts: &WindowsBootstrapOpts) -> Resul
         && let Some((ui_lang, image_index, drv_os_tag, is_eval)) =
             inspect_windows_iso_wim_metadata(iso_path)
     {
-        if !ui_lang.is_empty() && !ui_lang.eq_ignore_ascii_case("en-US") {
-            xml = xml.replace(">en-US<", &format!(">{ui_lang}<"));
-        }
-        if drv_os_tag != "w11" {
-            xml = xml.replace(r"\w11\", &format!(r"\{drv_os_tag}\"));
-        }
-        if is_eval {
-            // Microsoft Evaluation ISOs (`sources/EI.CFG` `[Channel] Eval`) carry only Evaluation
-            // EULAs; an empty `<Key></Key>` overrides `EI.CFG` and triggers "Windows cannot find
-            // the Microsoft Software License Terms". Removing `<ProductKey>` preserves `Eval`.
-            while let Some(pk_start) = xml.find("<ProductKey>") {
-                if let Some(pk_rel_end) = xml[pk_start..].find("</ProductKey>") {
-                    let pk_end = pk_start + pk_rel_end + "</ProductKey>".len();
-                    xml.replace_range(pk_start..pk_end, "");
-                } else {
-                    break;
-                }
-            }
-        }
-        if image_index > 1 {
-            xml = xml.replace(
-                "<Key>/IMAGE/INDEX</Key>\n              <Value>1</Value>",
-                &format!("<Key>/IMAGE/INDEX</Key>\n              <Value>{image_index}</Value>"),
-            );
-            xml = xml.replace(
-                "<Key>/IMAGE/INDEX</Key><Value>1</Value>",
-                &format!("<Key>/IMAGE/INDEX</Key><Value>{image_index}</Value>"),
-            );
-        }
+        xml = apply_wim_metadata_to_autounattend_xml(xml, &ui_lang, image_index, drv_os_tag, is_eval);
     }
     Ok(xml)
+}
+
+fn apply_wim_metadata_to_autounattend_xml(
+    mut xml: String,
+    ui_lang: &str,
+    image_index: u32,
+    drv_os_tag: &str,
+    is_eval: bool,
+) -> String {
+    if !ui_lang.is_empty() && !ui_lang.eq_ignore_ascii_case("en-US") {
+        let escaped_lang = xml_escape(ui_lang);
+        xml = xml.replace(">en-US<", &format!(">{escaped_lang}<"));
+    }
+    if drv_os_tag != "w11" {
+        let escaped_tag = xml_escape(drv_os_tag);
+        xml = xml.replace(r"\w11\", &format!(r"\{escaped_tag}\"));
+    }
+    if is_eval {
+        // Microsoft Evaluation ISOs (`sources/EI.CFG` `[Channel] Eval`) carry only Evaluation
+        // EULAs; an empty `<Key></Key>` overrides `EI.CFG` and triggers "Windows cannot find
+        // the Microsoft Software License Terms". Removing `<ProductKey>` preserves `Eval`.
+        while let Some(pk_start) = xml.find("<ProductKey>") {
+            if let Some(pk_rel_end) = xml[pk_start..].find("</ProductKey>") {
+                let pk_end = pk_start + pk_rel_end + "</ProductKey>".len();
+                xml.replace_range(pk_start..pk_end, "");
+            } else {
+                break;
+            }
+        }
+    }
+    if image_index > 1 {
+        xml = xml.replace(
+            "<Key>/IMAGE/INDEX</Key>\n              <Value>1</Value>",
+            &format!("<Key>/IMAGE/INDEX</Key>\n              <Value>{image_index}</Value>"),
+        );
+        xml = xml.replace(
+            "<Key>/IMAGE/INDEX</Key><Value>1</Value>",
+            &format!("<Key>/IMAGE/INDEX</Key><Value>{image_index}</Value>"),
+        );
+    }
+    xml
 }
 
 fn parse_wim_xml_language_and_edition(xml: &str) -> Option<(String, u32, &'static str, bool)> {
@@ -1832,5 +1864,96 @@ mod tests {
             parse_wim_xml_language_and_edition(server_2025),
             Some(("en-US".to_string(), 4, "2k25", true))
         );
+    }
+
+    #[test]
+    fn autounattend_xml_escapes_malicious_ui_lang() {
+        let base_xml = "<UILanguage>en-US</UILanguage><SystemLocale>en-US</SystemLocale>";
+        let injected = super::apply_wim_metadata_to_autounattend_xml(
+            base_xml.to_string(),
+            "en-GB</UILanguage><RunSynchronous>&\"'",
+            1,
+            "w11",
+            false,
+        );
+        assert!(
+            !injected.contains("<RunSynchronous>"),
+            "raw XML injection must be escaped: {injected}"
+        );
+        assert!(injected.contains("&lt;/UILanguage&gt;&lt;RunSynchronous&gt;&amp;&quot;&apos;"));
+    }
+
+    #[test]
+    fn ipsw_deflate_bomb_rejected_by_take_limit() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-image")
+            .join(format!("ipsw-bomb-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ipsw = dir.join("bomb.ipsw");
+
+        // Compress 33 MiB of zeros (compresses to ~35 KiB) while lying in ZIP header that uncomp_sz = 100.
+        let mut comp = Vec::new();
+        {
+            let mut enc = DeflateEncoder::new(&mut comp, Compression::fast());
+            let zeros = vec![0u8; 1024 * 1024];
+            for _ in 0..33 {
+                enc.write_all(&zeros).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        let name = b"Restore.plist";
+        let mut zip = Vec::new();
+        // Local File Header
+        zip.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&8u16.to_le_bytes()); // method = deflate
+        zip.extend_from_slice(&0u32.to_le_bytes()); // time/date
+        zip.extend_from_slice(&0u32.to_le_bytes()); // crc
+        zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&100u32.to_le_bytes()); // spoofed small uncomp_sz
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&comp);
+
+        let cd_off = zip.len() as u32;
+        // Central Directory Header
+        zip.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&100u32.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // lfh offset = 0
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_off;
+
+        // EOCD
+        zip.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_off.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        std::fs::write(&ipsw, &zip).unwrap();
+        let err = super::inspect_macos_ipsw_metadata(&ipsw);
+        assert!(err.is_err(), "33 MiB deflate bomb in Restore.plist must be rejected");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

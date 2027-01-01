@@ -104,16 +104,19 @@ struct GenerationHold {
     volume_name: String,
     volume_dir: PathBuf,
     generation: u64,
+    _gen_lock: Option<OsFileLock>,
     active: bool,
 }
 
-impl Drop for GenerationHold {
-    fn drop(&mut self) {
+impl GenerationHold {
+    /// Releases in-process accounting and the per-generation shared OS lock without
+    /// acquiring `.meta.lock` (used when caller already holds `.meta.lock` and will run GC itself).
+    fn release_without_gc(&mut self) -> Vec<u64> {
         if !self.active {
-            return;
+            return Vec::new();
         }
         self.active = false;
-        let stale_gens = {
+        let active_gens = {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             let state = reg.volumes.entry(self.volume_name.clone()).or_default();
             state.cow_sessions = state.cow_sessions.saturating_sub(1);
@@ -123,10 +126,23 @@ impl Drop for GenerationHold {
                     state.generation_refs.remove(&self.generation);
                 }
             }
-            let active_gens: Vec<u64> = state.generation_refs.keys().copied().collect();
-            active_gens
+            state.generation_refs.keys().copied().collect()
         };
-        let _ = gc_old_generations(&self.volume_dir, &stale_gens);
+        self._gen_lock.take();
+        active_gens
+    }
+}
+
+impl Drop for GenerationHold {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let active_gens = self.release_without_gc();
+        let meta_lock_path = self.volume_dir.join(".meta.lock");
+        if let Ok(_meta_lock) = OsFileLock::try_lock_exclusive(&meta_lock_path) {
+            let _ = gc_old_generations(&self.volume_dir, &active_gens);
+        }
     }
 }
 
@@ -142,6 +158,7 @@ pub struct VolumeCowSession {
     pub reflink_used: bool,
     pub attachment: DiskAttachment,
     gen_hold: Option<GenerationHold>,
+    volume_lock: Option<OsFileLock>,
     keep_overlay_on_drop: bool,
 }
 
@@ -152,6 +169,7 @@ impl Drop for VolumeCowSession {
             let _ = fs::remove_file(&self.overlay_path);
         }
         self.gen_hold.take();
+        self.volume_lock.take();
     }
 }
 
@@ -162,6 +180,7 @@ pub struct VolumeLease {
     pub attachment: DiskAttachment,
     registry: Arc<Mutex<LockRegistry>>,
     file_lock: Option<OsFileLock>,
+    ro_lock: Option<OsFileLock>,
     cow_session: Option<VolumeCowSession>,
     released: bool,
 }
@@ -172,11 +191,14 @@ impl VolumeLease {
     }
 
     /// Detach `(mode, session)` from this lease, setting `keep_overlay_on_drop = true`
-    /// and releasing lock handles so the caller can invoke `commit_cow_session` or
-    /// `discard_cow_session` after the VM process exits.
+    /// and transferring the shared volume lock to the returned session so the overlay
+    /// stays protected until `commit_cow_session` or `discard_cow_session` finishes.
     pub fn take_cow_session(&mut self) -> Option<(VolumeMountMode, VolumeCowSession)> {
         let mut session = self.cow_session.take()?;
         session.keep_overlay_on_drop = true;
+        if session.volume_lock.is_none() {
+            session.volume_lock = self.file_lock.take();
+        }
         let mode = self.mode;
         self.release_inner();
         Some((mode, session))
@@ -218,6 +240,7 @@ impl VolumeLease {
                 }
             }
         }
+        self.ro_lock.take();
         self.file_lock.take();
     }
 }
@@ -303,6 +326,10 @@ impl VolumeManager {
 
             let lock_path = vol_dir.join(".volume.lock");
             let Ok(_lock) = OsFileLock::try_lock_exclusive(&lock_path) else {
+                continue;
+            };
+            let meta_lock_path = vol_dir.join(".meta.lock");
+            let Ok(_meta_lock) = OsFileLock::try_lock_exclusive(&meta_lock_path) else {
                 continue;
             };
 
@@ -457,8 +484,14 @@ impl VolumeManager {
     ) -> StoreResult<VolumeLease> {
         validate_volume_name(name)?;
         let vol_dir = self.volume_dir(name);
-        let mut meta = read_metadata(&vol_dir, name)?;
+        if !vol_dir.join("meta.json").is_file() {
+            return Err(StoreError::VolumeNotFound {
+                name: name.to_string(),
+            });
+        }
         let lock_path = vol_dir.join(".volume.lock");
+        let ro_lock_path = vol_dir.join(".ro.lock");
+        let meta_lock_path = vol_dir.join(".meta.lock");
         let num_queues = resolve_num_queues(vcpus);
         let cache_policy = if ephemeral {
             DiskCachePolicy::EphemeralUnsafe
@@ -506,7 +539,16 @@ impl VolumeManager {
                 };
 
                 // Re-read metadata under exclusive lock and promote latest generation back to volume.raw if needed.
-                meta = read_metadata(&vol_dir, name)?;
+                let mut meta = match read_metadata(&vol_dir, name) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(state) = reg.volumes.get_mut(name) {
+                            state.exclusive_owner = None;
+                        }
+                        return Err(e);
+                    }
+                };
                 let current_path = vol_dir.join(&meta.baseline_file);
                 let canonical_raw = vol_dir.join("volume.raw");
                 if current_path != canonical_raw {
@@ -514,13 +556,32 @@ impl VolumeManager {
                         let _ = unseal_writable(&canonical_raw);
                         let _ = fs::remove_file(&canonical_raw);
                     }
-                    fs::rename(&current_path, &canonical_raw)
-                        .map_err(|e| StoreError::io_path(&canonical_raw, e))?;
+                    if let Err(e) = fs::rename(&current_path, &canonical_raw)
+                        .map_err(|e| StoreError::io_path(&canonical_raw, e))
+                    {
+                        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(state) = reg.volumes.get_mut(name) {
+                            state.exclusive_owner = None;
+                        }
+                        return Err(e);
+                    }
                     meta.baseline_file = "volume.raw".to_string();
                     meta.updated_at_unix = now_unix_secs();
-                    write_metadata(&vol_dir, &meta)?;
+                    if let Err(e) = write_metadata(&vol_dir, &meta) {
+                        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(state) = reg.volumes.get_mut(name) {
+                            state.exclusive_owner = None;
+                        }
+                        return Err(e);
+                    }
                 }
-                unseal_writable(&canonical_raw)?;
+                if let Err(e) = unseal_writable(&canonical_raw) {
+                    let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(state) = reg.volumes.get_mut(name) {
+                        state.exclusive_owner = None;
+                    }
+                    return Err(e);
+                }
 
                 let attachment = build_volume_attachment(
                     name,
@@ -540,6 +601,7 @@ impl VolumeManager {
                     attachment,
                     registry: Arc::clone(&self.registry),
                     file_lock: Some(file_lock),
+                    ro_lock: None,
                     cow_session: None,
                     released: false,
                 })
@@ -569,6 +631,29 @@ impl VolumeManager {
                         });
                     }
                 };
+                let ro_lock = match OsFileLock::try_lock_shared(&ro_lock_path) {
+                    Ok(rl) => rl,
+                    Err(e) => {
+                        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(state) = reg.volumes.get_mut(name) {
+                            state.readonly_count = state.readonly_count.saturating_sub(1);
+                        }
+                        return Err(StoreError::VolumeConflict {
+                            name: name.to_string(),
+                            reason: format!("failed to acquire read-only lock: {e}"),
+                        });
+                    }
+                };
+                let meta = match read_metadata(&vol_dir, name) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(state) = reg.volumes.get_mut(name) {
+                            state.readonly_count = state.readonly_count.saturating_sub(1);
+                        }
+                        return Err(e);
+                    }
+                };
                 let baseline_path = vol_dir.join(&meta.baseline_file);
                 let attachment = build_volume_attachment(
                     name,
@@ -588,21 +673,39 @@ impl VolumeManager {
                     attachment,
                     registry: Arc::clone(&self.registry),
                     file_lock: Some(file_lock),
+                    ro_lock: Some(ro_lock),
                     cow_session: None,
                     released: false,
                 })
             }
             VolumeMountMode::SharedCow | VolumeMountMode::SharedCowTransient => {
-                // Hold shared OS lock briefly while cloning the frozen baseline.
-                let _snap_guard = OsFileLock::try_lock_shared(&lock_path).map_err(|e| {
+                // Hold shared OS lock for the entire lifetime of the CoW lease (and detached
+                // session) so concurrent cross-process `cleanup_orphan_overlays`, `ExclusiveRw`,
+                // and `reclaim_volume` cannot delete active overlays or mutate the baseline.
+                let shared_lock = OsFileLock::try_lock_shared(&lock_path).map_err(|e| {
                     StoreError::VolumeConflict {
                         name: name.to_string(),
                         reason: format!("volume locked by exclusive writer: {e}"),
                     }
                 })?;
-                meta = read_metadata(&vol_dir, name)?;
-                let base_generation = meta.generation;
-                let base_path = vol_dir.join(&meta.baseline_file);
+
+                let gen_dir = vol_dir.join("generations");
+                fs::create_dir_all(&gen_dir).map_err(|e| StoreError::io_path(&gen_dir, e))?;
+
+                // Read consistent metadata and pin the base generation under `.meta.lock` (shared)
+                // so concurrent GC cannot delete the baseline before our generation lock is held.
+                let (mut meta, base_generation, base_path, gen_lock) = {
+                    let _meta_rd = OsFileLock::lock_shared(&meta_lock_path).map_err(|e| {
+                        StoreError::io_path(&meta_lock_path, e)
+                    })?;
+                    let meta = read_metadata(&vol_dir, name)?;
+                    let base_generation = meta.generation;
+                    let base_path = vol_dir.join(&meta.baseline_file);
+                    let gen_lock_path = gen_dir.join(format!(".gen-{base_generation}.lock"));
+                    let gen_lock = OsFileLock::try_lock_shared(&gen_lock_path)
+                        .map_err(|e| StoreError::io_path(&gen_lock_path, e))?;
+                    (meta, base_generation, base_path, gen_lock)
+                };
 
                 {
                     let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -622,6 +725,7 @@ impl VolumeManager {
                     volume_name: name.to_string(),
                     volume_dir: vol_dir.clone(),
                     generation: base_generation,
+                    _gen_lock: Some(gen_lock),
                     active: true,
                 };
 
@@ -639,7 +743,8 @@ impl VolumeManager {
                         }
                         Err(StoreError::ReflinkUnsupported { .. }) => {
                             let _ = fs::remove_file(&overlay_raw);
-                            // Ensure immutable backing file for qcow2 CoW overlay.
+                            // Ensure immutable backing file for qcow2 CoW overlay under exclusive
+                            // `.meta.lock` so concurrent SharedCow mounts never race writing gen-0.raw.
                             let immutable_base = ensure_immutable_generation(
                                 &vol_dir,
                                 &mut meta,
@@ -685,6 +790,7 @@ impl VolumeManager {
                     reflink_used,
                     attachment: attachment.clone(),
                     gen_hold: Some(gen_hold),
+                    volume_lock: None,
                     keep_overlay_on_drop: false,
                 };
                 Ok(VolumeLease {
@@ -693,7 +799,8 @@ impl VolumeManager {
                     mode,
                     attachment,
                     registry: Arc::clone(&self.registry),
-                    file_lock: None,
+                    file_lock: Some(shared_lock),
+                    ro_lock: None,
                     cow_session: Some(session),
                     released: false,
                 })
@@ -704,6 +811,9 @@ impl VolumeManager {
     /// Attempts to promote a finished `SharedCow` session into the next immutable baseline
     /// generation. On conflict or validation error, returns `(err, session)` so the caller
     /// may explicitly invoke [`VolumeManager::discard_cow_session`].
+    // Preserved as `(StoreError, VolumeCowSession)` for backward compatibility with downstream
+    // callers (`crates/oskit` daemon) that destructure the tuple directly.
+    #[allow(clippy::result_large_err)]
     pub fn try_commit_cow_session(
         &self,
         mut session: VolumeCowSession,
@@ -721,6 +831,8 @@ impl VolumeManager {
         }
         let vol_dir = self.volume_dir(&session.volume_name);
         let lock_path = vol_dir.join(".volume.lock");
+        let ro_lock_path = vol_dir.join(".ro.lock");
+        let meta_lock_path = vol_dir.join(".meta.lock");
 
         {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -742,12 +854,35 @@ impl VolumeManager {
             }
         }
 
-        let _lock = match OsFileLock::try_lock_exclusive(&lock_path) {
+        // Acquire shared volume lock (blocks ExclusiveRw/reclaim/orphan cleanup while allowing
+        // sibling SharedCow VMs on older immutable generations), exclusive RO lock (blocks
+        // cross-process ReadOnly mounts), and exclusive metadata lock (serializes promotion + GC).
+        let _vol_lock = match OsFileLock::try_lock_shared(&lock_path) {
             Ok(lock) => lock,
             Err(e) => {
                 let err = StoreError::VolumeConflict {
                     name: session.volume_name.clone(),
-                    reason: format!("failed to acquire lock for CoW commit: {e}"),
+                    reason: format!("failed to acquire volume lock for CoW commit: {e}"),
+                };
+                return Err((err, session));
+            }
+        };
+        let _ro_lock = match OsFileLock::try_lock_exclusive(&ro_lock_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                let err = StoreError::VolumeConflict {
+                    name: session.volume_name.clone(),
+                    reason: format!("read-only mounts are active across processes: {e}"),
+                };
+                return Err((err, session));
+            }
+        };
+        let _meta_lock = match OsFileLock::try_lock_exclusive(&meta_lock_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                let err = StoreError::VolumeConflict {
+                    name: session.volume_name.clone(),
+                    reason: format!("failed to acquire metadata lock for CoW commit: {e}"),
                 };
                 return Err((err, session));
             }
@@ -776,16 +911,18 @@ impl VolumeManager {
         let new_rel = format!("generations/gen-{new_gen}.raw");
         let new_abs = vol_dir.join(&new_rel);
 
-        match session.format {
+        let moved_raw_overlay = match session.format {
             DiskFormat::Raw => {
-                if let Err(e) =
-                    fs::rename(&session.overlay_path, &new_abs).map_err(|e| StoreError::io_path(&new_abs, e))
+                if let Err(e) = fs::rename(&session.overlay_path, &new_abs)
+                    .map_err(|e| StoreError::io_path(&new_abs, e))
                 {
                     return Err((e, session));
                 }
+                true
             }
             DiskFormat::Qcow2 => {
-                let tmp_raw = gen_dir.join(format!(".gen-{new_gen}.tmp"));
+                let tmp_raw =
+                    gen_dir.join(format!(".gen-{new_gen}.{}.tmp", Uuid::new_v4().simple()));
                 if let Err(e) = convert_qcow2_to_raw(&session.overlay_path, &tmp_raw) {
                     let _ = fs::remove_file(&tmp_raw);
                     return Err((e, session));
@@ -794,32 +931,51 @@ impl VolumeManager {
                     let _ = fs::remove_file(&tmp_raw);
                     return Err((StoreError::io_path(&new_abs, e), session));
                 }
-                let _ = fs::remove_file(&session.overlay_path);
+                false
             }
-        }
+        };
 
         if let Err(e) = seal_readonly_base(&new_abs) {
+            let _ = unseal_writable(&new_abs);
+            if moved_raw_overlay {
+                let _ = fs::rename(&new_abs, &session.overlay_path);
+            } else {
+                let _ = fs::remove_file(&new_abs);
+            }
             return Err((e, session));
         }
         meta.generation = new_gen;
         meta.baseline_file = new_rel;
         meta.updated_at_unix = now_unix_secs();
         if let Err(e) = write_metadata(&vol_dir, &meta) {
+            let _ = unseal_writable(&new_abs);
+            if moved_raw_overlay {
+                let _ = fs::rename(&new_abs, &session.overlay_path);
+            } else {
+                let _ = fs::remove_file(&new_abs);
+            }
             return Err((e, session));
         }
 
-        // Session overlay has been promoted; prevent Drop from deleting it.
-        session.keep_overlay_on_drop = true;
-        session.gen_hold.take();
+        // Metadata now points to `new_abs`; clean up qcow2 overlay file if applicable.
+        if !moved_raw_overlay {
+            let _ = unseal_writable(&session.overlay_path);
+            let _ = fs::remove_file(&session.overlay_path);
+        }
 
-        // Garbage-collect unreferenced old generations.
-        let active_gens = {
-            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            reg.volumes
-                .get(&session.volume_name)
-                .map(|s| s.generation_refs.keys().copied().collect::<Vec<_>>())
-                .unwrap_or_default()
-        };
+        // Session overlay has been promoted; release generation hold & run GC inside `_meta_lock`.
+        session.keep_overlay_on_drop = true;
+        let active_gens = session
+            .gen_hold
+            .take()
+            .map(|mut h| h.release_without_gc())
+            .unwrap_or_else(|| {
+                let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                reg.volumes
+                    .get(&session.volume_name)
+                    .map(|s| s.generation_refs.keys().copied().collect::<Vec<_>>())
+                    .unwrap_or_default()
+            });
         let _ = gc_old_generations(&vol_dir, &active_gens);
 
         Ok(meta)
@@ -903,16 +1059,29 @@ impl VolumeManager {
     pub fn reclaim_volume(&self, name: &str) -> StoreResult<PunchStats> {
         validate_volume_name(name)?;
         let vol_dir = self.volume_dir(name);
-        let meta = read_metadata(&vol_dir, name)?;
+        if !vol_dir.join("meta.json").is_file() {
+            return Err(StoreError::VolumeNotFound {
+                name: name.to_string(),
+            });
+        }
         {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = reg.volumes.get(name)
-                && let Some(owner) = &state.exclusive_owner
-            {
-                return Err(StoreError::VolumeConflict {
-                    name: name.to_string(),
-                    reason: format!("cannot reclaim while exclusively mounted by {owner}"),
-                });
+            if let Some(state) = reg.volumes.get(name) {
+                if let Some(owner) = &state.exclusive_owner {
+                    return Err(StoreError::VolumeConflict {
+                        name: name.to_string(),
+                        reason: format!("cannot reclaim while exclusively mounted by {owner}"),
+                    });
+                }
+                if state.readonly_count > 0 || state.cow_sessions > 0 {
+                    return Err(StoreError::VolumeConflict {
+                        name: name.to_string(),
+                        reason: format!(
+                            "cannot reclaim while volume has active readers (ro={}, cow={})",
+                            state.readonly_count, state.cow_sessions
+                        ),
+                    });
+                }
             }
         }
         let lock_path = vol_dir.join(".volume.lock");
@@ -922,6 +1091,8 @@ impl VolumeManager {
                 reason: format!("cannot reclaim locked volume: {e}"),
             }
         })?;
+        // Read metadata strictly under the exclusive lock.
+        let meta = read_metadata(&vol_dir, name)?;
         let baseline_path = vol_dir.join(&meta.baseline_file);
         let was_readonly = fs::metadata(&baseline_path)
             .map_err(|e| StoreError::io_path(&baseline_path, e))?
@@ -1041,22 +1212,52 @@ fn ensure_immutable_generation(
     meta: &mut VolumeMetadata,
     base_path: &Path,
 ) -> StoreResult<PathBuf> {
-    let rel = format!("generations/gen-{}.raw", meta.generation);
+    let meta_lock_path = vol_dir.join(".meta.lock");
+    let _meta_lock = OsFileLock::lock_exclusive(&meta_lock_path)
+        .map_err(|e| StoreError::io_path(&meta_lock_path, e))?;
+
+    // Re-read metadata under the exclusive lock so concurrent SharedCow mounts on non-reflink
+    // filesystems never race writing `gen-0.raw` or `meta.json`.
+    let latest = read_metadata(vol_dir, &meta.name)?;
+    let target_gen = meta.generation;
+    let rel = format!("generations/gen-{target_gen}.raw");
     let target = vol_dir.join(&rel);
     if target.exists() {
+        if latest.generation == target_gen {
+            *meta = latest;
+        }
         return Ok(target);
     }
-    if base_path == target {
+    let effective_src = if base_path.exists() {
+        base_path.to_path_buf()
+    } else {
+        vol_dir.join(&latest.baseline_file)
+    };
+    if effective_src == target {
         return Ok(target);
     }
-    fs::create_dir_all(vol_dir.join("generations"))
-        .map_err(|e| StoreError::io_path(vol_dir.join("generations"), e))?;
-    // Move or copy into immutable snapshot path so qcow2 backing stays frozen.
-    crate::reflink::clone_or_fallback(base_path, &target)?;
-    seal_readonly_base(&target)?;
-    meta.baseline_file = rel;
-    meta.updated_at_unix = now_unix_secs();
-    write_metadata(vol_dir, meta)?;
+    let gen_dir = vol_dir.join("generations");
+    fs::create_dir_all(&gen_dir).map_err(|e| StoreError::io_path(&gen_dir, e))?;
+    let tmp_path = gen_dir.join(format!(".gen-{target_gen}.{}.tmp", Uuid::new_v4().simple()));
+    if let Err(e) = crate::reflink::clone_or_fallback(&effective_src, &tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = seal_readonly_base(&tmp_path) {
+        let _ = unseal_writable(&tmp_path);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, &target) {
+        let _ = unseal_writable(&tmp_path);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StoreError::io_path(&target, e));
+    }
+    if latest.generation == target_gen {
+        meta.baseline_file = rel;
+        meta.updated_at_unix = now_unix_secs();
+        write_metadata(vol_dir, meta)?;
+    }
     Ok(target)
 }
 
@@ -1087,6 +1288,11 @@ fn gc_old_generations(vol_dir: &Path, active_gens: &[u64]) -> StoreResult<()> {
             && let Ok(gen_num) = num_str.parse::<u64>()
             && !active_gens.contains(&gen_num)
         {
+            // Verify no other process holds a shared lock on this generation before deleting it.
+            let gen_lock_path = gen_dir.join(format!(".gen-{gen_num}.lock"));
+            let Ok(_gen_guard) = OsFileLock::try_lock_exclusive(&gen_lock_path) else {
+                continue;
+            };
             let path = entry.path();
             let _ = unseal_writable(&path);
             let _ = fs::remove_file(&path);
@@ -1407,6 +1613,97 @@ impl OsFileLock {
         Ok(Self { _file: file })
     }
 
+    #[cfg(unix)]
+    fn lock_exclusive(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        loop {
+            let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if ret == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn lock_shared(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        loop {
+            let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+            if ret == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn lock_exclusive(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as _,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { _file: file })
+    }
+
+    #[cfg(windows)]
+    fn lock_shared(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::LockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let ok = unsafe { LockFileEx(file.as_raw_handle() as _, 0, 0, 1, 0, &mut overlapped) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { _file: file })
+    }
+
     #[cfg(windows)]
     fn try_lock_exclusive(path: &Path) -> std::io::Result<Self> {
         use std::os::windows::io::AsRawHandle;
@@ -1465,5 +1762,62 @@ impl OsFileLock {
             return Err(std::io::Error::last_os_error());
         }
         Ok(Self { _file: file })
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn ensure_immutable_generation_serializes_concurrent_writers() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-store")
+            .join(format!("l2-gen0-race-{}", Uuid::new_v4().simple()));
+        let mgr = VolumeManager::new(dir.join("volumes")).unwrap();
+        mgr.create_volume(
+            "race-vol",
+            VolumeCreateOpts {
+                size_bytes: Some(2 * 1024 * 1024),
+                fs_type: VolumeFsType::Raw,
+                driver_opts: BTreeMap::new(),
+                labels: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let vol_dir = dir.join("volumes/race-vol");
+        let base_path = vol_dir.join("volume.raw");
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let vd = vol_dir.clone();
+            let bp = base_path.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut meta = read_metadata(&vd, "race-vol").unwrap();
+                b.wait();
+                ensure_immutable_generation(&vd, &mut meta, &bp).unwrap()
+            }));
+        }
+        let expected = vol_dir.join("generations/gen-0.raw");
+        for h in handles {
+            assert_eq!(h.join().unwrap(), expected);
+        }
+        assert!(expected.is_file());
+        let final_meta = read_metadata(&vol_dir, "race-vol").unwrap();
+        assert_eq!(final_meta.baseline_file, "generations/gen-0.raw");
+
+        // No leftover `.gen-0.*.tmp` files.
+        let leftover_tmps = fs::read_dir(vol_dir.join("generations"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_tmps, 0);
+
+        let _ = mgr.remove_volume("race-vol", true);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

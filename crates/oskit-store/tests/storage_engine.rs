@@ -722,3 +722,157 @@ fn volume_cow_take_session_conflict_discard_transient_and_orphan_cleanup() {
         1
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn l3_setattr_batch_create_symlink_escape_and_pread_oom_clamping() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = test_root("l3-hardening");
+    let _guard = CleanupDir(dir.clone());
+    let root = dir.join("shared");
+    fs::create_dir_all(&root).unwrap();
+
+    let outside = dir.join("victim.txt");
+    fs::write(&outside, b"SENSITIVE_HOST_DATA_12345").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let server = HostFsServer::new(&root, false).unwrap();
+    server
+        .symlink("escape", outside.to_str().unwrap())
+        .expect("creating symlink entry itself is allowed");
+
+    // 1. setattr(size) on escaping symlink must fail with PathEscape without truncating host file.
+    let trunc_res = server.setattr(
+        "escape",
+        &SetAttrReq {
+            size: Some(0),
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(trunc_res, Err(StoreError::PathEscape { .. })),
+        "expected PathEscape on setattr(size), got {trunc_res:?}"
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"SENSITIVE_HOST_DATA_12345");
+
+    // 2. setattr(mode) on escaping symlink must fail with PathEscape without chmodding host file.
+    let chmod_res = server.setattr(
+        "escape",
+        &SetAttrReq {
+            mode: Some(0o777),
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(chmod_res, Err(StoreError::PathEscape { .. })),
+        "expected PathEscape on setattr(mode), got {chmod_res:?}"
+    );
+    assert_eq!(
+        fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 3. batch_create_write_close must refuse overwriting through a terminal symlink.
+    let batch_res = server
+        .batch_create_write_close(vec![BatchCreateWriteItem {
+            path: "escape".to_string(),
+            mode: 0o644,
+            data: b"OVERWRITTEN".to_vec(),
+        }])
+        .unwrap();
+    assert!(!batch_res.results[0].ok);
+    assert_eq!(fs::read(&outside).unwrap(), b"SENSITIVE_HOST_DATA_12345");
+
+    // 4. pread with u32::MAX (4 GiB) must clamp to MAX_PREAD_LEN and never OOM.
+    fs::write(root.join("small.txt"), b"hello-clamp").unwrap();
+    let (fh, _) = server.open("small.txt", OpenFlags::default()).unwrap();
+    let data = server.pread(fh, 0, u32::MAX).expect("clamped pread");
+    assert_eq!(data, b"hello-clamp");
+    server.release(fh).unwrap();
+}
+
+#[test]
+fn l2_cow_leases_hold_cross_process_shared_lock_protecting_overlays_and_baseline() {
+    let dir = test_root("l2-cow-shared-lock");
+    let _guard = CleanupDir(dir.clone());
+    let volumes_root = dir.join("volumes");
+
+    let vols_proc_a = VolumeManager::new(&volumes_root).unwrap();
+    vols_proc_a
+        .create_volume(
+            "shared-cache",
+            VolumeCreateOpts {
+                size_bytes: Some(8 * 1024 * 1024),
+                fs_type: VolumeFsType::Raw,
+                driver_opts: BTreeMap::new(),
+                labels: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+    // Simulate Process A running both SharedCow and SharedCowTransient VMs.
+    let mut lease_cow = vols_proc_a
+        .acquire_mount("shared-cache", "vm-cow", VolumeMountMode::SharedCow)
+        .unwrap();
+    let lease_transient = vols_proc_a
+        .acquire_mount(
+            "shared-cache",
+            "vm-ro-cow",
+            VolumeMountMode::SharedCowTransient,
+        )
+        .unwrap();
+    let overlay_cow = lease_cow.attachment.path.clone();
+    let overlay_transient = lease_transient.attachment.path.clone();
+    assert!(overlay_cow.exists());
+    assert!(overlay_transient.exists());
+
+    // Simulate Process B opening an independent VolumeManager (fresh in-memory LockRegistry).
+    let vols_proc_b = VolumeManager::new(&volumes_root).unwrap();
+    assert_eq!(vols_proc_b.cleanup_orphan_overlays().unwrap(), 0);
+    assert!(
+        overlay_cow.exists(),
+        "cross-process cleanup_orphan_overlays must not delete active SharedCow overlay"
+    );
+    assert!(
+        overlay_transient.exists(),
+        "cross-process cleanup_orphan_overlays must not delete active SharedCowTransient overlay"
+    );
+
+    // Cross-process ExclusiveRw and reclaim_volume must be blocked by the held LOCK_SH.
+    assert!(matches!(
+        vols_proc_b.acquire_mount("shared-cache", "vm-ex", VolumeMountMode::ExclusiveRw),
+        Err(StoreError::VolumeConflict { .. })
+    ));
+    assert!(matches!(
+        vols_proc_b.reclaim_volume("shared-cache"),
+        Err(StoreError::VolumeConflict { .. })
+    ));
+
+    // Even after detaching the CoW session via take_cow_session() before commit/discard,
+    // the transferred shared lock must still protect the overlay from Process B's cleanup.
+    let (_, sess_cow) = lease_cow.take_cow_session().unwrap();
+    drop(lease_cow);
+    drop(lease_transient);
+    assert_eq!(vols_proc_b.cleanup_orphan_overlays().unwrap(), 0);
+    assert!(
+        overlay_cow.exists(),
+        "detached pending CoW session overlay must remain protected until commit/discard"
+    );
+    assert!(matches!(
+        vols_proc_b.acquire_mount("shared-cache", "vm-ex", VolumeMountMode::ExclusiveRw),
+        Err(StoreError::VolumeConflict { .. })
+    ));
+
+    // After committing, no CoW leases remain -> ExclusiveRw and reclaim succeed.
+    let meta1 = vols_proc_a.commit_cow_session(sess_cow).unwrap();
+    assert_eq!(meta1.generation, 1);
+
+    let ex = vols_proc_b
+        .acquire_mount("shared-cache", "vm-ex", VolumeMountMode::ExclusiveRw)
+        .expect("ExclusiveRw succeeds once all CoW sessions finish");
+    ex.release();
+    vols_proc_b
+        .reclaim_volume("shared-cache")
+        .expect("reclaim succeeds once unlocked");
+}

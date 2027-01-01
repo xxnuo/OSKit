@@ -695,8 +695,22 @@ pub fn apply_container_layer_to_dir(
     }
 }
 
+/// Maximum uncompressed tar stream size allowed when applying a single OCI layer (16 GiB).
+const MAX_OCI_LAYER_UNPACKED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 fn extract_oci_tar_reader<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
-    let mut archive = Archive::new(reader);
+    extract_oci_tar_reader_with_limit(reader, dest_dir, MAX_OCI_LAYER_UNPACKED_BYTES)
+}
+
+fn extract_oci_tar_reader_with_limit<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+    max_unpacked_bytes: u64,
+) -> Result<()> {
+    fs::create_dir_all(dest_dir)?;
+    let dest_root = fs::canonicalize(dest_dir)?;
+    let mut limited = LimitedTarReader::new(reader, max_unpacked_bytes);
+    let mut archive = Archive::new(&mut limited);
     archive.set_preserve_permissions(true);
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
@@ -709,36 +723,216 @@ fn extract_oci_tar_reader<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
         if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
             let parent = rel.parent().unwrap_or_else(|| Path::new(""));
             if name == ".wh..wh..opq" {
-                let target_dir = dest_dir.join(parent);
-                if target_dir.is_dir() {
+                ensure_components_confined(&dest_root, parent)?;
+                let target_dir = dest_root.join(parent);
+                if let Ok(meta) = fs::symlink_metadata(&target_dir)
+                    && meta.is_dir()
+                {
                     for child in fs::read_dir(&target_dir)? {
                         let child_path = child?.path();
-                        if child_path.is_dir() {
-                            let _ = fs::remove_dir_all(&child_path);
-                        } else {
-                            let _ = fs::remove_file(&child_path);
-                        }
+                        remove_path_nofollow(&child_path)?;
                     }
                 }
                 continue;
             }
             if let Some(victim) = name.strip_prefix(".wh.") {
-                let victim_path = dest_dir.join(parent).join(victim);
-                if victim_path.is_dir() {
-                    let _ = fs::remove_dir_all(&victim_path);
-                } else if victim_path.exists() || fs::symlink_metadata(&victim_path).is_ok() {
-                    let _ = fs::remove_file(&victim_path);
+                if victim.is_empty()
+                    || victim == "."
+                    || victim == ".."
+                    || victim.contains('/')
+                    || victim.contains('\\')
+                {
+                    return Err(ImageError::UnsafeArchivePath(raw_path.display().to_string()));
                 }
+                ensure_components_confined(&dest_root, parent)?;
+                let victim_path = dest_root.join(parent).join(victim);
+                remove_path_nofollow(&victim_path)?;
                 continue;
             }
         }
 
-        let target = dest_dir.join(&rel);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        entry.unpack(&target)?;
+        safe_unpack_tar_entry(&dest_root, &rel, &mut entry)?;
     }
+    if limited.exceeded {
+        return Err(ImageError::InvalidManifest(format!(
+            "tar archive exceeds maximum unpacked size ({max_unpacked_bytes} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+/// Reader wrapper that enforces a strict byte cap during streaming tar decompression.
+pub(crate) struct LimitedTarReader<R: Read> {
+    inner: R,
+    read_bytes: u64,
+    limit: u64,
+    pub(crate) exceeded: bool,
+}
+
+impl<R: Read> LimitedTarReader<R> {
+    pub(crate) fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read_bytes: 0,
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedTarReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        if self.read_bytes > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("archive stream exceeds maximum size ({} bytes)", self.limit),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Removes a path without following symlinks (`symlink_metadata` reports `is_dir() == false` for symlinks).
+fn remove_path_nofollow(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(path);
+            } else {
+                let _ = fs::remove_file(path);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Ensures every existing ancestor/component under `dest_root` stays strictly inside `dest_root`
+/// and never traverses through a symlink pointing outside the extraction root.
+pub(crate) fn ensure_components_confined(dest_root: &Path, rel: &Path) -> Result<()> {
+    let mut cur = dest_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let resolved = fs::canonicalize(&cur).map_err(|_| {
+                            ImageError::UnsafeArchivePath(rel.display().to_string())
+                        })?;
+                        if !resolved.starts_with(dest_root) {
+                            return Err(ImageError::UnsafeArchivePath(rel.display().to_string()));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ImageError::UnsafeArchivePath(rel.display().to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a tar symlink target relative to `entry_rel` so it cannot escape `dest_root`.
+fn validate_symlink_target(entry_rel: &Path, target: &Path) -> Result<()> {
+    if target.is_absolute()
+        || target
+            .components()
+            .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(ImageError::UnsafeArchivePath(format!(
+            "{} -> {}",
+            entry_rel.display(),
+            target.display()
+        )));
+    }
+    let mut depth: isize = entry_rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count() as isize
+        })
+        .unwrap_or(0);
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(ImageError::UnsafeArchivePath(format!(
+                        "{} -> {}",
+                        entry_rel.display(),
+                        target.display()
+                    )));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(ImageError::UnsafeArchivePath(format!(
+                    "{} -> {}",
+                    entry_rel.display(),
+                    target.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates and safely unpacks a single tar entry into `dest_root`, rejecting any symlink or
+/// hardlink that escapes `dest_root` and preventing writes through pre-existing symlinks.
+pub(crate) fn safe_unpack_tar_entry<R: Read>(
+    dest_root: &Path,
+    rel: &Path,
+    entry: &mut tar::Entry<'_, R>,
+) -> Result<()> {
+    let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+    ensure_components_confined(dest_root, parent_rel)?;
+
+    let entry_type = entry.header().entry_type();
+    if entry_type.is_symlink() {
+        let link_name = entry
+            .link_name()?
+            .ok_or_else(|| ImageError::UnsafeArchivePath(rel.display().to_string()))?;
+        validate_symlink_target(rel, &link_name)?;
+    } else if entry_type.is_hard_link() {
+        let link_name = entry
+            .link_name()?
+            .ok_or_else(|| ImageError::UnsafeArchivePath(rel.display().to_string()))?;
+        let clean_link = sanitize_archive_path(&link_name)?;
+        if clean_link.as_os_str().is_empty() {
+            return Err(ImageError::UnsafeArchivePath(link_name.display().to_string()));
+        }
+        ensure_components_confined(dest_root, &clean_link)?;
+        let link_target = dest_root.join(&clean_link);
+        if let Ok(meta) = fs::symlink_metadata(&link_target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(ImageError::UnsafeArchivePath(link_name.display().to_string()));
+        }
+    }
+
+    let target = dest_root.join(rel);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Remove any pre-existing symlink at `target` so unpacking never writes through it.
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        fs::remove_file(&target)?;
+    }
+    entry.unpack(&target)?;
     Ok(())
 }
 
@@ -755,4 +949,125 @@ pub(crate) fn sanitize_archive_path(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(clean)
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use tar::{Builder, EntryType, Header};
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/test-image")
+            .join(format!("{tag}-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn oci_tar_rejects_escaping_symlink_and_hardlink() {
+        let dir = test_dir("oci-tar-link-escape");
+        let dest = dir.join("rootfs");
+        fs::create_dir_all(&dest).unwrap();
+
+        // 1. Absolute symlink target must be rejected.
+        let mut buf = Vec::new();
+        {
+            let mut b = Builder::new(&mut buf);
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "bad-abs", "/etc/passwd").unwrap();
+            b.finish().unwrap();
+        }
+        assert!(matches!(
+            extract_oci_tar_reader(&buf[..], &dest),
+            Err(ImageError::UnsafeArchivePath(_))
+        ));
+
+        // 2. Relative symlink escaping root must be rejected.
+        let mut buf2 = Vec::new();
+        {
+            let mut b = Builder::new(&mut buf2);
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "sub/bad-rel", "../../outside.txt").unwrap();
+            b.finish().unwrap();
+        }
+        assert!(matches!(
+            extract_oci_tar_reader(&buf2[..], &dest),
+            Err(ImageError::UnsafeArchivePath(_))
+        ));
+
+        // 3. Hardlink escaping root must be rejected.
+        let mut buf3 = Vec::new();
+        {
+            let mut b = Builder::new(&mut buf3);
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Link);
+            h.set_size(0);
+            h.set_mode(0o644);
+            b.append_link(&mut h, "hl", "../outside.txt").unwrap();
+            b.finish().unwrap();
+        }
+        assert!(matches!(
+            extract_oci_tar_reader(&buf3[..], &dest),
+            Err(ImageError::UnsafeArchivePath(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oci_whiteout_never_follows_symlink_to_delete_host_files() {
+        let dir = test_dir("oci-whiteout-symlink");
+        let host_dir = dir.join("host_secret_dir");
+        fs::create_dir_all(&host_dir).unwrap();
+        let host_file = host_dir.join("important.txt");
+        fs::write(&host_file, b"DO_NOT_DELETE").unwrap();
+
+        let dest = dir.join("rootfs");
+        fs::create_dir_all(&dest).unwrap();
+        // Pre-plant a symlink inside rootfs pointing to a host directory.
+        std::os::unix::fs::symlink(&host_dir, dest.join("victim_link")).unwrap();
+
+        // Whiteout `.wh.victim_link` must unlink only the symlink and leave host_secret_dir intact.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = Builder::new(&mut tar_bytes);
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Regular);
+            h.set_size(0);
+            h.set_mode(0o644);
+            b.append_data(&mut h, ".wh.victim_link", &[][..]).unwrap();
+            b.finish().unwrap();
+        }
+        extract_oci_tar_reader(&tar_bytes[..], &dest).unwrap();
+        assert!(fs::symlink_metadata(dest.join("victim_link")).is_err());
+        assert_eq!(fs::read(&host_file).unwrap(), b"DO_NOT_DELETE");
+
+        // Opaque whiteout `.wh..wh..opq` inside a symlinked dir must be rejected as UnsafeArchivePath.
+        std::os::unix::fs::symlink(&host_dir, dest.join("link_dir")).unwrap();
+        let mut opq_tar = Vec::new();
+        {
+            let mut b = Builder::new(&mut opq_tar);
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Regular);
+            h.set_size(0);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "link_dir/.wh..wh..opq", &[][..]).unwrap();
+            b.finish().unwrap();
+        }
+        assert!(matches!(
+            extract_oci_tar_reader(&opq_tar[..], &dest),
+            Err(ImageError::UnsafeArchivePath(_))
+        ));
+        assert_eq!(fs::read(&host_file).unwrap(), b"DO_NOT_DELETE");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

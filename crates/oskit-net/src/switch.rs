@@ -35,9 +35,9 @@ use crate::port_forward::{BoundPortForward, PortForwardError, PortForwardManager
 use crate::stack::{spawn_gateway, GatewayConfig, GatewayHandle, NetworkDirectory, DEFAULT_TCP_BUFFER_SIZE};
 use crate::tap::NetBackendAttachment;
 use crate::wire::{
-    bind_tcp_stream_listener, eth_dst_mac, eth_src_mac, eth_type_and_offset,
+    bind_tcp_stream_listener, eth_dst_mac, eth_src_mac, eth_type_and_offset, format_mac,
     is_multicast_or_broadcast, read_frame, validate_mtu, write_frame, WireError, DEFAULT_MTU,
-    ETH_P_ARP, ETH_P_IPV4, GATEWAY_MAC,
+    ETH_P_ARP, ETH_P_IPV4, GATEWAY_MAC, MAX_FRAME_LEN, MIN_FRAME_LEN,
 };
 #[cfg(unix)]
 use crate::wire::bind_unix_stream_listener;
@@ -173,6 +173,7 @@ pub struct VirtualNetwork {
     directory: Arc<NetworkDirectory>,
     ports: RwLock<PortTable>,
     next_port_id: AtomicU64,
+    dropped_frames: AtomicU64,
     gateway: GatewayHandle,
     port_forwards: PortForwardManager,
     switch_tx: mpsc::Sender<Bytes>,
@@ -234,6 +235,7 @@ impl VirtualNetwork {
             directory,
             ports: RwLock::new(PortTable::new()),
             next_port_id: AtomicU64::new(1),
+            dropped_frames: AtomicU64::new(0),
             gateway,
             port_forwards: PortForwardManager::new(),
             switch_tx,
@@ -246,7 +248,7 @@ impl VirtualNetwork {
                 let Some(n) = weak_net.upgrade() else {
                     break;
                 };
-                n.dispatch_from_gateway(frame).await;
+                n.dispatch_from_gateway(frame);
             }
         });
         *net.gateway_forwarder.lock().expect("forwarder lock poisoned") = Some(handle);
@@ -293,6 +295,16 @@ impl VirtualNetwork {
         &self.dns_resolver
     }
 
+    /// Returns the total number of frames dropped due to queue congestion or invalid frame length.
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn record_drop(&self) {
+        self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Returns a metadata snapshot of this network.
     pub fn info(&self) -> NetworkInfo {
         let attached_vms = self.ports.read().expect("PortTable lock poisoned").vm_to_port.len();
@@ -315,6 +327,16 @@ impl VirtualNetwork {
             if table.vm_to_port.contains_key(&cfg.vm_id) {
                 return Err(NetError::VmAlreadyAttached(cfg.vm_id, self.name.clone()));
             }
+            if table.mac_to_port.contains_key(&cfg.mac) {
+                return Err(NetError::Io(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "MAC {} is already in use on network '{}'",
+                        format_mac(cfg.mac),
+                        self.name
+                    ),
+                )));
+            }
         }
         let ip = self
             .ipam
@@ -323,6 +345,33 @@ impl VirtualNetwork {
             .allocate(cfg.ip)?;
         let port_id = self.next_port_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<Bytes>(1024);
+
+        // Atomically check-and-insert under write lock to eliminate attach_vm TOCTOU races.
+        {
+            let mut table = self.ports.write().expect("PortTable lock poisoned");
+            if table.vm_to_port.contains_key(&cfg.vm_id) {
+                drop(table);
+                self.ipam.lock().expect("SubnetIpam lock poisoned").release(ip);
+                return Err(NetError::VmAlreadyAttached(cfg.vm_id, self.name.clone()));
+            }
+            if table.mac_to_port.contains_key(&cfg.mac) {
+                drop(table);
+                self.ipam.lock().expect("SubnetIpam lock poisoned").release(ip);
+                return Err(NetError::Io(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "MAC {} is already in use on network '{}'",
+                        format_mac(cfg.mac),
+                        self.name
+                    ),
+                )));
+            }
+            table.ports.insert(port_id, tx);
+            table.mac_to_port.insert(cfg.mac, port_id);
+            table.port_to_mac.insert(port_id, cfg.mac);
+            table.ip_to_port.insert(ip, port_id);
+            table.vm_to_port.insert(cfg.vm_id.clone(), (port_id, cfg.mac, ip));
+        }
 
         let lease = DhcpLease::new(
             ip,
@@ -355,15 +404,6 @@ impl VirtualNetwork {
             ip,
             &cfg.aliases,
         );
-
-        {
-            let mut table = self.ports.write().expect("PortTable lock poisoned");
-            table.ports.insert(port_id, tx);
-            table.mac_to_port.insert(cfg.mac, port_id);
-            table.port_to_mac.insert(port_id, cfg.mac);
-            table.ip_to_port.insert(ip, port_id);
-            table.vm_to_port.insert(cfg.vm_id.clone(), (port_id, cfg.mac, ip));
-        }
 
         Ok(VmAttachment {
             network: Arc::clone(self),
@@ -425,23 +465,14 @@ impl VirtualNetwork {
         self.detach_vm_sync(vm_id);
     }
 
-    fn detach_vm_sync(&self, vm_id: &str) {
+    pub(crate) fn detach_vm_sync(&self, vm_id: &str) {
         let removed = {
             let mut table = self.ports.write().expect("PortTable lock poisoned");
             if let Some((port_id, mac, ip)) = table.vm_to_port.remove(vm_id) {
                 table.ports.remove(&port_id);
-                let learned_mac = table.port_to_mac.remove(&port_id);
-                if table.mac_to_port.get(&mac) == Some(&port_id) {
-                    table.mac_to_port.remove(&mac);
-                }
-                if let Some(lm) = learned_mac {
-                    if table.mac_to_port.get(&lm) == Some(&port_id) {
-                        table.mac_to_port.remove(&lm);
-                    }
-                }
-                if table.ip_to_port.get(&ip) == Some(&port_id) {
-                    table.ip_to_port.remove(&ip);
-                }
+                table.port_to_mac.remove(&port_id);
+                table.mac_to_port.retain(|_, &mut pid| pid != port_id);
+                table.ip_to_port.retain(|_, &mut pid| pid != port_id);
                 Some((mac, ip))
             } else {
                 None
@@ -464,21 +495,51 @@ impl VirtualNetwork {
     }
 
     /// Dispatches a frame sent by VM port `src_port` with zero-copy `Bytes` cloning.
+    ///
+    /// Uses non-blocking `try_send` (standard L2 tail-drop on full queues) so a slow VM
+    /// or gateway queue can never cause head-of-line blocking or circular channel deadlocks.
     pub async fn dispatch_from_port(&self, src_port: PortId, frame: Bytes) {
+        if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame.len()) {
+            self.record_drop();
+            warn!(
+                network_id = %self.id,
+                src_port,
+                len = frame.len(),
+                max = MAX_FRAME_LEN,
+                "dropping invalid-length frame from VM port"
+            );
+            return;
+        }
         let Some(dst_mac) = eth_dst_mac(&frame) else {
             return;
         };
         if let Some(src_mac) = eth_src_mac(&frame) {
-            let mut table = self.ports.write().expect("PortTable lock poisoned");
-            table.mac_to_port.insert(src_mac, src_port);
-            table.port_to_mac.insert(src_port, src_mac);
-            drop(table);
+            let needs_mac_update = {
+                let table = self.ports.read().expect("PortTable lock poisoned");
+                table.mac_to_port.get(&src_mac) != Some(&src_port)
+                    || table.port_to_mac.get(&src_port) != Some(&src_mac)
+            };
+            if needs_mac_update {
+                let mut table = self.ports.write().expect("PortTable lock poisoned");
+                // Do not let a port overwrite a MAC owned by another active port.
+                if table
+                    .mac_to_port
+                    .get(&src_mac)
+                    .is_none_or(|&owner| owner == src_port)
+                {
+                    table.mac_to_port.insert(src_mac, src_port);
+                    table.port_to_mac.insert(src_port, src_mac);
+                }
+            }
             self.learn_ip_mac(src_port, &frame, src_mac);
         }
 
         // Unicast directly to gateway MAC bypasses peer VM ports.
         if dst_mac == self.gateway_mac {
-            let _ = self.gateway.frame_in_tx.send(frame).await;
+            if let Err(mpsc::error::TrySendError::Full(_)) = self.gateway.frame_in_tx.try_send(frame)
+            {
+                self.record_drop();
+            }
             return;
         }
 
@@ -494,13 +555,18 @@ impl VirtualNetwork {
                     .collect()
             };
             for peer_tx in peers {
-                let _ = peer_tx.try_send(frame.clone());
+                if let Err(mpsc::error::TrySendError::Full(_)) = peer_tx.try_send(frame.clone()) {
+                    self.record_drop();
+                }
             }
-            let _ = self.gateway.frame_in_tx.send(frame).await;
+            if let Err(mpsc::error::TrySendError::Full(_)) = self.gateway.frame_in_tx.try_send(frame)
+            {
+                self.record_drop();
+            }
             return;
         }
 
-        // Known unicast peer VM: zero-copy L2 bypass directly to peer channel!
+        // Known unicast peer VM: zero-copy L2 bypass directly to peer channel (tail-drop on full).
         let dst_ip = Self::extract_target_ipv4(&frame);
         let peer_target = {
             let table = self.ports.read().expect("PortTable lock poisoned");
@@ -511,7 +577,9 @@ impl VirtualNetwork {
                 .and_then(|pid| table.ports.get(&pid).cloned())
         };
         if let Some(peer_tx) = peer_target {
-            let _ = peer_tx.send(frame).await;
+            if let Err(mpsc::error::TrySendError::Full(_)) = peer_tx.try_send(frame) {
+                self.record_drop();
+            }
             return;
         }
 
@@ -526,12 +594,26 @@ impl VirtualNetwork {
                 .collect()
         };
         for peer_tx in peers {
-            let _ = peer_tx.try_send(frame.clone());
+            if let Err(mpsc::error::TrySendError::Full(_)) = peer_tx.try_send(frame.clone()) {
+                self.record_drop();
+            }
         }
-        let _ = self.gateway.frame_in_tx.send(frame).await;
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.gateway.frame_in_tx.try_send(frame) {
+            self.record_drop();
+        }
     }
 
-    async fn dispatch_from_gateway(&self, mut frame: Bytes) {
+    fn dispatch_from_gateway(&self, mut frame: Bytes) {
+        if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame.len()) {
+            self.record_drop();
+            warn!(
+                network_id = %self.id,
+                len = frame.len(),
+                max = MAX_FRAME_LEN,
+                "dropping invalid-length frame from gateway"
+            );
+            return;
+        }
         let Some(dst_mac) = eth_dst_mac(&frame) else {
             return;
         };
@@ -541,7 +623,9 @@ impl VirtualNetwork {
                 table.ports.values().cloned().collect()
             };
             for tx in all_peers {
-                let _ = tx.try_send(frame.clone());
+                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame.clone()) {
+                    self.record_drop();
+                }
             }
             return;
         }
@@ -564,7 +648,9 @@ impl VirtualNetwork {
                     frame = Bytes::from(buf);
                 }
             }
-            let _ = tx.send(frame).await;
+            if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame) {
+                self.record_drop();
+            }
         }
     }
 
@@ -600,14 +686,37 @@ impl VirtualNetwork {
             }
             _ => return,
         };
-        if ip.is_unspecified() || ip == self.gateway_ip || ip == self.host_alias_ip {
+        if ip.is_unspecified()
+            || ip == self.gateway_ip
+            || ip == self.host_alias_ip
+            || !self.subnet.contains(ip)
+        {
             return;
         }
-        if let Ok(mut map) = self.directory.ip_to_mac.write() {
-            map.insert(ip, src_mac);
+        // Fast-path under read locks to avoid write contention on every frame, and prevent
+        // source-IP spoofing from hijacking an IP already bound to a different VM port.
+        let (need_port_insert, allowed) = {
+            let table = self.ports.read().expect("PortTable lock poisoned");
+            match table.ip_to_port.get(&ip).copied() {
+                Some(owner) if owner == src_port => (false, true),
+                Some(_) => (false, false),
+                None => (true, true),
+            }
+        };
+        if !allowed {
+            return;
         }
-        if let Ok(mut table) = self.ports.write() {
-            table.ip_to_port.insert(ip, src_port);
+        if need_port_insert && let Ok(mut table) = self.ports.write() {
+            table.ip_to_port.entry(ip).or_insert(src_port);
+        }
+        let need_dir_update = self
+            .directory
+            .ip_to_mac
+            .read()
+            .ok()
+            .is_none_or(|map| map.get(&ip) != Some(&src_mac));
+        if need_dir_update && let Ok(mut map) = self.directory.ip_to_mac.write() {
+            map.insert(ip, src_mac);
         }
     }
 
@@ -630,11 +739,26 @@ impl VirtualNetwork {
 
 impl Drop for VirtualNetwork {
     fn drop(&mut self) {
+        self.port_forwards.shutdown_all_sync();
         let _ = self.gateway.shutdown_tx.send(true);
         if let Ok(mut guard) = self.gateway_forwarder.lock() {
             if let Some(h) = guard.take() {
                 h.abort();
             }
+        }
+        self.dns_registry.remove_network(&self.id);
+        if let Ok(mut table) = self.ports.write() {
+            table.ports.clear();
+            table.mac_to_port.clear();
+            table.port_to_mac.clear();
+            table.ip_to_port.clear();
+            table.vm_to_port.clear();
+        }
+        if let Ok(mut leases) = self.directory.dhcp_leases.write() {
+            leases.clear();
+        }
+        if let Ok(mut map) = self.directory.ip_to_mac.write() {
+            map.clear();
         }
     }
 }
@@ -734,10 +858,18 @@ impl VmAttachment {
         &self,
         socket_path: &Path,
     ) -> Result<(NetBackendAttachment, StreamServerHandle), NetError> {
-        let listener = bind_unix_stream_listener(socket_path)?;
         let rx = self
             .take_rx()
             .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "endpoint already wired"))?;
+        let listener = match bind_unix_stream_listener(socket_path) {
+            Ok(l) => l,
+            Err(e) => {
+                if let Ok(mut guard) = self.rx.lock() {
+                    *guard = Some(rx);
+                }
+                return Err(e.into());
+            }
+        };
         let (stop_tx, stop_rx) = watch::channel(false);
         let network = Arc::clone(&self.network);
         let port_id = self.port_id;
@@ -754,13 +886,14 @@ impl VmAttachment {
         ));
         Ok((
             NetBackendAttachment::StreamUnix {
-                socket_path: path_owned,
+                socket_path: path_owned.clone(),
                 mac: self.mac,
                 mtu: self.network.mtu(),
             },
             StreamServerHandle {
                 stop_tx,
                 task: Some(task),
+                socket_path: Some(path_owned),
             },
         ))
     }
@@ -771,10 +904,18 @@ impl VmAttachment {
         &self,
         port: u16,
     ) -> Result<(NetBackendAttachment, StreamServerHandle), NetError> {
-        let (listener, addr) = bind_tcp_stream_listener(port).await?;
         let rx = self
             .take_rx()
             .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "endpoint already wired"))?;
+        let (listener, addr) = match bind_tcp_stream_listener(port).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Ok(mut guard) = self.rx.lock() {
+                    *guard = Some(rx);
+                }
+                return Err(e.into());
+            }
+        };
         let (stop_tx, stop_rx) = watch::channel(false);
         let network = Arc::clone(&self.network);
         let port_id = self.port_id;
@@ -791,13 +932,26 @@ impl VmAttachment {
             StreamServerHandle {
                 stop_tx,
                 task: Some(task),
+                #[cfg(unix)]
+                socket_path: None,
             },
         ))
     }
 
     /// Detaches the VM and releases all associated port forwards, IP lease, and DNS records.
     pub async fn detach(self) {
+        if let Ok(mut guard) = self.rx.lock() {
+            let _ = guard.take();
+        }
         self.network.detach_vm(&self.vm_id).await;
+    }
+
+    /// Synchronously detaches switch port, IP lease, and DNS records (does not await port-forward tasks).
+    pub fn detach_sync(&self) {
+        if let Ok(mut guard) = self.rx.lock() {
+            let _ = guard.take();
+        }
+        self.network.detach_vm_sync(&self.vm_id);
     }
 }
 
@@ -805,6 +959,8 @@ impl VmAttachment {
 pub struct StreamServerHandle {
     stop_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    socket_path: Option<std::path::PathBuf>,
 }
 
 impl StreamServerHandle {
@@ -814,6 +970,10 @@ impl StreamServerHandle {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        #[cfg(unix)]
+        if let Some(path) = self.socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -822,6 +982,10 @@ impl Drop for StreamServerHandle {
         let _ = self.stop_tx.send(true);
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+        #[cfg(unix)]
+        if let Some(path) = self.socket_path.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -850,6 +1014,23 @@ impl MemoryVmEndpoint {
     }
 }
 
+fn is_fatal_accept_error(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        if let Some(code) = e.raw_os_error() {
+            return matches!(code, libc::EBADF | libc::EINVAL | libc::ENOTSOCK);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(code) = e.raw_os_error() {
+            return matches!(code, 10009 | 10022 | 10038);
+        }
+    }
+    let _ = e;
+    false
+}
+
 #[cfg(unix)]
 async fn run_unix_accept_loop(
     listener: UnixListener,
@@ -875,9 +1056,20 @@ async fn run_unix_accept_loop(
                     Ok((stream, _)) => {
                         pump_framed_stream(stream, &network, port_id, &mut rx, &mut stop_rx).await;
                     }
-                    Err(e) => {
-                        warn!(error = %e, path = %socket_path.display(), "unix stream accept error");
+                    Err(e) if is_fatal_accept_error(&e) => {
+                        warn!(error = %e, path = %socket_path.display(), "unix stream accept fatal error");
                         break;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, path = %socket_path.display(), "transient unix stream accept error; continuing");
+                        tokio::select! {
+                            res = stop_rx.changed() => {
+                                if res.is_err() || *stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
                     }
                 }
             }
@@ -913,9 +1105,20 @@ async fn run_tcp_accept_loop(
                         let _ = crate::wire::configure_fast_tcp(&stream);
                         pump_framed_stream(stream, &network, port_id, &mut rx, &mut stop_rx).await;
                     }
-                    Err(e) => {
-                        warn!(error = %e, "TCP stream accept error");
+                    Err(e) if is_fatal_accept_error(&e) => {
+                        warn!(error = %e, "TCP stream accept fatal error");
                         break;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "transient TCP stream accept error; continuing");
+                        tokio::select! {
+                            res = stop_rx.changed() => {
+                                if res.is_err() || *stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
                     }
                 }
             }
@@ -965,16 +1168,37 @@ async fn pump_framed_stream<S>(
             outbound = rx.recv() => {
                 match outbound {
                     Some(frame) => {
-                        if write_frame(&mut wr, &frame).await.is_err() {
-                            break;
+                        let mut wrote_any = false;
+                        if (MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame.len()) {
+                            match write_frame(&mut wr, &frame).await {
+                                Ok(()) => wrote_any = true,
+                                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                                    network.record_drop();
+                                    warn!(error = %e, port_id, len = frame.len(), "dropping invalid outbound stream frame without disconnecting QEMU");
+                                }
+                                Err(_) => break,
+                            }
+                        } else {
+                            network.record_drop();
+                            warn!(port_id, len = frame.len(), max = MAX_FRAME_LEN, "dropping oversized/undersized outbound stream frame without disconnecting QEMU");
                         }
                         // Drain any immediately queued frames before flushing to coalesce syscalls.
                         while let Ok(more) = rx.try_recv() {
-                            if write_frame(&mut wr, &more).await.is_err() {
-                                return;
+                            if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&more.len()) {
+                                network.record_drop();
+                                warn!(port_id, len = more.len(), max = MAX_FRAME_LEN, "dropping oversized/undersized outbound stream frame without disconnecting QEMU");
+                                continue;
+                            }
+                            match write_frame(&mut wr, &more).await {
+                                Ok(()) => wrote_any = true,
+                                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                                    network.record_drop();
+                                    warn!(error = %e, port_id, len = more.len(), "dropping invalid outbound stream frame without disconnecting QEMU");
+                                }
+                                Err(_) => return,
                             }
                         }
-                        if tokio::io::AsyncWriteExt::flush(&mut wr).await.is_err() {
+                        if wrote_any && tokio::io::AsyncWriteExt::flush(&mut wr).await.is_err() {
                             break;
                         }
                     }
@@ -1051,10 +1275,11 @@ impl NetworkManager {
 
     /// Creates a new custom virtual network with non-overlapping IPAM subnet allocation.
     pub fn create_network(&self, cfg: NetworkConfig) -> Result<Arc<VirtualNetwork>, NetError> {
+        let name = cfg.name.clone();
         {
             let names = self.name_to_id.read().expect("name_to_id lock poisoned");
-            if names.contains_key(&cfg.name) {
-                return Err(NetError::NetworkExists(cfg.name));
+            if names.contains_key(&name) {
+                return Err(NetError::NetworkExists(name));
             }
         }
         let subnet = {
@@ -1076,15 +1301,23 @@ impl NetworkManager {
                 return Err(e);
             }
         };
-        let name = net.name().to_string();
-        self.networks_by_id
-            .write()
-            .expect("networks_by_id lock poisoned")
-            .insert(id.clone(), Arc::clone(&net));
-        self.name_to_id
-            .write()
-            .expect("name_to_id lock poisoned")
-            .insert(name, id);
+        // Atomically insert into both maps under write locks (consistent lock order: networks_by_id -> name_to_id).
+        {
+            let mut nets = self.networks_by_id.write().expect("networks_by_id lock poisoned");
+            let mut names = self.name_to_id.write().expect("name_to_id lock poisoned");
+            if names.contains_key(&name) {
+                drop(names);
+                drop(nets);
+                self.subnet_pool
+                    .lock()
+                    .expect("SubnetPool lock poisoned")
+                    .release(subnet);
+                drop(net);
+                return Err(NetError::NetworkExists(name));
+            }
+            nets.insert(id.clone(), Arc::clone(&net));
+            names.insert(name, id);
+        }
         Ok(net)
     }
 
@@ -1111,26 +1344,32 @@ impl NetworkManager {
 
     /// Deletes a custom network when no VMs remain attached.
     pub async fn remove_network(&self, name_or_id: &str) -> Result<(), NetError> {
-        let net = self
-            .get_network(name_or_id)
-            .ok_or_else(|| NetError::NetworkNotFound(name_or_id.to_string()))?;
-        if net.id() == self.default_id {
-            return Err(NetError::CannotRemoveDefaultNetwork);
-        }
-        if net.info().attached_vms > 0 {
-            return Err(NetError::NetworkBusy(net.name().to_string()));
-        }
-        let id = net.id().to_string();
-        let name = net.name().to_string();
-        let subnet = net.subnet();
-        self.networks_by_id
-            .write()
-            .expect("networks_by_id lock poisoned")
-            .remove(&id);
-        self.name_to_id
-            .write()
-            .expect("name_to_id lock poisoned")
-            .remove(&name);
+        let (net, subnet) = {
+            let mut nets = self.networks_by_id.write().expect("networks_by_id lock poisoned");
+            let mut names = self.name_to_id.write().expect("name_to_id lock poisoned");
+            let id = if nets.contains_key(name_or_id) {
+                name_or_id.to_string()
+            } else if let Some(mapped) = names.get(name_or_id) {
+                mapped.clone()
+            } else {
+                return Err(NetError::NetworkNotFound(name_or_id.to_string()));
+            };
+            if id == self.default_id {
+                return Err(NetError::CannotRemoveDefaultNetwork);
+            }
+            let net = nets
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| NetError::NetworkNotFound(name_or_id.to_string()))?;
+            if net.info().attached_vms > 0 {
+                return Err(NetError::NetworkBusy(net.name().to_string()));
+            }
+            let name = net.name().to_string();
+            let subnet = net.subnet();
+            nets.remove(&id);
+            names.remove(&name);
+            (net, subnet)
+        };
         self.subnet_pool
             .lock()
             .expect("SubnetPool lock poisoned")

@@ -28,19 +28,26 @@ pub use dhcp::{
 };
 pub use dns::{
     build_dns_query, load_host_upstreams, normalize_dns_name, parse_a_answers, parse_question,
-    parse_resolv_conf, DnsRegistry, DnsResolver, HOST_DOCKER_INTERNAL, HOST_OSKIT_INTERNAL,
-    QTYPE_A, QTYPE_AAAA, RCODE_NOERROR, RCODE_REFUSED, RCODE_SERVFAIL,
+    parse_resolv_conf, parse_scutil_dns, parse_windows_dns_output, truncate_dns_udp_reply,
+    DnsRegistry, DnsResolver, HOST_DOCKER_INTERNAL, HOST_OSKIT_INTERNAL,
+    MAX_CONCURRENT_UPSTREAM_DNS, QTYPE_A, QTYPE_AAAA, RCODE_NOERROR, RCODE_REFUSED, RCODE_SERVFAIL,
 };
 pub use ipam::{
     IpamError, Ipv4Subnet, SubnetIpam, SubnetPool, DEFAULT_BRIDGE_GATEWAY,
     DEFAULT_BRIDGE_HOST_ALIAS, DEFAULT_BRIDGE_SUBNET,
 };
-pub use nat::{NatDecision, NatPolicy, TcpDnatTable, TcpFlowKey, UdpFlowKey, UdpNatEngine};
+pub use nat::{
+    NatDecision, NatPolicy, TcpDnatTable, TcpFlowKey, UdpFlowKey, UdpNatEngine,
+    MAX_INBOUND_UDP_MAPPINGS, MAX_UDP_NAT_FLOWS,
+};
 pub use port_forward::{
     BoundPortForward, InboundTcpCmd, InboundUdpCmd, PortForwardError, PortForwardManager,
     PortForwardSpec, Protocol,
 };
-pub use stack::{spawn_gateway, GatewayConfig, GatewayHandle, NetworkDirectory, DEFAULT_TCP_BUFFER_SIZE};
+pub use stack::{
+    spawn_gateway, GatewayConfig, GatewayHandle, NetworkDirectory, DEFAULT_TCP_BUFFER_SIZE,
+    MAX_CONCURRENT_TCP_RELAYS,
+};
 pub use switch::{
     MemoryVmEndpoint, NetError, NetworkConfig, NetworkInfo, NetworkManager, StreamServerHandle,
     VirtualNetwork, VmAttachment, VmEndpointConfig, DEFAULT_BRIDGE_NAME,
