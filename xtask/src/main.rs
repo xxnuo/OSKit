@@ -799,8 +799,8 @@ fn fetch_latest_alpine_arm64_minirootfs() -> (String, Option<String>) {
     let yaml_res = Command::new("curl")
         .args(["-fsSL", "--retry", "2", "--max-time", "15", ALPINE_LATEST_ARM64_YAML])
         .output();
-    if let Ok(out) = yaml_res {
-        if out.status.success() {
+    if let Ok(out) = yaml_res
+        && out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             let mut in_minirootfs = false;
             let mut file_name: Option<String> = None;
@@ -835,7 +835,6 @@ fn fetch_latest_alpine_arm64_minirootfs() -> (String, Option<String>) {
                 return (url, sha256);
             }
         }
-    }
     (
         ALPINE_FALLBACK_ARM64_URL.to_string(),
         Some(ALPINE_FALLBACK_ARM64_SHA256.to_string()),
@@ -1003,12 +1002,11 @@ fn populate_alpine_rootfs(
                 ])
                 .stdout(Stdio::null())
                 .status();
-            if let Ok(status) = created {
-                if status.success() {
+            if let Ok(status) = created
+                && status.success() {
                     export_docker_container(&bare_name, rootfs_dir)?;
                     exported = true;
                 }
-            }
             drop(guard);
         }
 
@@ -1703,14 +1701,13 @@ fn build_or_locate_oskit_bin(
     let triple = target.cargo_triple();
     let exe = target.exe_name();
 
-    if target == DistTarget::LinuxAmd64 {
-        if let Some(p) = explicit_linux_x64_bin {
+    if target == DistTarget::LinuxAmd64
+        && let Some(p) = explicit_linux_x64_bin {
             if !p.is_file() {
                 bail!("oskit binary not found: {}", p.display());
             }
             return Ok(Some((p.to_path_buf(), triple)));
         }
-    }
 
     if !skip_build {
         match target {
@@ -1813,11 +1810,9 @@ fn build_or_locate_oskit_bin(
     }
 
     if target == DistTarget::LinuxAmd64 && env::consts::OS == "linux" && env::consts::ARCH == "x86_64"
-    {
-        if let Ok(found) = find_oskit_bin(root, None) {
+        && let Ok(found) = find_oskit_bin(root, None) {
             return Ok(Some((found, "x86_64-unknown-linux-gnu")));
         }
-    }
 
     Ok(None)
 }
