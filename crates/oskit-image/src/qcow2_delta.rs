@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -50,6 +50,16 @@ const QCOW2_MAX_L1_TABLE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BACKING_CHAIN_DEPTH: usize = 16;
 /// Maximum uncompressed byte size allowed when decompressing a `qcow2+zstd` delta blob (16 GiB).
 pub const MAX_DELTA_QCOW2_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Output buffer size when streaming compressed delta blobs to disk (512 KiB).
+const DELTA_PACK_OUT_BUF_BYTES: usize = 512 * 1024;
+/// Decompression buffer size for `qcow2+zstd` deltas (1 MiB).
+const DELTA_DECOMPRESS_BUF_BYTES: usize = 1024 * 1024;
+/// Maximum decompressed delta size decoded directly in memory before spilling to a temp file (64 MiB).
+const MAX_INMEM_DELTA_QCOW2_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum changed-cluster payload cached in memory during delta packing to avoid double reads (128 MiB).
+const MAX_DELTA_PACK_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum contiguous byte span coalesced into a single `pwrite` during in-place delta apply (8 MiB).
+const MAX_COALESCED_APPLY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Metadata produced when packing a `qcow2+zstd` delta disk layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,10 +289,55 @@ pub fn try_clone_raw_reflink(src_raw: &Path, dst_raw: &Path) -> Result<bool> {
     }
 }
 
+enum Qcow2DataSource {
+    File(File),
+    Memory(Vec<u8>),
+}
+
+impl Qcow2DataSource {
+    fn pread_exact_or_eof(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        match self {
+            Self::File(file) => pread_exact_or_eof(file, offset, dst),
+            Self::Memory(buf) => {
+                let Ok(off) = usize::try_from(offset) else {
+                    return Ok(0);
+                };
+                if off >= buf.len() {
+                    return Ok(0);
+                }
+                let avail = (buf.len() - off).min(dst.len());
+                dst[..avail].copy_from_slice(&buf[off..off + avail]);
+                Ok(avail)
+            }
+        }
+    }
+
+    fn memory_slice(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        match self {
+            Self::File(_) => None,
+            Self::Memory(buf) => {
+                let off = usize::try_from(offset).ok()?;
+                let end = off.checked_add(len)?;
+                buf.get(off..end)
+            }
+        }
+    }
+}
+
+/// Reusable scratch buffers for `Qcow2Reader` to eliminate per-cluster heap allocations
+/// and redundant L2 table reads across sequential cluster operations.
+struct Qcow2ReadScratch {
+    cached_l1_idx: Option<usize>,
+    l2_buf: Vec<u8>,
+    cluster_scratch: Vec<u8>,
+    comp_buf: Vec<u8>,
+    backing: Option<Box<Qcow2ReadScratch>>,
+}
+
 /// Pure-Rust reader for `qcow2` v2/v3 images (standard L2, `extended_l2=on`, deflate/zstd clusters),
 /// with optional cycle-checked and depth-bounded backing-file chain resolution.
 struct Qcow2Reader {
-    file: File,
+    source: Qcow2DataSource,
     file_len: u64,
     cluster_bits: u32,
     cluster_size: u64,
@@ -307,6 +362,13 @@ impl Qcow2Reader {
     fn open_ignore_backing(path: &Path) -> Result<Self> {
         let mut visited = HashSet::new();
         Self::open_inner(path, false, None, 0, &mut visited)
+    }
+
+    /// Opens an already-loaded `Qcow2DataSource` (in-memory or file) without following any
+    /// `backing_file` reference, enforcing the exact same header and L1 bounds validation.
+    fn open_source_ignore_backing(source: Qcow2DataSource, file_len: u64) -> Result<Self> {
+        let mut visited = HashSet::new();
+        Self::parse_from_source(source, file_len, None, false, None, 0, &mut visited)
     }
 
     /// Opens a local qcow2 overlay and safely resolves any intermediate qcow2 `backing_file` chain
@@ -346,6 +408,26 @@ impl Qcow2Reader {
             )));
         }
         let file_len = meta.len();
+        Self::parse_from_source(
+            Qcow2DataSource::File(file),
+            file_len,
+            Some(path),
+            allow_backing,
+            stop_at_canon,
+            depth,
+            visited,
+        )
+    }
+
+    fn parse_from_source(
+        source: Qcow2DataSource,
+        file_len: u64,
+        path: Option<&Path>,
+        allow_backing: bool,
+        stop_at_canon: Option<&Path>,
+        depth: usize,
+        visited: &mut HashSet<PathBuf>,
+    ) -> Result<Self> {
         if file_len < 72 {
             return Err(ImageError::InvalidManifest(
                 "qcow2 image header truncated (< 72 bytes)".to_string(),
@@ -354,7 +436,7 @@ impl Qcow2Reader {
 
         let mut hdr = [0u8; 112];
         let hdr_read = file_len.min(112) as usize;
-        let got = pread_exact_or_eof(&file, 0, &mut hdr[..hdr_read])?;
+        let got = source.pread_exact_or_eof(0, &mut hdr[..hdr_read])?;
         if got < hdr_read || &hdr[0..4] != QCOW2_MAGIC {
             return Err(ImageError::InvalidManifest(
                 "invalid qcow2 magic header".to_string(),
@@ -471,7 +553,7 @@ impl Qcow2Reader {
             }
             l1_entries.reserve_exact(l1_size);
             let mut raw = vec![0u8; l1_table_bytes as usize];
-            let n = pread_exact_or_eof(&file, l1_table_offset, &mut raw)?;
+            let n = source.pread_exact_or_eof(l1_table_offset, &mut raw)?;
             if n < raw.len() {
                 return Err(ImageError::InvalidManifest(
                     "qcow2 L1 table truncated".to_string(),
@@ -497,7 +579,7 @@ impl Qcow2Reader {
                 None
             } else {
                 let mut bpath_bytes = vec![0u8; backing_size];
-                let n = pread_exact_or_eof(&file, backing_offset, &mut bpath_bytes)?;
+                let n = source.pread_exact_or_eof(backing_offset, &mut bpath_bytes)?;
                 if n < bpath_bytes.len() || bpath_bytes.contains(&0) {
                     return Err(ImageError::InvalidManifest(
                         "invalid or truncated qcow2 backing file path".to_string(),
@@ -517,7 +599,7 @@ impl Qcow2Reader {
                 let resolved_backing = if candidate.is_absolute() {
                     candidate.to_path_buf()
                 } else {
-                    path.parent()
+                    path.and_then(|p| p.parent())
                         .unwrap_or_else(|| Path::new("."))
                         .join(candidate)
                 };
@@ -553,7 +635,7 @@ impl Qcow2Reader {
         };
 
         Ok(Self {
-            file,
+            source,
             file_len,
             cluster_bits,
             cluster_size,
@@ -563,6 +645,16 @@ impl Qcow2Reader {
             compression_type,
             backing,
         })
+    }
+
+    fn new_scratch(&self) -> Qcow2ReadScratch {
+        Qcow2ReadScratch {
+            cached_l1_idx: None,
+            l2_buf: vec![0u8; self.cluster_size as usize],
+            cluster_scratch: Vec::new(),
+            comp_buf: Vec::new(),
+            backing: self.backing.as_deref().map(|b| Box::new(b.new_scratch())),
+        }
     }
 
     fn l2_entry_size(&self) -> usize {
@@ -596,7 +688,7 @@ impl Qcow2Reader {
             if l2_off == 0 {
                 continue;
             }
-            let got = pread_exact_or_eof(&self.file, l2_off, &mut l2_buf)?;
+            let got = self.source.pread_exact_or_eof(l2_off, &mut l2_buf)?;
             if got < l2_buf.len() {
                 return Err(ImageError::InvalidManifest(
                     "qcow2 L2 table truncated".to_string(),
@@ -633,15 +725,24 @@ impl Qcow2Reader {
     }
 
     /// Overlays allocated and explicitly zeroed ranges from this qcow2 (and any intermediate
-    /// qcow2 backing layers, bottom-up) onto `buf` (which already holds `base.raw` bytes).
-    fn overlay_onto_buffer(&self, start_offset: u64, buf: &mut [u8]) -> Result<()> {
+    /// qcow2 backing layers, bottom-up) onto `buf` (which already holds `base.raw` bytes),
+    /// reusing `scratch` to cache L2 tables and eliminate per-cluster heap allocations.
+    fn overlay_onto_buffer(
+        &self,
+        start_offset: u64,
+        buf: &mut [u8],
+        scratch: &mut Qcow2ReadScratch,
+    ) -> Result<()> {
         if buf.is_empty() || start_offset >= self.virtual_size {
             return Ok(());
         }
-        if let Some(ref backing) = self.backing {
-            let valid_backing = backing.virtual_size.saturating_sub(start_offset).min(buf.len() as u64) as usize;
+        if let (Some(backing), Some(bscratch)) = (self.backing.as_deref(), scratch.backing.as_deref_mut()) {
+            let valid_backing = backing
+                .virtual_size
+                .saturating_sub(start_offset)
+                .min(buf.len() as u64) as usize;
             if valid_backing > 0 {
-                backing.overlay_onto_buffer(start_offset, &mut buf[..valid_backing])?;
+                backing.overlay_onto_buffer(start_offset, &mut buf[..valid_backing], bscratch)?;
             }
         }
         if self.l1_entries.is_empty() {
@@ -654,9 +755,20 @@ impl Qcow2Reader {
         let first_c = start_offset / self.cluster_size;
         let last_c = (end_offset - 1) / self.cluster_size;
 
-        let mut cached_l1_idx: Option<usize> = None;
-        let mut l2_buf = vec![0u8; self.cluster_size as usize];
-        let mut cluster_scratch = vec![0u8; self.cluster_size as usize];
+        // Pending contiguous host read run for standard (non-extL2, non-compressed) clusters.
+        let mut pending_run: Option<(u64, usize, usize)> = None; // (host_off, dst_start, dst_end)
+        let flush_run = |run: &mut Option<(u64, usize, usize)>, dst_buf: &mut [u8]| -> Result<()> {
+            if let Some((host_off, dst_start, dst_end)) = run.take() {
+                let target = &mut dst_buf[dst_start..dst_end];
+                let got = self.source.pread_exact_or_eof(host_off, target)?;
+                if got < target.len() {
+                    return Err(ImageError::InvalidManifest(
+                        "qcow2 data cluster truncated".to_string(),
+                    ));
+                }
+            }
+            Ok(())
+        };
 
         for c_idx in first_c..=last_c {
             let l1_idx = (c_idx / l2_count) as usize;
@@ -665,31 +777,40 @@ impl Qcow2Reader {
             }
             let l2_off = self.l1_entries[l1_idx] & QCOW2_OFFSET_MASK;
             if l2_off == 0 {
+                flush_run(&mut pending_run, buf)?;
                 continue;
             }
-            if cached_l1_idx != Some(l1_idx) {
-                let got = pread_exact_or_eof(&self.file, l2_off, &mut l2_buf)?;
-                if got < l2_buf.len() {
+            if scratch.cached_l1_idx != Some(l1_idx) {
+                let got = self.source.pread_exact_or_eof(l2_off, &mut scratch.l2_buf)?;
+                if got < scratch.l2_buf.len() {
                     return Err(ImageError::InvalidManifest(
                         "qcow2 L2 table truncated".to_string(),
                     ));
                 }
-                cached_l1_idx = Some(l1_idx);
+                scratch.cached_l1_idx = Some(l1_idx);
             }
 
             let l2_idx = (c_idx % l2_count) as usize;
             let e_off = l2_idx * l2_entry_sz;
-            let desc = u64::from_be_bytes(l2_buf[e_off..e_off + 8].try_into().unwrap());
+            let desc = u64::from_be_bytes(scratch.l2_buf[e_off..e_off + 8].try_into().unwrap());
             let c_guest_start = c_idx * self.cluster_size;
             let c_valid = self.cluster_size.min(self.virtual_size - c_guest_start) as usize;
 
             if (desc & QCOW2_OFLAG_COMPRESSED) != 0 {
-                self.read_compressed_cluster(desc, &mut cluster_scratch[..c_valid])?;
+                flush_run(&mut pending_run, buf)?;
+                if scratch.cluster_scratch.len() < c_valid {
+                    scratch.cluster_scratch.resize(self.cluster_size as usize, 0);
+                }
+                self.read_compressed_cluster(
+                    desc,
+                    &mut scratch.cluster_scratch[..c_valid],
+                    &mut scratch.comp_buf,
+                )?;
                 let ov_start = start_offset.max(c_guest_start);
                 let ov_end = end_offset.min(c_guest_start + c_valid as u64);
                 let dst_slice =
                     &mut buf[(ov_start - start_offset) as usize..(ov_end - start_offset) as usize];
-                let src_slice = &cluster_scratch
+                let src_slice = &scratch.cluster_scratch
                     [(ov_start - c_guest_start) as usize..(ov_end - c_guest_start) as usize];
                 dst_slice.copy_from_slice(src_slice);
                 continue;
@@ -699,22 +820,32 @@ impl Qcow2Reader {
             if !self.ext_l2 {
                 let ov_start = start_offset.max(c_guest_start);
                 let ov_end = end_offset.min(c_guest_start + c_valid as u64);
-                let dst_slice =
-                    &mut buf[(ov_start - start_offset) as usize..(ov_end - start_offset) as usize];
+                let dst_start = (ov_start - start_offset) as usize;
+                let dst_end = (ov_end - start_offset) as usize;
                 if (desc & QCOW2_OFLAG_ZERO) != 0 {
-                    dst_slice.fill(0);
+                    flush_run(&mut pending_run, buf)?;
+                    buf[dst_start..dst_end].fill(0);
                 } else if host_off != 0 {
                     let read_off = host_off + (ov_start - c_guest_start);
-                    let got = pread_exact_or_eof(&self.file, read_off, dst_slice)?;
-                    if got < dst_slice.len() {
-                        return Err(ImageError::InvalidManifest(
-                            "qcow2 data cluster truncated".to_string(),
-                        ));
+                    match pending_run {
+                        Some((r_host, r_start, r_end))
+                            if r_end == dst_start
+                                && r_host + (r_end - r_start) as u64 == read_off =>
+                        {
+                            pending_run = Some((r_host, r_start, dst_end));
+                        }
+                        _ => {
+                            flush_run(&mut pending_run, buf)?;
+                            pending_run = Some((read_off, dst_start, dst_end));
+                        }
                     }
+                } else {
+                    flush_run(&mut pending_run, buf)?;
                 }
             } else {
+                flush_run(&mut pending_run, buf)?;
                 let bitmap =
-                    u64::from_be_bytes(l2_buf[e_off + 8..e_off + 16].try_into().unwrap());
+                    u64::from_be_bytes(scratch.l2_buf[e_off + 8..e_off + 16].try_into().unwrap());
                 let alloc_bits = (bitmap & 0xffff_ffff) as u32;
                 let zero_bits = (bitmap >> 32) as u32;
                 if alloc_bits == 0 && zero_bits == 0 {
@@ -745,7 +876,7 @@ impl Qcow2Reader {
                             ));
                         }
                         let read_off = host_off + (sub as u64) * sub_size + (ov_start - sub_start);
-                        let got = pread_exact_or_eof(&self.file, read_off, dst_slice)?;
+                        let got = self.source.pread_exact_or_eof(read_off, dst_slice)?;
                         if got < dst_slice.len() {
                             return Err(ImageError::InvalidManifest(
                                 "qcow2 extended L2 subcluster truncated".to_string(),
@@ -755,12 +886,17 @@ impl Qcow2Reader {
                 }
             }
         }
+        flush_run(&mut pending_run, buf)?;
         Ok(())
     }
 
-    /// Applies all allocated and explicitly zeroed clusters/subclusters in-place onto `target_raw`.
+    /// Applies all allocated and explicitly zeroed clusters/subclusters in-place onto `target_raw`,
+    /// coalescing contiguous data and zero runs and writing directly from in-memory slices when
+    /// available to avoid redundant copies and syscalls.
     fn apply_in_place(&self, target_raw: &File) -> Result<()> {
-        target_raw.set_len(self.virtual_size)?;
+        if target_raw.metadata()?.len() != self.virtual_size {
+            target_raw.set_len(self.virtual_size)?;
+        }
         if self.virtual_size == 0 || self.l1_entries.is_empty() {
             return Ok(());
         }
@@ -768,15 +904,56 @@ impl Qcow2Reader {
         let l2_entry_sz = self.l2_entry_size();
         let l2_count = self.l2_entries_per_cluster() as usize;
         let mut l2_buf = vec![0u8; self.cluster_size as usize];
-        let mut data_buf = vec![0u8; self.cluster_size as usize];
+        let mut data_buf = Vec::new();
+        let mut comp_buf = Vec::new();
         let zero_buf = vec![0u8; (self.cluster_size as usize).min(SPARSE_WRITE_BLOCK * 4)];
+
+        let mut pending_data: Option<(u64, u64, usize)> = None; // (guest_off, host_off, len)
+        let mut pending_zero: Option<(u64, usize)> = None; // (guest_off, len)
+        let is_mem = matches!(self.source, Qcow2DataSource::Memory(_));
+        let max_data_run = if is_mem {
+            MAX_COALESCED_APPLY_BYTES
+        } else {
+            DELTA_DECOMPRESS_BUF_BYTES.max(self.cluster_size as usize)
+        };
+
+        let flush_data = |pending: &mut Option<(u64, u64, usize)>,
+                          data_buf: &mut Vec<u8>|
+         -> Result<()> {
+            if let Some((g_off, h_off, len)) = pending.take() {
+                if let Some(mem_slice) = self.source.memory_slice(h_off, len) {
+                    pwrite_all(target_raw, g_off, mem_slice)?;
+                } else {
+                    if data_buf.len() < len {
+                        data_buf.resize(len, 0);
+                    }
+                    let n = self.source.pread_exact_or_eof(h_off, &mut data_buf[..len])?;
+                    if n < len {
+                        return Err(ImageError::InvalidManifest(
+                            "qcow2 data cluster truncated".to_string(),
+                        ));
+                    }
+                    pwrite_all(target_raw, g_off, &data_buf[..len])?;
+                }
+            }
+            Ok(())
+        };
+
+        let flush_zero = |pending: &mut Option<(u64, usize)>| -> Result<()> {
+            if let Some((g_off, len)) = pending.take() {
+                zero_range_in_raw(target_raw, g_off, len, &zero_buf)?;
+            }
+            Ok(())
+        };
 
         for (l1_idx, &l1_entry) in self.l1_entries.iter().enumerate() {
             let l2_off = l1_entry & QCOW2_OFFSET_MASK;
             if l2_off == 0 {
+                flush_data(&mut pending_data, &mut data_buf)?;
+                flush_zero(&mut pending_zero)?;
                 continue;
             }
-            let got = pread_exact_or_eof(&self.file, l2_off, &mut l2_buf)?;
+            let got = self.source.pread_exact_or_eof(l2_off, &mut l2_buf)?;
             if got < l2_buf.len() {
                 return Err(ImageError::InvalidManifest(
                     "qcow2 L2 table truncated".to_string(),
@@ -794,7 +971,12 @@ impl Qcow2Reader {
                 let valid = self.cluster_size.min(self.virtual_size - guest_off) as usize;
 
                 if (desc & QCOW2_OFLAG_COMPRESSED) != 0 {
-                    self.read_compressed_cluster(desc, &mut data_buf[..valid])?;
+                    flush_data(&mut pending_data, &mut data_buf)?;
+                    flush_zero(&mut pending_zero)?;
+                    if data_buf.len() < valid {
+                        data_buf.resize(self.cluster_size as usize, 0);
+                    }
+                    self.read_compressed_cluster(desc, &mut data_buf[..valid], &mut comp_buf)?;
                     pwrite_all(target_raw, guest_off, &data_buf[..valid])?;
                     continue;
                 }
@@ -802,17 +984,41 @@ impl Qcow2Reader {
                 let host_off = desc & QCOW2_OFFSET_MASK;
                 if !self.ext_l2 {
                     if (desc & QCOW2_OFLAG_ZERO) != 0 {
-                        zero_range_in_raw(target_raw, guest_off, valid, &zero_buf)?;
-                    } else if host_off != 0 {
-                        let n = pread_exact_or_eof(&self.file, host_off, &mut data_buf[..valid])?;
-                        if n < valid {
-                            return Err(ImageError::InvalidManifest(
-                                "qcow2 data cluster truncated".to_string(),
-                            ));
+                        flush_data(&mut pending_data, &mut data_buf)?;
+                        match pending_zero {
+                            Some((z_off, z_len))
+                                if z_off + (z_len as u64) == guest_off
+                                    && z_len + valid <= MAX_COALESCED_APPLY_BYTES =>
+                            {
+                                pending_zero = Some((z_off, z_len + valid));
+                            }
+                            _ => {
+                                flush_zero(&mut pending_zero)?;
+                                pending_zero = Some((guest_off, valid));
+                            }
                         }
-                        pwrite_all(target_raw, guest_off, &data_buf[..valid])?;
+                    } else if host_off != 0 {
+                        flush_zero(&mut pending_zero)?;
+                        match pending_data {
+                            Some((d_goff, d_hoff, d_len))
+                                if d_goff + (d_len as u64) == guest_off
+                                    && d_hoff + (d_len as u64) == host_off
+                                    && d_len + valid <= max_data_run =>
+                            {
+                                pending_data = Some((d_goff, d_hoff, d_len + valid));
+                            }
+                            _ => {
+                                flush_data(&mut pending_data, &mut data_buf)?;
+                                pending_data = Some((guest_off, host_off, valid));
+                            }
+                        }
+                    } else {
+                        flush_data(&mut pending_data, &mut data_buf)?;
+                        flush_zero(&mut pending_zero)?;
                     }
                 } else {
+                    flush_data(&mut pending_data, &mut data_buf)?;
+                    flush_zero(&mut pending_zero)?;
                     let bitmap =
                         u64::from_be_bytes(l2_buf[e_off + 8..e_off + 16].try_into().unwrap());
                     let alloc_bits = (bitmap & 0xffff_ffff) as u32;
@@ -827,13 +1033,21 @@ impl Qcow2Reader {
                                     .to_string(),
                             ));
                         }
-                        let n = pread_exact_or_eof(&self.file, host_off, &mut data_buf[..valid])?;
-                        if n < valid {
-                            return Err(ImageError::InvalidManifest(
-                                "qcow2 extended L2 cluster truncated".to_string(),
-                            ));
+                        if let Some(mem_slice) = self.source.memory_slice(host_off, valid) {
+                            pwrite_all(target_raw, guest_off, mem_slice)?;
+                        } else {
+                            if data_buf.len() < valid {
+                                data_buf.resize(self.cluster_size as usize, 0);
+                            }
+                            let n =
+                                self.source.pread_exact_or_eof(host_off, &mut data_buf[..valid])?;
+                            if n < valid {
+                                return Err(ImageError::InvalidManifest(
+                                    "qcow2 extended L2 cluster truncated".to_string(),
+                                ));
+                            }
+                            pwrite_all(target_raw, guest_off, &data_buf[..valid])?;
                         }
-                        pwrite_all(target_raw, guest_off, &data_buf[..valid])?;
                         continue;
                     }
                     let sub_size = self.cluster_size / 32;
@@ -854,26 +1068,39 @@ impl Qcow2Reader {
                                 ));
                             }
                             let sub_host_off = host_off + (sub as u64) * sub_size;
-                            let n = pread_exact_or_eof(
-                                &self.file,
-                                sub_host_off,
-                                &mut data_buf[..sub_len],
-                            )?;
-                            if n < sub_len {
-                                return Err(ImageError::InvalidManifest(
-                                    "qcow2 extended L2 subcluster truncated".to_string(),
-                                ));
+                            if let Some(mem_slice) = self.source.memory_slice(sub_host_off, sub_len)
+                            {
+                                pwrite_all(target_raw, sub_guest_off, mem_slice)?;
+                            } else {
+                                if data_buf.len() < sub_len {
+                                    data_buf.resize(self.cluster_size as usize, 0);
+                                }
+                                let n = self
+                                    .source
+                                    .pread_exact_or_eof(sub_host_off, &mut data_buf[..sub_len])?;
+                                if n < sub_len {
+                                    return Err(ImageError::InvalidManifest(
+                                        "qcow2 extended L2 subcluster truncated".to_string(),
+                                    ));
+                                }
+                                pwrite_all(target_raw, sub_guest_off, &data_buf[..sub_len])?;
                             }
-                            pwrite_all(target_raw, sub_guest_off, &data_buf[..sub_len])?;
                         }
                     }
                 }
             }
         }
+        flush_data(&mut pending_data, &mut data_buf)?;
+        flush_zero(&mut pending_zero)?;
         Ok(())
     }
 
-    fn read_compressed_cluster(&self, desc: u64, dst: &mut [u8]) -> Result<()> {
+    fn read_compressed_cluster(
+        &self,
+        desc: u64,
+        dst: &mut [u8],
+        cbuf: &mut Vec<u8>,
+    ) -> Result<()> {
         let csize_bits = self.cluster_bits - 8;
         let coff_bits = 62 - csize_bits;
         let c_off = desc & ((1u64 << coff_bits) - 1);
@@ -882,13 +1109,20 @@ impl Qcow2Reader {
         let c_bytes_len = (nb_csectors * 512)
             .saturating_sub(c_off & 511)
             .min(max_avail) as usize;
-        let mut cbuf = vec![0u8; c_bytes_len];
-        let got = pread_exact_or_eof(&self.file, c_off, &mut cbuf)?;
-        cbuf.truncate(got);
+
+        let comp_slice: &[u8] = if let Some(mem_slice) = self.source.memory_slice(c_off, c_bytes_len)
+        {
+            mem_slice
+        } else {
+            cbuf.resize(c_bytes_len, 0);
+            let got = self.source.pread_exact_or_eof(c_off, cbuf)?;
+            cbuf.truncate(got);
+            &cbuf[..]
+        };
 
         match self.compression_type {
             0 => {
-                let mut dec = DeflateDecoder::new(&cbuf[..]);
+                let mut dec = DeflateDecoder::new(comp_slice);
                 let mut filled = 0usize;
                 while filled < dst.len() {
                     let n = dec.read(&mut dst[filled..])?;
@@ -906,7 +1140,7 @@ impl Qcow2Reader {
                 Ok(())
             }
             1 => {
-                let mut cursor = io::Cursor::new(&cbuf[..]);
+                let mut cursor = io::Cursor::new(comp_slice);
                 let mut filled = 0usize;
                 while filled < dst.len() {
                     let before_pos = cursor.position();
@@ -921,7 +1155,9 @@ impl Qcow2Reader {
                         }
                         filled += n;
                     }
-                    if cursor.position() as usize >= cbuf.len() || cursor.position() == before_pos {
+                    if cursor.position() as usize >= comp_slice.len()
+                        || cursor.position() == before_pos
+                    {
                         break;
                     }
                 }
@@ -958,14 +1194,22 @@ pub fn pack_delta_qcow2_zstd(
     let base_len = base_file.metadata()?.len();
 
     let is_qcow2 = Qcow2Reader::is_qcow2_file(modified_disk)?;
+    let cluster_size = DELTA_QCOW2_CLUSTER_SIZE as usize;
 
     if is_qcow2 {
         let qreader = Qcow2Reader::open_with_backing(modified_disk, Some(base_raw))?;
         let virtual_size = qreader.virtual_size;
         let touched = qreader.touched_delta_clusters()?;
-        let mut diffs: Vec<(u64, ClusterDeltaKind)> = Vec::new();
-        let mut base_buf = vec![0u8; DELTA_QCOW2_CLUSTER_SIZE as usize];
-        let mut mod_buf = vec![0u8; DELTA_QCOW2_CLUSTER_SIZE as usize];
+        let mut diffs: Vec<(u64, ClusterDeltaKind)> = Vec::with_capacity(touched.len());
+        let reserve_bytes = touched
+            .len()
+            .saturating_mul(cluster_size)
+            .min(MAX_DELTA_PACK_CACHE_BYTES);
+        let mut cached_blob = Vec::with_capacity(reserve_bytes);
+        let mut scratch = qreader.new_scratch();
+        let mut base_buf = vec![0u8; cluster_size];
+        let mut mod_buf = vec![0u8; cluster_size];
+        let mut known_base_next_data: Option<u64> = Some(0);
 
         for dc_idx in touched {
             let offset = dc_idx * DELTA_QCOW2_CLUSTER_SIZE;
@@ -973,9 +1217,28 @@ pub fn pack_delta_qcow2_zstd(
                 break;
             }
             let valid = DELTA_QCOW2_CLUSTER_SIZE.min(virtual_size - offset) as usize;
-            read_base_cluster_padded(&base_file, base_len, offset, &mut base_buf[..valid])?;
-            mod_buf[..valid].copy_from_slice(&base_buf[..valid]);
-            qreader.overlay_onto_buffer(offset, &mut mod_buf[..valid])?;
+            let base_is_hole = if offset >= base_len {
+                true
+            } else {
+                match known_base_next_data {
+                    None => true,
+                    Some(next_d) if next_d >= offset + valid as u64 => true,
+                    Some(next_d) if next_d <= offset => {
+                        let probed = seek_next_data(&base_file, offset, base_len);
+                        known_base_next_data = probed;
+                        probed.is_none_or(|p| p >= offset + valid as u64)
+                    }
+                    Some(_) => false,
+                }
+            };
+            if base_is_hole {
+                base_buf[..valid].fill(0);
+                mod_buf[..valid].fill(0);
+            } else {
+                read_base_cluster_padded(&base_file, base_len, offset, &mut base_buf[..valid])?;
+                mod_buf[..valid].copy_from_slice(&base_buf[..valid]);
+            }
+            qreader.overlay_onto_buffer(offset, &mut mod_buf[..valid], &mut scratch)?;
 
             if mod_buf[..valid] == base_buf[..valid] {
                 continue;
@@ -984,6 +1247,12 @@ pub fn pack_delta_qcow2_zstd(
                 diffs.push((dc_idx, ClusterDeltaKind::Zeroed));
             } else {
                 diffs.push((dc_idx, ClusterDeltaKind::Data));
+                if cached_blob.len() + cluster_size <= MAX_DELTA_PACK_CACHE_BYTES {
+                    if valid < cluster_size {
+                        mod_buf[valid..].fill(0);
+                    }
+                    cached_blob.extend_from_slice(&mod_buf);
+                }
             }
         }
 
@@ -994,6 +1263,7 @@ pub fn pack_delta_qcow2_zstd(
         stream_standalone_delta_qcow2_zstd(
             virtual_size,
             &diffs,
+            &cached_blob,
             out_dir,
             layer_seq,
             opts,
@@ -1002,7 +1272,7 @@ pub fn pack_delta_qcow2_zstd(
                 let offset = dc_idx * DELTA_QCOW2_CLUSTER_SIZE;
                 let valid = DELTA_QCOW2_CLUSTER_SIZE.min(virtual_size - offset) as usize;
                 read_base_cluster_padded(&base_file, base_len, offset, &mut cluster_out[..valid])?;
-                qreader.overlay_onto_buffer(offset, &mut cluster_out[..valid])
+                qreader.overlay_onto_buffer(offset, &mut cluster_out[..valid], &mut scratch)
             },
         )
         .map(Some)
@@ -1046,24 +1316,30 @@ pub fn pack_delta_qcow2_zstd(
             idx += 1;
         }
 
-        let diffs: Vec<(u64, ClusterDeltaKind)> = if candidates.is_empty() {
-            Vec::new()
+        type DiffBatch = (Vec<(u64, ClusterDeltaKind)>, Vec<u8>, bool);
+        type MergedDiffs = (Vec<(u64, ClusterDeltaKind)>, Vec<u8>);
+        let (diffs, cached_blob): MergedDiffs = if candidates.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             let workers = (opts.threads as usize).clamp(1, 8).min(candidates.len());
             let batch_size = candidates.len().div_ceil(workers);
-            std::thread::scope(|scope| -> Result<Vec<(u64, ClusterDeltaKind)>> {
+            let per_worker_cache = (MAX_DELTA_PACK_CACHE_BYTES / workers).max(cluster_size);
+            std::thread::scope(|scope| -> Result<MergedDiffs> {
                 let mut handles = Vec::new();
                 for batch in candidates.chunks(batch_size) {
                     let bf = &base_file;
                     let mf = &mod_file;
-                    handles.push(scope.spawn(move || -> Result<Vec<(u64, ClusterDeltaKind)>> {
-                        let mut local = Vec::new();
-                        let mut b_buf = vec![0u8; DELTA_QCOW2_CLUSTER_SIZE as usize];
-                        let mut m_buf = vec![0u8; DELTA_QCOW2_CLUSTER_SIZE as usize];
+                    handles.push(scope.spawn(move || -> Result<DiffBatch> {
+                        let mut local_diffs = Vec::new();
+                        let mut local_blob = Vec::new();
+                        let mut all_cached = true;
+                        let mut b_buf = vec![0u8; cluster_size];
+                        let mut m_buf = vec![0u8; cluster_size];
                         for &dc_idx in batch {
                             let offset = dc_idx * DELTA_QCOW2_CLUSTER_SIZE;
-                            let valid =
-                                DELTA_QCOW2_CLUSTER_SIZE.min(virtual_size - offset) as usize;
+                            let valid = DELTA_QCOW2_CLUSTER_SIZE
+                                .min(virtual_size - offset)
+                                as usize;
                             read_base_cluster_padded(bf, base_len, offset, &mut b_buf[..valid])?;
                             m_buf[..valid].fill(0);
                             let n = pread_exact_or_eof(mf, offset, &mut m_buf[..valid])?;
@@ -1077,19 +1353,41 @@ pub fn pack_delta_qcow2_zstd(
                                 continue;
                             }
                             if is_all_zero(&m_buf[..valid]) {
-                                local.push((dc_idx, ClusterDeltaKind::Zeroed));
+                                local_diffs.push((dc_idx, ClusterDeltaKind::Zeroed));
                             } else {
-                                local.push((dc_idx, ClusterDeltaKind::Data));
+                                local_diffs.push((dc_idx, ClusterDeltaKind::Data));
+                                if all_cached && local_blob.len() + cluster_size <= per_worker_cache
+                                {
+                                    if valid < cluster_size {
+                                        m_buf[valid..].fill(0);
+                                    }
+                                    local_blob.extend_from_slice(&m_buf);
+                                } else {
+                                    all_cached = false;
+                                }
                             }
                         }
-                        Ok(local)
+                        Ok((local_diffs, local_blob, all_cached))
                     }));
                 }
-                let mut merged = Vec::new();
+                let mut merged_diffs = Vec::new();
+                let mut merged_blob = Vec::new();
+                let mut prefix_complete = true;
                 for h in handles {
-                    merged.extend(h.join().expect("delta compare worker panicked")?);
+                    let (ld, lb, ok) = h.join().expect("delta compare worker panicked")?;
+                    merged_diffs.extend(ld);
+                    if prefix_complete {
+                        if merged_blob.len() + lb.len() <= MAX_DELTA_PACK_CACHE_BYTES {
+                            merged_blob.extend_from_slice(&lb);
+                            if !ok {
+                                prefix_complete = false;
+                            }
+                        } else {
+                            prefix_complete = false;
+                        }
+                    }
                 }
-                Ok(merged)
+                Ok((merged_diffs, merged_blob))
             })?
         };
 
@@ -1100,6 +1398,7 @@ pub fn pack_delta_qcow2_zstd(
         stream_standalone_delta_qcow2_zstd(
             virtual_size,
             &diffs,
+            &cached_blob,
             out_dir,
             layer_seq,
             opts,
@@ -1124,6 +1423,7 @@ pub fn pack_delta_qcow2_zstd(
 fn stream_standalone_delta_qcow2_zstd<F>(
     virtual_size: u64,
     diffs: &[(u64, ClusterDeltaKind)],
+    cached_blob: &[u8],
     out_dir: &Path,
     layer_seq: u32,
     opts: &PackOptions,
@@ -1195,7 +1495,10 @@ where
             .create_new(true)
             .write(true)
             .open(&tmp_path)?;
-        let mut hash_writer = HashingWriter::new(out_file);
+        let mut hash_writer = HashingWriter::new(BufWriter::with_capacity(
+            DELTA_PACK_OUT_BUF_BYTES,
+            out_file,
+        ));
         let mut encoder = zstd::stream::write::Encoder::new(&mut hash_writer, opts.zstd_level)?;
         let threads = opts.threads.clamp(1, 16);
         if threads > 1 {
@@ -1203,43 +1506,52 @@ where
         }
 
         // 1. Cluster 0: standalone qcow2 v3 header (no host backing_file path!).
-        let mut header_cluster = vec![0u8; cluster_size as usize];
-        header_cluster[0..4].copy_from_slice(QCOW2_MAGIC);
-        header_cluster[4..8].copy_from_slice(&QCOW2_VERSION_3.to_be_bytes());
-        header_cluster[8..16].copy_from_slice(&0u64.to_be_bytes()); // backing_file_offset = 0
-        header_cluster[16..20].copy_from_slice(&0u32.to_be_bytes()); // backing_file_size = 0
-        header_cluster[20..24].copy_from_slice(&DELTA_QCOW2_CLUSTER_BITS.to_be_bytes());
-        header_cluster[24..32].copy_from_slice(&virtual_size.to_be_bytes());
-        header_cluster[32..36].copy_from_slice(&0u32.to_be_bytes()); // crypt_method = none
-        header_cluster[36..40].copy_from_slice(&l1_size.to_be_bytes());
-        header_cluster[40..48].copy_from_slice(&(l1_start * cluster_size).to_be_bytes());
-        header_cluster[48..56].copy_from_slice(&(reftable_start * cluster_size).to_be_bytes());
-        header_cluster[56..60].copy_from_slice(&(reftable_clusters as u32).to_be_bytes());
-        header_cluster[60..64].copy_from_slice(&0u32.to_be_bytes()); // nb_snapshots = 0
-        header_cluster[64..72].copy_from_slice(&0u64.to_be_bytes()); // snapshots_offset = 0
-        header_cluster[72..80].copy_from_slice(&0u64.to_be_bytes()); // incompatible_features = 0
-        header_cluster[80..88].copy_from_slice(&0u64.to_be_bytes()); // compatible_features = 0
-        header_cluster[88..96].copy_from_slice(&0u64.to_be_bytes()); // autoclear_features = 0
-        header_cluster[96..100].copy_from_slice(&QCOW2_REFCOUNT_ORDER_16BIT.to_be_bytes());
-        header_cluster[100..104].copy_from_slice(&QCOW2_HEADER_LEN_V3.to_be_bytes());
-        encoder.write_all(&header_cluster)?;
+        let mut meta_cluster = vec![0u8; cluster_size as usize];
+        meta_cluster[0..4].copy_from_slice(QCOW2_MAGIC);
+        meta_cluster[4..8].copy_from_slice(&QCOW2_VERSION_3.to_be_bytes());
+        meta_cluster[8..16].copy_from_slice(&0u64.to_be_bytes()); // backing_file_offset = 0
+        meta_cluster[16..20].copy_from_slice(&0u32.to_be_bytes()); // backing_file_size = 0
+        meta_cluster[20..24].copy_from_slice(&DELTA_QCOW2_CLUSTER_BITS.to_be_bytes());
+        meta_cluster[24..32].copy_from_slice(&virtual_size.to_be_bytes());
+        meta_cluster[32..36].copy_from_slice(&0u32.to_be_bytes()); // crypt_method = none
+        meta_cluster[36..40].copy_from_slice(&l1_size.to_be_bytes());
+        meta_cluster[40..48].copy_from_slice(&(l1_start * cluster_size).to_be_bytes());
+        meta_cluster[48..56].copy_from_slice(&(reftable_start * cluster_size).to_be_bytes());
+        meta_cluster[56..60].copy_from_slice(&(reftable_clusters as u32).to_be_bytes());
+        meta_cluster[60..64].copy_from_slice(&0u32.to_be_bytes()); // nb_snapshots = 0
+        meta_cluster[64..72].copy_from_slice(&0u64.to_be_bytes()); // snapshots_offset = 0
+        meta_cluster[72..80].copy_from_slice(&0u64.to_be_bytes()); // incompatible_features = 0
+        meta_cluster[80..88].copy_from_slice(&0u64.to_be_bytes()); // compatible_features = 0
+        meta_cluster[88..96].copy_from_slice(&0u64.to_be_bytes()); // autoclear_features = 0
+        meta_cluster[96..100].copy_from_slice(&QCOW2_REFCOUNT_ORDER_16BIT.to_be_bytes());
+        meta_cluster[100..104].copy_from_slice(&QCOW2_HEADER_LEN_V3.to_be_bytes());
+        encoder.write_all(&meta_cluster)?;
 
         // 2. L1 table clusters.
-        let mut l1_buf = vec![0u8; (l1_clusters * cluster_size) as usize];
-        for (slot_ord, (&l1_idx, _)) in active_l1.iter().enumerate() {
-            let l2_cluster = l2_start + (slot_ord as u64);
-            let l1_entry = QCOW2_OFLAG_COPIED | (l2_cluster * cluster_size);
-            let off = l1_idx * 8;
-            l1_buf[off..off + 8].copy_from_slice(&l1_entry.to_be_bytes());
+        if l1_clusters == 1 {
+            meta_cluster.fill(0);
+            for (slot_ord, (&l1_idx, _)) in active_l1.iter().enumerate() {
+                let l2_cluster = l2_start + (slot_ord as u64);
+                let l1_entry = QCOW2_OFLAG_COPIED | (l2_cluster * cluster_size);
+                let off = l1_idx * 8;
+                meta_cluster[off..off + 8].copy_from_slice(&l1_entry.to_be_bytes());
+            }
+            encoder.write_all(&meta_cluster)?;
+        } else {
+            let mut l1_buf = vec![0u8; (l1_clusters * cluster_size) as usize];
+            for (slot_ord, (&l1_idx, _)) in active_l1.iter().enumerate() {
+                let l2_cluster = l2_start + (slot_ord as u64);
+                let l1_entry = QCOW2_OFLAG_COPIED | (l2_cluster * cluster_size);
+                let off = l1_idx * 8;
+                l1_buf[off..off + 8].copy_from_slice(&l1_entry.to_be_bytes());
+            }
+            encoder.write_all(&l1_buf)?;
         }
-        encoder.write_all(&l1_buf)?;
-        drop(l1_buf);
 
         // 3. Active L2 table clusters.
-        let mut l2_buf = vec![0u8; cluster_size as usize];
         let mut next_data_cluster = data_start;
         for entries in active_l1.values() {
-            l2_buf.fill(0);
+            meta_cluster.fill(0);
             for &(l2_idx, kind) in entries {
                 let l2_entry = match kind {
                     ClusterDeltaKind::Zeroed => QCOW2_OFLAG_ZERO,
@@ -1250,41 +1562,57 @@ where
                     }
                 };
                 let off = l2_idx * 8;
-                l2_buf[off..off + 8].copy_from_slice(&l2_entry.to_be_bytes());
+                meta_cluster[off..off + 8].copy_from_slice(&l2_entry.to_be_bytes());
             }
-            encoder.write_all(&l2_buf)?;
+            encoder.write_all(&meta_cluster)?;
         }
         debug_assert_eq!(next_data_cluster, total_clusters);
 
         // 4. Refcount table clusters.
-        let mut reftable_buf = vec![0u8; (reftable_clusters * cluster_size) as usize];
-        for rb_idx in 0..refblock_clusters {
-            let rb_off = (refblock_start + rb_idx) * cluster_size;
-            let off = (rb_idx as usize) * 8;
-            reftable_buf[off..off + 8].copy_from_slice(&rb_off.to_be_bytes());
+        if reftable_clusters == 1 {
+            meta_cluster.fill(0);
+            for rb_idx in 0..refblock_clusters {
+                let rb_off = (refblock_start + rb_idx) * cluster_size;
+                let off = (rb_idx as usize) * 8;
+                meta_cluster[off..off + 8].copy_from_slice(&rb_off.to_be_bytes());
+            }
+            encoder.write_all(&meta_cluster)?;
+        } else {
+            let mut reftable_buf = vec![0u8; (reftable_clusters * cluster_size) as usize];
+            for rb_idx in 0..refblock_clusters {
+                let rb_off = (refblock_start + rb_idx) * cluster_size;
+                let off = (rb_idx as usize) * 8;
+                reftable_buf[off..off + 8].copy_from_slice(&rb_off.to_be_bytes());
+            }
+            encoder.write_all(&reftable_buf)?;
         }
-        encoder.write_all(&reftable_buf)?;
-        drop(reftable_buf);
 
         // 5. Refcount block clusters (mark 0..total_clusters as refcount = 1).
         let mut remaining_refs = total_clusters;
-        let mut refblock_buf = vec![0u8; cluster_size as usize];
         for _ in 0..refblock_clusters {
-            refblock_buf.fill(0);
+            meta_cluster.fill(0);
             let count = remaining_refs.min(entries_per_refblock) as usize;
             for i in 0..count {
-                refblock_buf[i * 2..i * 2 + 2].copy_from_slice(&1u16.to_be_bytes());
+                meta_cluster[i * 2..i * 2 + 2].copy_from_slice(&1u16.to_be_bytes());
             }
             remaining_refs = remaining_refs.saturating_sub(count as u64);
-            encoder.write_all(&refblock_buf)?;
+            encoder.write_all(&meta_cluster)?;
         }
 
         // 6. Data clusters in ascending guest cluster order.
-        let mut data_buf = vec![0u8; cluster_size as usize];
+        let cached_cluster_count = cached_blob.len() / (cluster_size as usize);
+        let cached_bytes = cached_cluster_count * (cluster_size as usize);
+        if cached_bytes > 0 {
+            encoder.write_all(&cached_blob[..cached_bytes])?;
+        }
+        let mut data_ord = 0usize;
         for &(dc_idx, kind) in diffs {
             if kind == ClusterDeltaKind::Data {
-                fill_data_cluster(dc_idx, &mut data_buf)?;
-                encoder.write_all(&data_buf)?;
+                if data_ord >= cached_cluster_count {
+                    fill_data_cluster(dc_idx, &mut meta_cluster)?;
+                    encoder.write_all(&meta_cluster)?;
+                }
+                data_ord += 1;
             }
         }
 
@@ -1330,22 +1658,147 @@ fn decompress_delta_qcow2_bounded(
     dest_qcow2: &Path,
     max_uncompressed_bytes: u64,
 ) -> Result<()> {
-    let input = File::open(delta_zstd_path)?;
-    let decoder = zstd::stream::read::Decoder::new(input)?;
-    let mut bounded = decoder.take(max_uncompressed_bytes.saturating_add(1));
-    let mut out = File::create(dest_qcow2)?;
-    let copied = io::copy(&mut bounded, &mut out)?;
-    if copied > max_uncompressed_bytes {
-        return Err(ImageError::InvalidManifest(format!(
-            "qcow2+zstd delta exceeds maximum decompressed size ({max_uncompressed_bytes} bytes)"
-        )));
+    let input = BufReader::with_capacity(256 * 1024, File::open(delta_zstd_path)?);
+    let mut decoder = zstd::stream::read::Decoder::new(input)?;
+    let out_file = File::create(dest_qcow2)?;
+    let mut out = BufWriter::with_capacity(DELTA_DECOMPRESS_BUF_BYTES, out_file);
+    let mut buf = vec![0u8; DELTA_DECOMPRESS_BUF_BYTES];
+    let mut copied = 0u64;
+    loop {
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        if copied > max_uncompressed_bytes {
+            return Err(ImageError::InvalidManifest(format!(
+                "qcow2+zstd delta exceeds maximum decompressed size ({max_uncompressed_bytes} bytes)"
+            )));
+        }
+        out.write_all(&buf[..n])?;
     }
     out.flush()?;
     Ok(())
 }
 
-/// Applies a `qcow2+zstd` delta blob in place onto an already-writable `target_raw` disk image.
-pub fn apply_qcow2_delta_in_place(target_raw: &Path, delta_zstd_path: &Path) -> Result<()> {
+/// Decompresses a `qcow2+zstd` delta blob directly into memory when its decompressed size fits
+/// within `MAX_INMEM_DELTA_QCOW2_BYTES` (64 MiB), automatically spilling to `spill_path` with a
+/// `1 MiB` buffered writer for larger blobs while strictly enforcing `max_uncompressed_bytes`.
+fn decompress_delta_qcow2_to_source(
+    delta_zstd_path: &Path,
+    spill_path: &Path,
+    max_uncompressed_bytes: u64,
+) -> Result<(Qcow2DataSource, u64, bool)> {
+    let raw_file = File::open(delta_zstd_path)?;
+    let comp_len = raw_file.metadata().map(|m| m.len()).unwrap_or(0);
+    let input = BufReader::with_capacity(256 * 1024, raw_file);
+    let mut decoder = zstd::stream::read::Decoder::new(input)?;
+    let inmem_cap = (MAX_INMEM_DELTA_QCOW2_BYTES as u64).min(max_uncompressed_bytes) as usize;
+    let initial_cap = comp_len
+        .saturating_mul(2)
+        .saturating_add(DELTA_QCOW2_CLUSTER_SIZE * 8)
+        .min(inmem_cap as u64) as usize;
+    let mut mem_buf = Vec::with_capacity(initial_cap);
+    let mut spill_writer: Option<BufWriter<File>> = None;
+    let mut io_buf: Option<Vec<u8>> = None;
+    let mut total = 0u64;
+
+    let res = (|| -> Result<()> {
+        loop {
+            if let Some(ref mut writer) = spill_writer {
+                let buf = io_buf.get_or_insert_with(|| vec![0u8; DELTA_DECOMPRESS_BUF_BYTES]);
+                let n = decoder.read(buf)?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > max_uncompressed_bytes {
+                    return Err(ImageError::InvalidManifest(format!(
+                        "qcow2+zstd delta exceeds maximum decompressed size ({max_uncompressed_bytes} bytes)"
+                    )));
+                }
+                writer.write_all(&buf[..n])?;
+            } else {
+                let rem_inmem = inmem_cap.saturating_sub(mem_buf.len());
+                if rem_inmem > 0 {
+                    let step = rem_inmem.min(DELTA_DECOMPRESS_BUF_BYTES);
+                    let old_len = mem_buf.len();
+                    mem_buf.resize(old_len + step, 0);
+                    let n = decoder.read(&mut mem_buf[old_len..old_len + step])?;
+                    mem_buf.truncate(old_len + n);
+                    if n == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(n as u64);
+                    if total > max_uncompressed_bytes {
+                        return Err(ImageError::InvalidManifest(format!(
+                            "qcow2+zstd delta exceeds maximum decompressed size ({max_uncompressed_bytes} bytes)"
+                        )));
+                    }
+                } else {
+                    let buf = io_buf.get_or_insert_with(|| vec![0u8; DELTA_DECOMPRESS_BUF_BYTES]);
+                    let n = decoder.read(buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(n as u64);
+                    if total > max_uncompressed_bytes {
+                        return Err(ImageError::InvalidManifest(format!(
+                            "qcow2+zstd delta exceeds maximum decompressed size ({max_uncompressed_bytes} bytes)"
+                        )));
+                    }
+                    let file = OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .read(true)
+                        .write(true)
+                        .open(spill_path)?;
+                    let mut writer = BufWriter::with_capacity(DELTA_DECOMPRESS_BUF_BYTES, file);
+                    if !mem_buf.is_empty() {
+                        writer.write_all(&mem_buf)?;
+                        mem_buf.clear();
+                        mem_buf.shrink_to_fit();
+                    }
+                    writer.write_all(&buf[..n])?;
+                    spill_writer = Some(writer);
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        if spill_writer.take().is_some() {
+            let _ = fs::remove_file(spill_path);
+        }
+        return Err(err);
+    }
+
+    if let Some(mut writer) = spill_writer {
+        if let Err(err) = writer.flush() {
+            drop(writer);
+            let _ = fs::remove_file(spill_path);
+            return Err(err.into());
+        }
+        match writer.into_inner() {
+            Ok(file) => Ok((Qcow2DataSource::File(file), total, true)),
+            Err(err) => {
+                let _ = fs::remove_file(spill_path);
+                Err(err.into_error().into())
+            }
+        }
+    } else {
+        Ok((Qcow2DataSource::Memory(mem_buf), total, false))
+    }
+}
+
+/// Applies a `qcow2+zstd` delta blob in place onto an already-writable `target_raw` disk image,
+/// optionally controlling whether `target_raw` is fsynced on completion.
+pub fn apply_qcow2_delta_in_place_opts(
+    target_raw: &Path,
+    delta_zstd_path: &Path,
+    sync: bool,
+) -> Result<()> {
     let parent = target_raw
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1353,20 +1806,32 @@ pub fn apply_qcow2_delta_in_place(target_raw: &Path, delta_zstd_path: &Path) -> 
     fs::create_dir_all(parent)?;
     let token = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
     let tmp_qcow2 = parent.join(format!(".delta-inplace-{token}.qcow2"));
+    let mut spilled = false;
     let outcome = (|| -> Result<()> {
-        decompress_delta_qcow2_bounded(
+        let (source, file_len, did_spill) = decompress_delta_qcow2_to_source(
             delta_zstd_path,
             &tmp_qcow2,
             MAX_DELTA_QCOW2_UNCOMPRESSED_BYTES,
         )?;
+        spilled = did_spill;
         let target_file = OpenOptions::new().read(true).write(true).open(target_raw)?;
-        let reader = Qcow2Reader::open_ignore_backing(&tmp_qcow2)?;
+        let reader = Qcow2Reader::open_source_ignore_backing(source, file_len)?;
         reader.apply_in_place(&target_file)?;
-        target_file.sync_all()?;
+        if sync {
+            target_file.sync_all()?;
+        }
         Ok(())
     })();
-    let _ = fs::remove_file(&tmp_qcow2);
+    if spilled {
+        let _ = fs::remove_file(&tmp_qcow2);
+    }
     outcome
+}
+
+/// Applies a `qcow2+zstd` delta blob in place onto an already-writable `target_raw` disk image
+/// and flushes changes to durable storage (`sync = true`).
+pub fn apply_qcow2_delta_in_place(target_raw: &Path, delta_zstd_path: &Path) -> Result<()> {
+    apply_qcow2_delta_in_place_opts(target_raw, delta_zstd_path, true)
 }
 
 /// Decompresses a standalone `qcow2+zstd` delta layer into a read-only (`0444`) `base.qcow2`
@@ -1599,13 +2064,19 @@ fn apply_qcow2_delta_to_raw_with_limit(
     let token = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
     let tmp_qcow2 = parent.join(format!(".delta-{token}.qcow2"));
     let tmp_raw = parent.join(format!(".merged-{token}.raw.tmp"));
+    let mut spilled = false;
 
     let outcome = (|| -> Result<()> {
-        decompress_delta_qcow2_bounded(delta_zstd_path, &tmp_qcow2, max_uncompressed_bytes)?;
+        let (source, file_len, did_spill) = decompress_delta_qcow2_to_source(
+            delta_zstd_path,
+            &tmp_qcow2,
+            max_uncompressed_bytes,
+        )?;
+        spilled = did_spill;
 
         clone_raw_cow_or_sparse(base_raw, &tmp_raw)?;
         let target_file = OpenOptions::new().read(true).write(true).open(&tmp_raw)?;
-        let reader = Qcow2Reader::open_ignore_backing(&tmp_qcow2)?;
+        let reader = Qcow2Reader::open_source_ignore_backing(source, file_len)?;
         reader.apply_in_place(&target_file)?;
         target_file.sync_all()?;
         drop(target_file);
@@ -1620,7 +2091,9 @@ fn apply_qcow2_delta_to_raw_with_limit(
         Ok(())
     })();
 
-    let _ = fs::remove_file(&tmp_qcow2);
+    if spilled {
+        let _ = fs::remove_file(&tmp_qcow2);
+    }
     if outcome.is_err() {
         let _ = make_file_writable(&tmp_raw);
         let _ = fs::remove_file(&tmp_raw);

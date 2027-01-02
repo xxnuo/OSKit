@@ -1266,8 +1266,17 @@ fn try_mount_volume_win32_fast(
     // Wait briefly for Windows Volume Manager to expose the volume after Online transition.
     let mut vol_guid = find_largest_volume_guid_on_disk(disk_num);
     if vol_guid.is_none() {
-        for _ in 0..20 {
-            thread::sleep(Duration::from_millis(25));
+        const BACKOFF_MS: &[u64] = &[5, 10, 25];
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let mut backoff_idx = 0usize;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let delay = Duration::from_millis(BACKOFF_MS[backoff_idx]).min(left);
+            backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+            thread::sleep(delay);
             vol_guid = find_largest_volume_guid_on_disk(disk_num);
             if vol_guid.is_some() {
                 break;

@@ -18,8 +18,8 @@ use crate::l3_bind::HostFsServer;
 pub const FUSE_KERNEL_VERSION: u32 = 7;
 /// Linux FUSE protocol minor version advertised by the embedded backend.
 pub const FUSE_KERNEL_MINOR_VERSION: u32 = 31;
-/// Default maximum single `FUSE_WRITE` payload (128 KiB).
-pub const DEFAULT_MAX_WRITE: u32 = 131_072;
+/// Default maximum single `FUSE_WRITE` payload (1 MiB when guest negotiates `FUSE_MAX_PAGES`).
+pub const DEFAULT_MAX_WRITE: u32 = 1024 * 1024;
 /// Maximum number of guest memory slots advertised via `VHOST_USER_GET_MAX_MEM_SLOTS`.
 pub const VHOST_USER_MAX_MEM_SLOTS: u64 = 32;
 /// Number of virtqueues advertised via `VHOST_USER_GET_QUEUE_NUM` (1 hiprio + 7 request).
@@ -162,9 +162,11 @@ mod unix_impl {
     const FUSE_OUT_HEADER_LEN: usize = 16;
     const FUSE_ATTR_VALID_SECS: u64 = 1;
     const FUSE_ENTRY_VALID_SECS: u64 = 1;
+    const LEGACY_MAX_WRITE: u32 = 131_072;
     const FUSE_MAX_PAGES: u16 = (DEFAULT_MAX_WRITE / 4096) as u16;
     const FUSE_MAX_BACKGROUND: u16 = 64;
     const FUSE_CONGESTION_THRESHOLD: u16 = 48;
+    const WORKER_SCRATCH_SHRINK_THRESHOLD: usize = 2 * 1024 * 1024;
 
     const FUSE_LOOKUP: u32 = 1;
     const FUSE_FORGET: u32 = 2;
@@ -863,9 +865,38 @@ mod unix_impl {
         last_avail_idx: Arc<std::sync::atomic::AtomicU16>,
     }
 
+    struct WorkerScratch {
+        req_buf: Vec<u8>,
+        write_segs: Vec<(u64, u32)>,
+        resp_buf: Vec<u8>,
+    }
+
+    impl WorkerScratch {
+        fn new() -> Self {
+            Self {
+                req_buf: Vec::with_capacity(128 * 1024),
+                write_segs: Vec::with_capacity(64),
+                resp_buf: Vec::with_capacity(128 * 1024),
+            }
+        }
+
+        fn reset(&mut self) {
+            self.req_buf.clear();
+            self.write_segs.clear();
+            self.resp_buf.clear();
+            if self.req_buf.capacity() > WORKER_SCRATCH_SHRINK_THRESHOLD {
+                self.req_buf.shrink_to(WORKER_SCRATCH_SHRINK_THRESHOLD);
+            }
+            if self.resp_buf.capacity() > WORKER_SCRATCH_SHRINK_THRESHOLD {
+                self.resp_buf.shrink_to(WORKER_SCRATCH_SHRINK_THRESHOLD);
+            }
+        }
+    }
+
     fn worker_loop(ctx: WorkerContext) {
         let mut last_avail_idx = ctx.last_avail_idx.load(Ordering::SeqCst);
         let qsize = ctx.queue_size as usize;
+        let mut scratch = WorkerScratch::new();
 
         // Read initial used.idx from shared memory so reconnects preserve ring progress.
         let mut used_idx = {
@@ -923,6 +954,7 @@ mod unix_impl {
                                 qsize,
                                 head,
                                 &ctx.fuse,
+                                &mut scratch,
                             );
 
                             let used_slot = (used_idx as usize) % qsize;
@@ -992,36 +1024,42 @@ mod unix_impl {
         queue_size: usize,
         head: u16,
         fuse: &FuseDispatcher,
+        scratch: &mut WorkerScratch,
     ) -> u32 {
-        let mut req_buf = Vec::new();
-        let mut write_segs: Vec<(u64, u32)> = Vec::new();
+        scratch.reset();
 
-        if let Err(err) =
-            collect_descriptors(mem, desc_table, queue_size, head, &mut req_buf, &mut write_segs)
-        {
+        if let Err(err) = collect_descriptors(
+            mem,
+            desc_table,
+            queue_size,
+            head,
+            &mut scratch.req_buf,
+            &mut scratch.write_segs,
+        ) {
             warn!("invalid virtqueue descriptor chain (head={head}): {err}");
             return 0;
         }
 
-        let Some(resp) = fuse.dispatch(&req_buf) else {
+        if !fuse.dispatch_into(&scratch.req_buf, &mut scratch.resp_buf) {
             return 0;
-        };
+        }
 
+        let resp = &scratch.resp_buf;
         let mut remaining = resp.as_slice();
         let mut written: usize = 0;
-        let total_cap: usize = write_segs.iter().map(|&(_, l)| l as usize).sum();
+        let total_cap: usize = scratch.write_segs.iter().map(|&(_, l)| l as usize).sum();
 
         if resp.len() > total_cap {
             // Best-effort error header if response cannot fit in guest writable chain.
-            if req_buf.len() >= FUSE_IN_HEADER_LEN && total_cap >= FUSE_OUT_HEADER_LEN {
-                let unique = u64::from_le_bytes(req_buf[8..16].try_into().unwrap());
+            if scratch.req_buf.len() >= FUSE_IN_HEADER_LEN && total_cap >= FUSE_OUT_HEADER_LEN {
+                let unique = u64::from_le_bytes(scratch.req_buf[8..16].try_into().unwrap());
                 let err_hdr = build_fuse_error(unique, L_ERANGE);
-                return scatter_write(mem, &write_segs, &err_hdr);
+                return scatter_write(mem, &scratch.write_segs, &err_hdr);
             }
             return 0;
         }
 
-        for (gpa, len) in write_segs {
+        for &(gpa, len) in &scratch.write_segs {
             if remaining.is_empty() {
                 break;
             }
@@ -2100,9 +2138,16 @@ mod unix_impl {
             }
         }
 
+        #[cfg(test)]
         fn dispatch(&self, req: &[u8]) -> Option<Vec<u8>> {
+            let mut out = Vec::new();
+            self.dispatch_into(req, &mut out).then_some(out)
+        }
+
+        fn dispatch_into(&self, req: &[u8], out: &mut Vec<u8>) -> bool {
+            out.clear();
             if req.len() < FUSE_IN_HEADER_LEN {
-                return None;
+                return false;
             }
             let opcode = u32::from_le_bytes(req[4..8].try_into().unwrap());
             let unique = u64::from_le_bytes(req[8..16].try_into().unwrap());
@@ -2115,7 +2160,7 @@ mod unix_impl {
                         let nlookup = u64::from_le_bytes(body[0..8].try_into().unwrap());
                         self.inodes.lock().unwrap_or_else(|e| e.into_inner()).forget(nodeid, nlookup);
                     }
-                    None
+                    false
                 }
                 FUSE_BATCH_FORGET => {
                     if body.len() >= 8 {
@@ -2132,14 +2177,32 @@ mod unix_impl {
                             table.forget(ino, nlookup);
                         }
                     }
-                    None
+                    false
+                }
+                FUSE_READ => {
+                    out.resize(FUSE_OUT_HEADER_LEN, 0);
+                    match self.op_read_into(body, out) {
+                        Ok(()) => {
+                            let total = out.len() as u32;
+                            out[0..4].copy_from_slice(&total.to_le_bytes());
+                            out[4..8].copy_from_slice(&0i32.to_le_bytes());
+                            out[8..16].copy_from_slice(&unique.to_le_bytes());
+                        }
+                        Err(errno) => {
+                            out.truncate(FUSE_OUT_HEADER_LEN);
+                            out[0..4].copy_from_slice(&(FUSE_OUT_HEADER_LEN as u32).to_le_bytes());
+                            out[4..8].copy_from_slice(&(-errno.abs()).to_le_bytes());
+                            out[8..16].copy_from_slice(&unique.to_le_bytes());
+                        }
+                    }
+                    true
                 }
                 _ => {
-                    let res = self.dispatch_reply(opcode, nodeid, body);
-                    Some(match res {
-                        Ok(payload) => build_fuse_ok(unique, &payload),
-                        Err(errno) => build_fuse_error(unique, errno),
-                    })
+                    match self.dispatch_reply(opcode, nodeid, body) {
+                        Ok(payload) => write_fuse_ok_into(out, unique, &payload),
+                        Err(errno) => write_fuse_error_into(out, unique, errno),
+                    }
+                    true
                 }
             }
         }
@@ -2198,15 +2261,20 @@ mod unix_impl {
                 FUSE_KERNEL_MINOR_VERSION
             };
             let out_flags = in_flags & SUPPORTED_FUSE_INIT_FLAGS;
+            let negotiated_max_write = if (out_flags & FUSE_MAX_PAGES_FLAG) != 0 {
+                DEFAULT_MAX_WRITE
+            } else {
+                LEGACY_MAX_WRITE
+            };
 
             let mut out = vec![0u8; 64];
             out[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
             out[4..8].copy_from_slice(&reply_minor.to_le_bytes());
-            out[8..12].copy_from_slice(&max_readahead.min(DEFAULT_MAX_WRITE).to_le_bytes());
+            out[8..12].copy_from_slice(&max_readahead.min(negotiated_max_write).to_le_bytes());
             out[12..16].copy_from_slice(&out_flags.to_le_bytes());
             out[16..18].copy_from_slice(&FUSE_MAX_BACKGROUND.to_le_bytes());
             out[18..20].copy_from_slice(&FUSE_CONGESTION_THRESHOLD.to_le_bytes());
-            out[20..24].copy_from_slice(&DEFAULT_MAX_WRITE.to_le_bytes());
+            out[20..24].copy_from_slice(&negotiated_max_write.to_le_bytes());
             out[24..28].copy_from_slice(&1u32.to_le_bytes()); // time_gran = 1ns
             out[28..30].copy_from_slice(&FUSE_MAX_PAGES.to_le_bytes());
             Ok(out)
@@ -2471,6 +2539,12 @@ mod unix_impl {
         }
 
         fn op_read(&self, body: &[u8]) -> Result<Vec<u8>, i32> {
+            let mut out = Vec::new();
+            self.op_read_into(body, &mut out)?;
+            Ok(out)
+        }
+
+        fn op_read_into(&self, body: &[u8], out: &mut Vec<u8>) -> Result<(), i32> {
             if body.len() < 40 {
                 return Err(L_EINVAL);
             }
@@ -2480,7 +2554,8 @@ mod unix_impl {
                 .min(crate::l3_bind::MAX_PREAD_LEN);
             let server_fh = self.resolve_fh(fuse_fh)?;
             self.server
-                .pread(server_fh, offset, size)
+                .pread_into(server_fh, offset, size, out)
+                .map(|_| ())
                 .map_err(store_err_to_errno)
         }
 
@@ -2729,21 +2804,27 @@ mod unix_impl {
 
     // --- FUSE wire encoding helpers ---
 
-    fn build_fuse_ok(unique: u64, payload: &[u8]) -> Vec<u8> {
+    fn write_fuse_ok_into(out: &mut Vec<u8>, unique: u64, payload: &[u8]) {
         let total = FUSE_OUT_HEADER_LEN + payload.len();
-        let mut out = Vec::with_capacity(total);
+        out.clear();
+        out.reserve(total);
         out.extend_from_slice(&(total as u32).to_le_bytes());
         out.extend_from_slice(&0i32.to_le_bytes());
         out.extend_from_slice(&unique.to_le_bytes());
         out.extend_from_slice(payload);
-        out
+    }
+
+    fn write_fuse_error_into(out: &mut Vec<u8>, unique: u64, errno: i32) {
+        out.clear();
+        out.reserve(FUSE_OUT_HEADER_LEN);
+        out.extend_from_slice(&(FUSE_OUT_HEADER_LEN as u32).to_le_bytes());
+        out.extend_from_slice(&(-errno.abs()).to_le_bytes());
+        out.extend_from_slice(&unique.to_le_bytes());
     }
 
     fn build_fuse_error(unique: u64, errno: i32) -> Vec<u8> {
         let mut out = Vec::with_capacity(FUSE_OUT_HEADER_LEN);
-        out.extend_from_slice(&(FUSE_OUT_HEADER_LEN as u32).to_le_bytes());
-        out.extend_from_slice(&(-errno.abs()).to_le_bytes());
-        out.extend_from_slice(&unique.to_le_bytes());
+        write_fuse_error_into(&mut out, unique, errno);
         out
     }
 

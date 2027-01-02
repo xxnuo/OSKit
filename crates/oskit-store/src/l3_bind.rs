@@ -473,12 +473,34 @@ impl HostFsServer {
     }
 
     pub fn pread(&self, fh: u64, offset: u64, len: u32) -> StoreResult<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.pread_into(fh, offset, len, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Reads up to `len.min(MAX_PREAD_LEN)` bytes at `offset` directly into the tail of `out`,
+    /// avoiding intermediate buffer allocations on hot paths such as `vhost-user-fs`.
+    pub fn pread_into(
+        &self,
+        fh: u64,
+        offset: u64,
+        len: u32,
+        out: &mut Vec<u8>,
+    ) -> StoreResult<usize> {
         let file = self.clone_file_handle(fh)?.0;
         let clamped_len = len.min(MAX_PREAD_LEN) as usize;
-        let mut buf = vec![0u8; clamped_len];
-        let n = read_at(&file, &mut buf, offset)?;
-        buf.truncate(n);
-        Ok(buf)
+        let start = out.len();
+        out.resize(start + clamped_len, 0);
+        match read_at(&file, &mut out[start..start + clamped_len], offset) {
+            Ok(n) => {
+                out.truncate(start + n);
+                Ok(n)
+            }
+            Err(err) => {
+                out.truncate(start);
+                Err(err)
+            }
+        }
     }
 
     pub fn pwrite(&self, fh: u64, offset: u64, data: &[u8]) -> StoreResult<usize> {

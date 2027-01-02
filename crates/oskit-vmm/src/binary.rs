@@ -613,13 +613,62 @@ fn adjacent_exe_runtime_root() -> Option<PathBuf> {
 }
 
 /// Invokes `<qemu_bin> --version` and parses the semantic version string (e.g. `"11.2.0"`).
+///
+/// Results for concrete filesystem binaries are cached in-process keyed by
+/// `(path, file_len, mtime_secs, mtime_nanos)` so repeated VM creation never re-spawns QEMU.
 pub fn probe_qemu_version(qemu_bin: &Path) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::UNIX_EPOCH;
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct VersionCacheKey {
+        path: PathBuf,
+        len: u64,
+        mtime_secs: i64,
+        mtime_nanos: u32,
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<VersionCacheKey, String>>> = OnceLock::new();
+
+    let cache_key = fs::metadata(qemu_bin).ok().map(|meta| {
+        let (mtime_secs, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        VersionCacheKey {
+            path: fs::canonicalize(qemu_bin).unwrap_or_else(|_| qemu_bin.to_path_buf()),
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+        }
+    });
+
+    if let Some(ref key) = cache_key
+        && let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        && let Some(cached) = guard.get(key)
+    {
+        return Some(cached.clone());
+    }
+
     let output = Command::new(qemu_bin).arg("--version").output().ok()?;
     if !output.status.success() {
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_qemu_version_output(&stdout)
+    let parsed = parse_qemu_version_output(&stdout)?;
+
+    if let Some(key) = cache_key
+        && let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+    {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(key, parsed.clone());
+    }
+    Some(parsed)
 }
 
 pub fn parse_qemu_version_output(stdout: &str) -> Option<String> {
@@ -829,6 +878,39 @@ mod tests {
                 .contains("./kernel-custom/scripts/build-kernels.sh --variant mobile"),
             "missing build hint: {err}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_qemu_version_caches_by_file_metadata_and_invalidates_on_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_tmp_dir("qemu-ver-cache");
+        let fake_qemu = dir.join("fake-qemu.sh");
+        let counter_file = dir.join("invocations.txt");
+        let script_v1 = format!(
+            "#!/bin/sh\necho x >> \"{}\"\necho 'QEMU emulator version 11.2.0 (oskit)'\n",
+            counter_file.display()
+        );
+        fs::write(&fake_qemu, script_v1).unwrap();
+        fs::set_permissions(&fake_qemu, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(probe_qemu_version(&fake_qemu).as_deref(), Some("11.2.0"));
+        assert_eq!(probe_qemu_version(&fake_qemu).as_deref(), Some("11.2.0"));
+        let count_after_two = fs::read_to_string(&counter_file).unwrap().lines().count();
+        assert_eq!(count_after_two, 1, "second call should hit version cache");
+
+        // Update binary content (different length) -> must invalidate cache and re-probe.
+        let script_v2 = format!(
+            "#!/bin/sh\necho x >> \"{}\"\necho 'QEMU emulator version 11.3.1 (oskit-updated)'\n",
+            counter_file.display()
+        );
+        fs::write(&fake_qemu, script_v2).unwrap();
+        assert_eq!(probe_qemu_version(&fake_qemu).as_deref(), Some("11.3.1"));
+        let count_after_update = fs::read_to_string(&counter_file).unwrap().lines().count();
+        assert_eq!(count_after_update, 2, "updated binary must invalidate cache");
 
         let _ = fs::remove_dir_all(&dir);
     }

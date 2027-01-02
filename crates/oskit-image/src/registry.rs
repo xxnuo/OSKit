@@ -1,8 +1,8 @@
 //! OCI Distribution Specification v2 HTTP/HTTPS registry client.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,14 +14,14 @@ use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::chunker::{
-    DEFAULT_PULL_CONCURRENCY, SparseWriter, apply_qcow2_delta_in_place, clone_raw_cow_or_sparse,
-    decompress_zstd_chunk_to_sparse, make_file_writable, seal_file_readonly,
-    sparse_allocated_bytes, unpack_boot_tar_zstd,
+    DEFAULT_PULL_CONCURRENCY, SparseWriter, apply_qcow2_delta_in_place_opts,
+    clone_raw_cow_or_sparse, decompress_zstd_chunk_to_sparse, make_file_writable,
+    seal_file_readonly, sparse_allocated_bytes, unpack_boot_tar_zstd,
 };
 use crate::error::{ImageError, Result};
 use crate::imagedb::{
@@ -30,9 +30,9 @@ use crate::imagedb::{
 use crate::qcow2_delta::materialize_delta_disk_from_parent;
 use crate::reference::{ImageRef, Platform, strip_port};
 use crate::spec::{
-    ContainerImageConfig, MEDIA_TYPE_DOCKER_MANIFEST_LIST, MEDIA_TYPE_DOCKER_MANIFEST_V2,
-    MEDIA_TYPE_OCI_INDEX, MEDIA_TYPE_OCI_MANIFEST, ManifestDocument, OciImageIndex,
-    VmImageConfig, apply_container_layer_to_dir, sha256_digest,
+    ContainerImageConfig, DeltaLayerMeta, MEDIA_TYPE_DOCKER_MANIFEST_LIST,
+    MEDIA_TYPE_DOCKER_MANIFEST_V2, MEDIA_TYPE_OCI_INDEX, MEDIA_TYPE_OCI_MANIFEST,
+    ManifestDocument, OciImageIndex, VmImageConfig, apply_container_layer_to_dir, sha256_digest,
 };
 
 const ACCEPT_MANIFEST_HEADER: &str = concat!(
@@ -49,6 +49,8 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_TRANSIENT_RETRIES: usize = 3;
 const INITIAL_RETRY_BACKOFF_MS: u64 = 200;
+const BLOB_DOWNLOAD_BUF_BYTES: usize = 512 * 1024;
+const MAX_DELTA_PREFETCH_CONCURRENCY: usize = 4;
 
 struct TempFileCleanup(Option<PathBuf>);
 
@@ -1152,37 +1154,19 @@ impl RegistryClient {
                         .await
                         .map_err(|e| ImageError::Io(io::Error::other(e.to_string())))??;
 
-                    for delta in remaining_deltas {
-                        let tmp_delta = db.staging_dir().join(format!(
-                            ".delta-{}-{}.qcow2.zst",
-                            std::process::id(),
-                            uuid::Uuid::new_v4()
-                        ));
-                        if let Err(err) = self
-                            .download_blob_to_file(
-                                source_ref,
-                                &delta.digest,
-                                &tmp_delta,
-                                preferred_idx,
-                            )
-                            .await
-                        {
-                            let _ = fs::remove_file(&tmp_delta);
-                            let _ = fs::remove_file(&tmp_raw);
-                            return Err(err);
-                        }
-                        let t_raw = tmp_raw.clone();
-                        let t_delta = tmp_delta.clone();
-                        let apply_res = tokio::task::spawn_blocking(move || {
-                            apply_qcow2_delta_in_place(&t_raw, &t_delta)
-                        })
+                    if let Err(err) = self
+                        .download_and_apply_deltas_in_place(
+                            db,
+                            source_ref,
+                            remaining_deltas,
+                            &tmp_raw,
+                            preferred_idx,
+                            opts.concurrency,
+                        )
                         .await
-                        .map_err(|e| ImageError::Io(io::Error::other(e.to_string())))?;
-                        let _ = fs::remove_file(&tmp_delta);
-                        if let Err(err) = apply_res {
-                            let _ = fs::remove_file(&tmp_raw);
-                            return Err(err);
-                        }
+                    {
+                        let _ = fs::remove_file(&tmp_raw);
+                        return Err(err);
                     }
 
                     if opts.seal_readonly {
@@ -1249,35 +1233,25 @@ impl RegistryClient {
                     }
                 }
 
-                writer.sync_all()?;
+                if deltas.is_empty() {
+                    writer.sync_all()?;
+                }
                 drop(writer);
 
-                for delta in deltas {
-                    let tmp_delta = db.staging_dir().join(format!(
-                        ".delta-{}-{}.qcow2.zst",
-                        std::process::id(),
-                        uuid::Uuid::new_v4()
-                    ));
-                    if let Err(err) = self
-                        .download_blob_to_file(source_ref, &delta.digest, &tmp_delta, preferred_idx)
+                if !deltas.is_empty()
+                    && let Err(err) = self
+                        .download_and_apply_deltas_in_place(
+                            db,
+                            source_ref,
+                            &deltas,
+                            &tmp_raw,
+                            preferred_idx,
+                            opts.concurrency,
+                        )
                         .await
-                    {
-                        let _ = fs::remove_file(&tmp_delta);
-                        let _ = fs::remove_file(&tmp_raw);
-                        return Err(err);
-                    }
-                    let t_raw = tmp_raw.clone();
-                    let t_delta = tmp_delta.clone();
-                    let merge_res = tokio::task::spawn_blocking(move || {
-                        apply_qcow2_delta_in_place(&t_raw, &t_delta)
-                    })
-                    .await
-                    .map_err(|e| ImageError::Io(io::Error::other(e.to_string())))?;
-                    let _ = fs::remove_file(&tmp_delta);
-                    if let Err(err) = merge_res {
-                        let _ = fs::remove_file(&tmp_raw);
-                        return Err(err);
-                    }
+                {
+                    let _ = fs::remove_file(&tmp_raw);
+                    return Err(err);
                 }
 
                 if opts.seal_readonly {
@@ -1443,6 +1417,84 @@ impl RegistryClient {
         Ok(resp.bytes().await?.to_vec())
     }
 
+    async fn download_and_apply_deltas_in_place(
+        &self,
+        db: &ImageDb,
+        source_ref: &ImageRef,
+        deltas: &[DeltaLayerMeta],
+        tmp_raw: &Path,
+        preferred_idx: usize,
+        concurrency: usize,
+    ) -> Result<()> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+
+        let staging_dir = db.staging_dir();
+        let pid = std::process::id();
+        let mut planned: Vec<(String, PathBuf)> = Vec::with_capacity(deltas.len());
+        let mut cleanups: Vec<TempFileCleanup> = Vec::with_capacity(deltas.len());
+        for delta in deltas {
+            let tmp_delta = staging_dir.join(format!(
+                ".delta-{pid}-{}.qcow2.zst",
+                uuid::Uuid::new_v4()
+            ));
+            cleanups.push(TempFileCleanup::new(tmp_delta.clone()));
+            planned.push((delta.digest.clone(), tmp_delta));
+        }
+
+        let delta_concurrency = concurrency
+            .clamp(1, MAX_DELTA_PREFETCH_CONCURRENCY)
+            .min(planned.len());
+        let mut downloads = futures_util::stream::FuturesUnordered::new();
+        let mut next_idx = 0usize;
+        while next_idx < delta_concurrency {
+            let (digest, path) = &planned[next_idx];
+            downloads.push(self.download_blob_to_file(
+                source_ref,
+                digest.as_str(),
+                path.as_path(),
+                preferred_idx,
+            ));
+            next_idx += 1;
+        }
+        while let Some(res) = downloads.next().await {
+            res?;
+            if next_idx < planned.len() {
+                let (digest, path) = &planned[next_idx];
+                downloads.push(self.download_blob_to_file(
+                    source_ref,
+                    digest.as_str(),
+                    path.as_path(),
+                    preferred_idx,
+                ));
+                next_idx += 1;
+            }
+        }
+        drop(downloads);
+
+        // Apply all downloaded delta layers strictly in sequence order, issuing a single
+        // `sync_all()` only after the final layer completes.
+        let ordered_paths: Vec<PathBuf> = planned.into_iter().map(|(_, p)| p).collect();
+        let target_raw = tmp_raw.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let total = ordered_paths.len();
+            for (idx, delta_path) in ordered_paths.iter().enumerate() {
+                let is_last = idx + 1 == total;
+                apply_qcow2_delta_in_place_opts(&target_raw, delta_path, is_last)?;
+                let _ = fs::remove_file(delta_path);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ImageError::Io(io::Error::other(e.to_string())))??;
+
+        for c in &mut cleanups {
+            c.disarm();
+        }
+        Ok(())
+    }
+
     async fn download_blob_to_file(
         &self,
         image_ref: &ImageRef,
@@ -1451,7 +1503,7 @@ impl RegistryClient {
         start_idx: usize,
     ) -> Result<()> {
         let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent).await?;
         let resp = self
             .get_blob_response_from_idx(image_ref, digest, start_idx)
             .await?;
@@ -1465,17 +1517,20 @@ impl RegistryClient {
             uuid::Uuid::new_v4()
         ));
         let mut cleanup = TempFileCleanup::new(tmp.clone());
-        let mut out = File::create(&tmp)?;
+        let file = tokio::fs::File::create(&tmp).await?;
+        let mut out = tokio::io::BufWriter::with_capacity(BLOB_DOWNLOAD_BUF_BYTES, file);
         let mut stream = resp.bytes_stream();
         use sha2::{Digest, Sha256};
         let mut sha = Sha256::new();
         while let Some(item) = stream.next().await {
             let chunk = item?;
             sha.update(&chunk);
-            out.write_all(&chunk)?;
+            out.write_all(&chunk).await?;
         }
-        out.sync_all()?;
-        drop(out);
+        out.flush().await?;
+        let file = out.into_inner();
+        file.sync_all().await?;
+        drop(file);
         let actual = format!("sha256:{}", hex::encode(sha.finalize()));
         if actual != digest {
             return Err(ImageError::DigestMismatch {
@@ -1483,7 +1538,7 @@ impl RegistryClient {
                 actual,
             });
         }
-        fs::rename(&tmp, dest)?;
+        tokio::fs::rename(&tmp, dest).await?;
         cleanup.disarm();
         Ok(())
     }
@@ -1816,6 +1871,8 @@ fn is_transient_reqwest_error(err: &reqwest::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
+    use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -2334,6 +2391,239 @@ mod tests {
 
         srv.abort();
         // Unseal read-only files before cleanup.
+        fn unseal_all(p: &Path) {
+            if let Ok(rd) = fs::read_dir(p) {
+                for e in rd.flatten() {
+                    let ep = e.path();
+                    if ep.is_dir() {
+                        unseal_all(&ep);
+                    } else {
+                        let _ = make_file_writable(&ep);
+                    }
+                }
+            }
+        }
+        unseal_all(&tmp_dir);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn pull_multilayer_deltas_prefetches_and_replays_in_strict_order() {
+        use std::io::{Seek, SeekFrom};
+        use crate::chunker::{DELTA_QCOW2_CLUSTER_SIZE, PackOptions, sha256_file};
+        use crate::imagedb::{DeltaImportRequest, LocalImportRequest};
+
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp/scratch")
+            .join(format!("reg-multidelta-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let db_build = ImageDb::open(tmp_dir.join("db-build")).unwrap();
+        let csz = DELTA_QCOW2_CLUSTER_SIZE;
+        let base_raw = tmp_dir.join("base.raw");
+        {
+            let mut f = File::create(&base_raw).unwrap();
+            for idx in 0..8u64 {
+                f.write_all(&vec![(0x10 + idx) as u8; csz as usize]).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+
+        // Layer 1: cluster 1 = 0xA1, cluster 2 = 0xA2
+        let mod1 = tmp_dir.join("mod1.raw");
+        fs::copy(&base_raw, &mod1).unwrap();
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&mod1).unwrap();
+            f.seek(SeekFrom::Start(csz)).unwrap();
+            f.write_all(&vec![0xA1u8; csz as usize]).unwrap();
+            f.write_all(&vec![0xA2u8; csz as usize]).unwrap();
+            f.sync_all().unwrap();
+        }
+        // Layer 2: overwrite cluster 1 = 0xB1, zero cluster 3
+        let mod2 = tmp_dir.join("mod2.raw");
+        fs::copy(&mod1, &mod2).unwrap();
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&mod2).unwrap();
+            f.seek(SeekFrom::Start(csz)).unwrap();
+            f.write_all(&vec![0xB1u8; csz as usize]).unwrap();
+            f.seek(SeekFrom::Start(3 * csz)).unwrap();
+            f.write_all(&vec![0x00u8; csz as usize]).unwrap();
+            f.sync_all().unwrap();
+        }
+        // Layer 3: overwrite cluster 1 = 0xC1, write cluster 5 = 0xC5
+        let mod3 = tmp_dir.join("mod3.raw");
+        fs::copy(&mod2, &mod3).unwrap();
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&mod3).unwrap();
+            f.seek(SeekFrom::Start(csz)).unwrap();
+            f.write_all(&vec![0xC1u8; csz as usize]).unwrap();
+            f.seek(SeekFrom::Start(5 * csz)).unwrap();
+            f.write_all(&vec![0xC5u8; csz as usize]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        type ManifestStore = Arc<Mutex<HashMap<String, (String, Vec<u8>)>>>;
+        let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let manifests: ManifestStore = Arc::new(Mutex::new(HashMap::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let blobs_srv = blobs.clone();
+        let manifests_srv = manifests.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let blobs = blobs_srv.clone();
+                let manifests = manifests_srv.clone();
+                tokio::spawn(async move {
+                    let Ok((_method, target, _headers, _body)) = read_req(&mut stream).await else {
+                        return;
+                    };
+                    if let Some((_, rest)) = target.split_once("/manifests/") {
+                        let entry = manifests.lock().unwrap().get(rest).cloned();
+                        if let Some((ct, bytes)) = entry {
+                            let dg = sha256_digest(&bytes);
+                            let _ = write_resp(
+                                &mut stream,
+                                200,
+                                "OK",
+                                &[("Content-Type", &ct), ("Docker-Content-Digest", &dg)],
+                                &bytes,
+                            )
+                            .await;
+                        } else {
+                            let _ = write_resp(&mut stream, 404, "Not Found", &[], b"").await;
+                        }
+                    } else if let Some((_, digest)) = target.split_once("/blobs/") {
+                        let payload = blobs.lock().unwrap().get(digest).cloned();
+                        if let Some(bytes) = payload {
+                            let _ = write_resp(&mut stream, 200, "OK", &[], &bytes).await;
+                        } else {
+                            let _ = write_resp(&mut stream, 404, "Not Found", &[], b"").await;
+                        }
+                    } else {
+                        let _ = write_resp(&mut stream, 404, "Not Found", &[], b"").await;
+                    }
+                });
+            }
+        });
+
+        let pack_opts = PackOptions {
+            chunk_size: 4 * csz,
+            zstd_level: 1,
+            threads: 2,
+            skip_zero_chunks: true,
+        };
+        let ref_v0 = ImageRef::parse(&format!("{host}/oskit/multi:v0")).unwrap();
+        let rec_v0 = db_build
+            .import_local_raw_image(LocalImportRequest {
+                tag: ref_v0.clone(),
+                config: VmImageConfig::default_for("linux", "amd64"),
+                raw_path: base_raw.clone(),
+                boot_dir: None,
+                pack_options: pack_opts.clone(),
+                seal_readonly: true,
+            })
+            .unwrap();
+        let rec_v1 = db_build
+            .import_delta_image(DeltaImportRequest {
+                parent_ref_or_id: rec_v0.id.clone(),
+                tag: Some(ImageRef::parse(&format!("{host}/oskit/multi:v1")).unwrap()),
+                config: rec_v0.config.clone(),
+                modified_disk_path: Some(mod1),
+                boot_dir: None,
+                pack_options: pack_opts.clone(),
+                seal_readonly: true,
+            })
+            .unwrap();
+        let rec_v2 = db_build
+            .import_delta_image(DeltaImportRequest {
+                parent_ref_or_id: rec_v1.id.clone(),
+                tag: Some(ImageRef::parse(&format!("{host}/oskit/multi:v2")).unwrap()),
+                config: rec_v1.config.clone(),
+                modified_disk_path: Some(mod2),
+                boot_dir: None,
+                pack_options: pack_opts.clone(),
+                seal_readonly: true,
+            })
+            .unwrap();
+        let ref_v3 = ImageRef::parse(&format!("{host}/oskit/multi:v3")).unwrap();
+        let rec_v3 = db_build
+            .import_delta_image(DeltaImportRequest {
+                parent_ref_or_id: rec_v2.id.clone(),
+                tag: Some(ref_v3.clone()),
+                config: rec_v2.config.clone(),
+                modified_disk_path: Some(mod3.clone()),
+                boot_dir: None,
+                pack_options: pack_opts,
+                seal_readonly: true,
+            })
+            .unwrap();
+        assert_eq!(rec_v3.manifest.delta_layers().len(), 3);
+
+        for rec in [&rec_v0, &rec_v1, &rec_v2, &rec_v3] {
+            for d in &rec.blob_digests {
+                if let Ok(bytes) = db_build.read_blob(d) {
+                    blobs.lock().unwrap().insert(d.clone(), bytes);
+                }
+            }
+        }
+        manifests.lock().unwrap().insert(
+            "v0".to_string(),
+            (
+                MEDIA_TYPE_OCI_MANIFEST.to_string(),
+                serde_json::to_vec(&rec_v0.manifest).unwrap(),
+            ),
+        );
+        manifests.lock().unwrap().insert(
+            "v3".to_string(),
+            (
+                MEDIA_TYPE_OCI_MANIFEST.to_string(),
+                serde_json::to_vec(&rec_v3.manifest).unwrap(),
+            ),
+        );
+
+        let client = RegistryClient::new(RegistryConfig::default()).unwrap();
+
+        // Case 1: Fresh pull of v3 (base chunks + 3 stacked deltas).
+        let db_fresh = ImageDb::open(tmp_dir.join("db-fresh")).unwrap();
+        let pulled_fresh = client
+            .pull(&db_fresh, &ref_v3, PullOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            sha256_file(pulled_fresh.base_raw_path.as_ref().unwrap()).unwrap(),
+            sha256_file(&mod3).unwrap()
+        );
+        let staging_leftovers = fs::read_dir(db_fresh.staging_dir())
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(staging_leftovers, 0, "staging_dir must have zero leftover delta files");
+
+        // Case 2: Local parent v0 exists, pull v3 (3 remaining deltas on top of parent).
+        let db_inc = ImageDb::open(tmp_dir.join("db-inc")).unwrap();
+        client
+            .pull(&db_inc, &ref_v0, PullOptions::default())
+            .await
+            .unwrap();
+        let pulled_inc = client
+            .pull(&db_inc, &ref_v3, PullOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            sha256_file(pulled_inc.base_raw_path.as_ref().unwrap()).unwrap(),
+            sha256_file(&mod3).unwrap()
+        );
+        let staging_leftovers_inc = fs::read_dir(db_inc.staging_dir())
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(staging_leftovers_inc, 0);
+
+        srv.abort();
         fn unseal_all(p: &Path) {
             if let Ok(rd) = fs::read_dir(p) {
                 for e in rd.flatten() {

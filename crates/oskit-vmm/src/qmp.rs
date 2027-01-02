@@ -491,12 +491,29 @@ impl QmpClient {
         path: &Path,
         timeout: Duration,
     ) -> Result<(), QmpError> {
+        const BACKOFF_MS: &[u64] = &[2, 5, 10, 25, 50];
         let start = Instant::now();
         let mut events = self.subscribe_events();
         let uri = format_file_uri(path);
         self.execute_with_timeout("migrate", Some(json!({ "uri": uri })), timeout)
             .await?;
 
+        // Drain any MIGRATION events emitted immediately alongside the `migrate` reply.
+        while let Ok(ev) = events.try_recv() {
+            if let QmpEvent::Migration { status } = ev {
+                match status.as_str() {
+                    "completed" => return Ok(()),
+                    "failed" | "cancelled" => {
+                        return Err(QmpError::MigrationFailed(format!(
+                            "migration ended with status '{status}'"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut backoff_idx = 0usize;
         loop {
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -505,21 +522,12 @@ impl QmpClient {
                     path.display()
                 )));
             }
-            if self.check_outgoing_migration(remaining).await? == Some(true) {
-                return Ok(());
-            }
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return Err(QmpError::Timeout(format!(
-                    "migrate_to_file({}) timed out after {timeout:?}",
-                    path.display()
-                )));
-            }
 
+            let wait = Duration::from_millis(BACKOFF_MS[backoff_idx]).min(remaining);
             tokio::select! {
                 ev = events.recv() => {
-                    if let Ok(QmpEvent::Migration { status }) = ev {
-                        match status.as_str() {
+                    match ev {
+                        Ok(QmpEvent::Migration { status }) => match status.as_str() {
                             "completed" => return Ok(()),
                             "failed" | "cancelled" => {
                                 return Err(QmpError::MigrationFailed(format!(
@@ -527,10 +535,32 @@ impl QmpClient {
                                 )));
                             }
                             _ => {}
+                        },
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let rem = timeout.saturating_sub(start.elapsed());
+                            if !rem.is_zero() && self.check_outgoing_migration(rem).await? == Some(true) {
+                                return Ok(());
+                            }
                         }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Err(QmpError::Closed);
+                        }
+                        Ok(_) => {}
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(10).min(remaining)) => {}
+                _ = tokio::time::sleep(wait) => {
+                    backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+                    let rem = timeout.saturating_sub(start.elapsed());
+                    if rem.is_zero() {
+                        return Err(QmpError::Timeout(format!(
+                            "migrate_to_file({}) timed out after {timeout:?}",
+                            path.display()
+                        )));
+                    }
+                    if self.check_outgoing_migration(rem).await? == Some(true) {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -565,12 +595,36 @@ impl QmpClient {
         path: &Path,
         timeout: Duration,
     ) -> Result<(), QmpError> {
+        const BACKOFF_MS: &[u64] = &[2, 5, 10, 25, 50];
         let start = Instant::now();
         let mut events = self.subscribe_events();
         let uri = format_file_uri(path);
         self.execute_with_timeout("migrate-incoming", Some(json!({ "uri": uri })), timeout)
             .await?;
 
+        // Drain any MIGRATION events emitted immediately alongside `migrate-incoming`.
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                QmpEvent::Migration { status } => match status.as_str() {
+                    "completed" => return Ok(()),
+                    "failed" | "cancelled" => {
+                        return Err(QmpError::MigrationFailed(format!(
+                            "incoming migration ended with status '{status}'"
+                        )));
+                    }
+                    _ => {}
+                },
+                QmpEvent::Stop | QmpEvent::Resume => {
+                    let rem = timeout.saturating_sub(start.elapsed());
+                    if !rem.is_zero() && self.check_incoming_migration_done(rem).await? {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut backoff_idx = 0usize;
         loop {
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -579,17 +633,8 @@ impl QmpClient {
                     path.display()
                 )));
             }
-            if self.check_incoming_migration_done(remaining).await? {
-                return Ok(());
-            }
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return Err(QmpError::Timeout(format!(
-                    "migrate_incoming_file({}) timed out after {timeout:?}",
-                    path.display()
-                )));
-            }
 
+            let wait = Duration::from_millis(BACKOFF_MS[backoff_idx]).min(remaining);
             tokio::select! {
                 ev = events.recv() => {
                     match ev {
@@ -608,10 +653,31 @@ impl QmpClient {
                                 return Ok(());
                             }
                         }
-                        _ => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let rem = timeout.saturating_sub(start.elapsed());
+                            if !rem.is_zero() && self.check_incoming_migration_done(rem).await? {
+                                return Ok(());
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Err(QmpError::Closed);
+                        }
+                        Ok(_) => {}
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(1).min(remaining)) => {}
+                _ = tokio::time::sleep(wait) => {
+                    backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+                    let rem = timeout.saturating_sub(start.elapsed());
+                    if rem.is_zero() {
+                        return Err(QmpError::Timeout(format!(
+                            "migrate_incoming_file({}) timed out after {timeout:?}",
+                            path.display()
+                        )));
+                    }
+                    if self.check_incoming_migration_done(rem).await? {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -630,7 +696,8 @@ impl QmpClient {
                         .unwrap_or("incoming migration failed");
                     return Err(QmpError::MigrationFailed(desc.to_string()));
                 }
-                _ => {}
+                Some(_) => return Ok(false),
+                None => {}
             }
         }
         let val = self
@@ -1141,5 +1208,114 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn qmp_migrate_incoming_event_driven_avoids_polling_storm() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let query_migrate_count = Arc::new(AtomicUsize::new(0));
+        let query_status_count = Arc::new(AtomicUsize::new(0));
+        let qm_srv = Arc::clone(&query_migrate_count);
+        let qs_srv = Arc::clone(&query_status_count);
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            let mut reader = BufReader::new(rd);
+            wr.write_all(
+                b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11,\"minor\":2,\"micro\":0},\"package\":\"test\"},\"capabilities\":[]}}\n",
+            )
+            .await
+            .unwrap();
+
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                match req["execute"].as_str().unwrap() {
+                    "qmp_capabilities" => {
+                        wr.write_all(format!("{}\n", json!({"return": {}, "id": id})).as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    "migrate-incoming" => {
+                        wr.write_all(format!("{}\n", json!({"return": {}, "id": id})).as_bytes())
+                            .await
+                            .unwrap();
+                        wr.write_all(
+                            b"{\"event\":\"MIGRATION\",\"data\":{\"status\":\"active\"}}\n",
+                        )
+                        .await
+                        .unwrap();
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        wr.write_all(
+                            b"{\"event\":\"MIGRATION\",\"data\":{\"status\":\"completed\"}}\n",
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "query-migrate" => {
+                        qm_srv.fetch_add(1, Ordering::Relaxed);
+                        wr.write_all(
+                            format!(
+                                "{}\n",
+                                json!({"return": {"status": "active"}, "id": id})
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "query-status" => {
+                        qs_srv.fetch_add(1, Ordering::Relaxed);
+                        wr.write_all(
+                            format!(
+                                "{}\n",
+                                json!({"return": {"running": false, "singlestep": false, "status": "inmigrate"}, "id": id})
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let client = QmpClient::connect_tcp(addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        client
+            .migrate_incoming_file_with_timeout(
+                Path::new("/tmp/fake-vmstate.bin"),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+
+        // Backoff is 2 -> 5 -> 10 -> 25 ms, so over 25ms at most ~3 query-migrate polls,
+        // and 0 query-status calls because query-migrate already reported `"status": "active"`.
+        assert!(
+            query_migrate_count.load(Ordering::Relaxed) <= 4,
+            "too many query-migrate polls: {}",
+            query_migrate_count.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            query_status_count.load(Ordering::Relaxed),
+            0,
+            "query-status must not be called when query-migrate reports active status"
+        );
+
+        drop(client);
+        let _ = srv.await;
     }
 }

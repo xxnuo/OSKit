@@ -10,6 +10,7 @@ use crate::error::{StoreError, StoreResult};
 
 const DEFAULT_BLOCK_SIZE: u64 = 4096;
 const SCAN_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB scan buffer
+const SPARSE_COPY_BLOCK: usize = 64 * 1024; // 64 KiB zero-skip granularity
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -505,10 +506,17 @@ fn align_down(val: u64, align: u64) -> u64 {
 }
 
 fn is_all_zero(buf: &[u8]) -> bool {
-    let (prefix, middle, suffix) = unsafe { buf.align_to::<u64>() };
-    prefix.iter().all(|&b| b == 0)
-        && middle.iter().all(|&w| w == 0)
-        && suffix.iter().all(|&b| b == 0)
+    let (prefix, middle, suffix) = unsafe { buf.align_to::<u128>() };
+    if !prefix.iter().all(|&b| b == 0) {
+        return false;
+    }
+    let (chunks, rem) = middle.as_chunks::<4>();
+    for c in chunks {
+        if (c[0] | c[1] | c[2] | c[3]) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&w| w == 0) && suffix.iter().all(|&b| b == 0)
 }
 
 fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
@@ -543,25 +551,55 @@ fn sparse_copy_file(src: &Path, dst: &Path, logical_bytes: u64) -> StoreResult<(
 
     let data_ranges = find_data_ranges(&src_file, logical_bytes);
     let mut buf = vec![0u8; SCAN_CHUNK_BYTES];
+    let mut dst_pos: Option<u64> = None;
     for (start, end) in data_ranges {
         let mut cursor = start;
+        src_file
+            .seek(SeekFrom::Start(cursor))
+            .map_err(|e| StoreError::io_path(src, e))?;
         while cursor < end {
             let chunk = ((end - cursor) as usize).min(buf.len());
-            src_file
-                .seek(SeekFrom::Start(cursor))
-                .map_err(|e| StoreError::io_path(src, e))?;
             let n = read_exact_or_eof(&mut src_file, &mut buf[..chunk])
                 .map_err(|e| StoreError::io_path(src, e))?;
             if n == 0 {
                 break;
             }
-            if !is_all_zero(&buf[..n]) {
+            // Skip all-zero 64 KiB slices while coalescing contiguous non-zero slices into
+            // a single write syscall.
+            let data = &buf[..n];
+            let mut run_start: Option<usize> = None;
+            let mut off = 0usize;
+            while off < n {
+                let slice_end = (off + SPARSE_COPY_BLOCK).min(n);
+                if is_all_zero(&data[off..slice_end]) {
+                    if let Some(rs) = run_start.take() {
+                        let target_off = cursor + rs as u64;
+                        if dst_pos != Some(target_off) {
+                            dst_file
+                                .seek(SeekFrom::Start(target_off))
+                                .map_err(|e| StoreError::io_path(dst, e))?;
+                        }
+                        dst_file
+                            .write_all(&data[rs..off])
+                            .map_err(|e| StoreError::io_path(dst, e))?;
+                        dst_pos = Some(target_off + (off - rs) as u64);
+                    }
+                } else if run_start.is_none() {
+                    run_start = Some(off);
+                }
+                off = slice_end;
+            }
+            if let Some(rs) = run_start {
+                let target_off = cursor + rs as u64;
+                if dst_pos != Some(target_off) {
+                    dst_file
+                        .seek(SeekFrom::Start(target_off))
+                        .map_err(|e| StoreError::io_path(dst, e))?;
+                }
                 dst_file
-                    .seek(SeekFrom::Start(cursor))
+                    .write_all(&data[rs..n])
                     .map_err(|e| StoreError::io_path(dst, e))?;
-                dst_file
-                    .write_all(&buf[..n])
-                    .map_err(|e| StoreError::io_path(dst, e))?;
+                dst_pos = Some(target_off + (n - rs) as u64);
             }
             cursor += n as u64;
         }
@@ -592,7 +630,7 @@ fn probe_reflink_roundtrip(dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn find_data_ranges(file: &File, logical_bytes: u64) -> Vec<(u64, u64)> {
+pub(crate) fn find_data_ranges(file: &File, logical_bytes: u64) -> Vec<(u64, u64)> {
     use std::os::unix::io::AsRawFd;
 
     #[cfg(target_os = "linux")]
@@ -645,7 +683,7 @@ fn find_data_ranges(file: &File, logical_bytes: u64) -> Vec<(u64, u64)> {
 }
 
 #[cfg(windows)]
-fn find_data_ranges(file: &File, logical_bytes: u64) -> Vec<(u64, u64)> {
+pub(crate) fn find_data_ranges(file: &File, logical_bytes: u64) -> Vec<(u64, u64)> {
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -693,7 +731,7 @@ fn find_data_ranges(file: &File, logical_bytes: u64) -> Vec<(u64, u64)> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn find_data_ranges(_file: &File, logical_bytes: u64) -> Vec<(u64, u64)> {
+pub(crate) fn find_data_ranges(_file: &File, logical_bytes: u64) -> Vec<(u64, u64)> {
     vec![(0, logical_bytes)]
 }
 

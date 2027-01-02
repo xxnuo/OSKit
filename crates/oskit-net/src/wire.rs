@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::Path;
 
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(unix)]
@@ -249,6 +250,103 @@ impl FrameDecoder {
     }
 }
 
+/// Buffered streaming reader for QEMU `-netdev stream` length-prefixed Ethernet frames.
+///
+/// Coalesces multiple frames per `read_buf` syscall into a reusable `BytesMut` buffer
+/// and yields zero-copy `Bytes` slices via `split_to().freeze()`.
+///
+/// Cancellation-safe: dropping the future returned by [`Self::read_frame`] preserves
+/// all already-buffered bytes without losing frame alignment.
+pub struct FramedReader {
+    buf: BytesMut,
+    read_chunk_cap: usize,
+}
+
+impl Default for FramedReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FramedReader {
+    /// Default read buffer capacity (64 KiB, holds ~7 jumbo frames or ~45 standard frames).
+    pub const DEFAULT_CAPACITY: usize = 64 * 1024;
+
+    /// Creates a buffered reader with the default 64 KiB capacity.
+    pub fn new() -> Self {
+        Self::with_capacity(Self::DEFAULT_CAPACITY)
+    }
+
+    /// Creates a buffered reader pre-sized for at least `cap` bytes.
+    pub fn with_capacity(cap: usize) -> Self {
+        let cap = cap.max(MAX_FRAME_LEN + 4);
+        Self {
+            buf: BytesMut::with_capacity(cap),
+            read_chunk_cap: cap,
+        }
+    }
+
+    /// Clears all undecoded buffered bytes.
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    /// Returns the number of undecoded bytes currently buffered.
+    #[inline]
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Attempts to decode the next complete Ethernet frame already present in memory without I/O.
+    #[inline]
+    pub fn try_next_frame(&mut self) -> io::Result<Option<Bytes>> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                WireError::InvalidFrameLength(len),
+            ));
+        }
+        if self.buf.len() < 4 + len {
+            return Ok(None);
+        }
+        self.buf.advance(4);
+        Ok(Some(self.buf.split_to(len).freeze()))
+    }
+
+    /// Reads the next complete Ethernet frame from `reader`, issuing a batched `read_buf`
+    /// only when the internal buffer does not already contain a full frame.
+    ///
+    /// Returns `Ok(None)` on clean EOF before the next frame header.
+    pub async fn read_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<Option<Bytes>> {
+        loop {
+            if let Some(frame) = self.try_next_frame()? {
+                return Ok(Some(frame));
+            }
+            if self.buf.capacity() - self.buf.len() < MAX_FRAME_LEN + 4 {
+                self.buf.reserve(self.read_chunk_cap);
+            }
+            let n = reader.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                if self.buf.len() < 4 {
+                    self.buf.clear();
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while reading Ethernet frame body",
+                ));
+            }
+        }
+    }
+}
+
 /// Reads a single `[u32 BE len][frame]` Ethernet frame asynchronously.
 ///
 /// Returns `Ok(None)` on clean EOF before the next frame header.
@@ -266,12 +364,28 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Opti
             WireError::InvalidFrameLength(len),
         ));
     }
-    let mut frame = vec![0u8; len];
-    reader.read_exact(&mut frame).await?;
+    // Read directly into uninitialized spare capacity via `read_buf`, avoiding zero-fill of jumbo frames.
+    let mut frame = Vec::with_capacity(len);
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = AsyncReadExt::take(&mut *reader, remaining as u64)
+            .read_buf(&mut frame)
+            .await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading Ethernet frame body",
+            ));
+        }
+        remaining -= n;
+    }
     Ok(Some(frame))
 }
 
 /// Writes a single raw Ethernet frame prefixed by its 4-byte big-endian length.
+///
+/// Uses vectored I/O (`write_vectored`) when supported to coalesce the 4-byte header
+/// and frame payload into a single syscall.
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) -> io::Result<()> {
     if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame.len()) {
         return Err(io::Error::new(
@@ -280,9 +394,30 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) ->
         ));
     }
     let len_buf = (frame.len() as u32).to_be_bytes();
-    writer.write_all(&len_buf).await?;
-    writer.write_all(frame).await?;
-    Ok(())
+    if writer.is_write_vectored() {
+        let total = 4 + frame.len();
+        let mut written = 0usize;
+        while written < total {
+            let n = if written < 4 {
+                let bufs = [io::IoSlice::new(&len_buf[written..]), io::IoSlice::new(frame)];
+                writer.write_vectored(&bufs).await?
+            } else {
+                writer.write(&frame[written - 4..]).await?
+            };
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole Ethernet frame",
+                ));
+            }
+            written += n;
+        }
+        Ok(())
+    } else {
+        writer.write_all(&len_buf).await?;
+        writer.write_all(frame).await?;
+        Ok(())
+    }
 }
 
 /// Computes the RFC 1071 Internet checksum over `data`.
@@ -321,6 +456,195 @@ pub fn transport_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8])
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+#[inline]
+fn fold_ones_complement(mut sum: u32) -> u16 {
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum as u16
+}
+
+/// Incrementally updates an RFC 1071 Internet checksum (RFC 1624 Eq. 3) when a single
+/// 16-bit aligned word changes from `old_val` to `new_val`.
+#[inline]
+pub fn csum_update_u16(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
+    let sum = (!old_csum) as u32 + (!old_val) as u32 + (new_val as u32);
+    !fold_ones_complement(sum)
+}
+
+/// Incrementally updates an RFC 1071 checksum (RFC 1624 Eq. 3) when a 4-byte IPv4 address
+/// changes from `old_ip` to `new_ip`.
+#[inline]
+pub fn csum_update_ipv4(old_csum: u16, old_ip: [u8; 4], new_ip: [u8; 4]) -> u16 {
+    let old_hi = u16::from_be_bytes([old_ip[0], old_ip[1]]);
+    let old_lo = u16::from_be_bytes([old_ip[2], old_ip[3]]);
+    let new_hi = u16::from_be_bytes([new_ip[0], new_ip[1]]);
+    let new_lo = u16::from_be_bytes([new_ip[2], new_ip[3]]);
+    let sum = (!old_csum) as u32
+        + (!old_hi) as u32
+        + (!old_lo) as u32
+        + (new_hi as u32)
+        + (new_lo as u32);
+    !fold_ones_complement(sum)
+}
+
+/// Incrementally updates an RFC 1071 transport checksum (RFC 1624 Eq. 3) when both a 4-byte
+/// IPv4 address (pseudo-header) and a 2-byte TCP/UDP port change.
+#[inline]
+pub fn csum_update_ipv4_port(
+    old_csum: u16,
+    old_ip: [u8; 4],
+    new_ip: [u8; 4],
+    old_port: u16,
+    new_port: u16,
+) -> u16 {
+    let old_hi = u16::from_be_bytes([old_ip[0], old_ip[1]]);
+    let old_lo = u16::from_be_bytes([old_ip[2], old_ip[3]]);
+    let new_hi = u16::from_be_bytes([new_ip[0], new_ip[1]]);
+    let new_lo = u16::from_be_bytes([new_ip[2], new_ip[3]]);
+    let sum = (!old_csum) as u32
+        + (!old_hi) as u32
+        + (!old_lo) as u32
+        + (!old_port) as u32
+        + (new_hi as u32)
+        + (new_lo as u32)
+        + (new_port as u32);
+    !fold_ones_complement(sum)
+}
+
+/// Performs in-place IPv4 SNAT/DNAT rewriting with O(1) RFC 1624 incremental checksum updates
+/// at known `(l3_off, ihl)`.
+#[inline]
+fn nat_rewrite_ipv4_at(
+    frame: &mut [u8],
+    l3_off: usize,
+    ihl: usize,
+    ip_field_off: usize,
+    port_field_off: usize,
+    new_ip: [u8; 4],
+    new_port: Option<u16>,
+) -> bool {
+    if ihl < 20 || frame.len() < l3_off + ihl {
+        return false;
+    }
+    let total_len = u16::from_be_bytes([frame[l3_off + 2], frame[l3_off + 3]]) as usize;
+    if total_len < ihl || l3_off + total_len > frame.len() {
+        return false;
+    }
+
+    let ip_pos = l3_off + ip_field_off;
+    let old_ip: [u8; 4] = [
+        frame[ip_pos],
+        frame[ip_pos + 1],
+        frame[ip_pos + 2],
+        frame[ip_pos + 3],
+    ];
+    frame[ip_pos..ip_pos + 4].copy_from_slice(&new_ip);
+
+    let old_ip_csum = u16::from_be_bytes([frame[l3_off + 10], frame[l3_off + 11]]);
+    let new_ip_csum = csum_update_ipv4(old_ip_csum, old_ip, new_ip);
+    frame[l3_off + 10..l3_off + 12].copy_from_slice(&new_ip_csum.to_be_bytes());
+
+    // Skip L4 checksum updates on fragmented IPv4 datagrams (MF bit or non-zero offset).
+    let flags_frag = u16::from_be_bytes([frame[l3_off + 6], frame[l3_off + 7]]);
+    if (flags_frag & 0x3fff) != 0 {
+        return true;
+    }
+
+    let proto = frame[l3_off + 9];
+    let l4 = &mut frame[l3_off + ihl..l3_off + total_len];
+    match proto {
+        IPPROTO_TCP if l4.len() >= 20 => {
+            let old_port = u16::from_be_bytes([l4[port_field_off], l4[port_field_off + 1]]);
+            let dst_port_val = new_port.unwrap_or(old_port);
+            if let Some(p) = new_port {
+                l4[port_field_off..port_field_off + 2].copy_from_slice(&p.to_be_bytes());
+            }
+            let old_csum = u16::from_be_bytes([l4[16], l4[17]]);
+            let new_csum = csum_update_ipv4_port(old_csum, old_ip, new_ip, old_port, dst_port_val);
+            l4[16..18].copy_from_slice(&new_csum.to_be_bytes());
+        }
+        IPPROTO_UDP if l4.len() >= 8 => {
+            let old_port = u16::from_be_bytes([l4[port_field_off], l4[port_field_off + 1]]);
+            let dst_port_val = new_port.unwrap_or(old_port);
+            if let Some(p) = new_port {
+                l4[port_field_off..port_field_off + 2].copy_from_slice(&p.to_be_bytes());
+            }
+            let old_csum = u16::from_be_bytes([l4[6], l4[7]]);
+            // RFC 768: a zero UDP checksum means checksum was omitted and must remain zero.
+            if old_csum != 0 {
+                let mut new_csum =
+                    csum_update_ipv4_port(old_csum, old_ip, new_ip, old_port, dst_port_val);
+                if new_csum == 0 {
+                    new_csum = 0xffff;
+                }
+                l4[6..8].copy_from_slice(&new_csum.to_be_bytes());
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Rewrites the IPv4 source address (and optional TCP/UDP source port) in-place using O(1)
+/// RFC 1624 incremental checksum updates.
+#[inline]
+pub fn nat_rewrite_ipv4_src_at(
+    frame: &mut [u8],
+    l3_off: usize,
+    ihl: usize,
+    new_src_ip: [u8; 4],
+    new_src_port: Option<u16>,
+) -> bool {
+    nat_rewrite_ipv4_at(frame, l3_off, ihl, 12, 0, new_src_ip, new_src_port)
+}
+
+/// Rewrites the IPv4 destination address (and optional TCP/UDP destination port) in-place using
+/// O(1) RFC 1624 incremental checksum updates.
+#[inline]
+pub fn nat_rewrite_ipv4_dst_at(
+    frame: &mut [u8],
+    l3_off: usize,
+    ihl: usize,
+    new_dst_ip: [u8; 4],
+    new_dst_port: Option<u16>,
+) -> bool {
+    nat_rewrite_ipv4_at(frame, l3_off, ihl, 16, 2, new_dst_ip, new_dst_port)
+}
+
+/// Rewrites an Ethernet II + IPv4 frame's source IP (and optional L4 source port) using
+/// RFC 1624 incremental checksum updates.
+pub fn nat_rewrite_ipv4_src(
+    frame: &mut [u8],
+    new_src_ip: [u8; 4],
+    new_src_port: Option<u16>,
+) -> bool {
+    let Some((et, l3_off)) = eth_type_and_offset(frame) else {
+        return false;
+    };
+    if et != ETH_P_IPV4 || frame.len() < l3_off + 20 {
+        return false;
+    }
+    let ihl = ((frame[l3_off] & 0x0f) as usize) * 4;
+    nat_rewrite_ipv4_src_at(frame, l3_off, ihl, new_src_ip, new_src_port)
+}
+
+/// Rewrites an Ethernet II + IPv4 frame's destination IP (and optional L4 destination port) using
+/// RFC 1624 incremental checksum updates.
+pub fn nat_rewrite_ipv4_dst(
+    frame: &mut [u8],
+    new_dst_ip: [u8; 4],
+    new_dst_port: Option<u16>,
+) -> bool {
+    let Some((et, l3_off)) = eth_type_and_offset(frame) else {
+        return false;
+    };
+    if et != ETH_P_IPV4 || frame.len() < l3_off + 20 {
+        return false;
+    }
+    let ihl = ((frame[l3_off] & 0x0f) as usize) * 4;
+    nat_rewrite_ipv4_dst_at(frame, l3_off, ihl, new_dst_ip, new_dst_port)
 }
 
 /// Recomputes IPv4 header checksum and TCP/UDP checksum in-place after NAT rewriting.
@@ -578,4 +902,332 @@ pub async fn bind_tcp_stream_listener(port: u16) -> io::Result<(TcpListener, Soc
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let addr = listener.local_addr()?;
     Ok((listener, addr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    fn build_tcp_frame(
+        src_ip: [u8; 4],
+        src_port: u16,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        payload: &[u8],
+        ip_opt_words: usize,
+        vlan: bool,
+    ) -> Vec<u8> {
+        let ihl = 20 + ip_opt_words * 4;
+        let tcp_len = 20 + payload.len();
+        let total_len = ihl + tcp_len;
+        let mut frame = Vec::with_capacity(ETHERNET_HEADER_LEN + 4 + total_len);
+        frame.extend_from_slice(&GATEWAY_MAC);
+        frame.extend_from_slice(&[0x52, 0x55, 0x0a, 0x58, 0x00, 0x22]);
+        if vlan {
+            frame.extend_from_slice(&ETH_P_VLAN.to_be_bytes());
+            frame.extend_from_slice(&0x0064u16.to_be_bytes());
+        }
+        frame.extend_from_slice(&ETH_P_IPV4.to_be_bytes());
+
+        let l3 = frame.len();
+        frame.push(0x40 | ((ihl / 4) as u8));
+        frame.push(0);
+        frame.extend_from_slice(&(total_len as u16).to_be_bytes());
+        frame.extend_from_slice(&0x1234u16.to_be_bytes());
+        frame.extend_from_slice(&0x4000u16.to_be_bytes());
+        frame.push(64);
+        frame.push(IPPROTO_TCP);
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.extend_from_slice(&src_ip);
+        frame.extend_from_slice(&dst_ip);
+        for i in 0..(ip_opt_words * 4) {
+            frame.push((i as u8).wrapping_mul(37).wrapping_add(1));
+        }
+
+        let mut tcp = Vec::with_capacity(tcp_len);
+        tcp.extend_from_slice(&src_port.to_be_bytes());
+        tcp.extend_from_slice(&dst_port.to_be_bytes());
+        tcp.extend_from_slice(&0xdead_beefu32.to_be_bytes());
+        tcp.extend_from_slice(&0x0102_0304u32.to_be_bytes());
+        tcp.push(0x50);
+        tcp.push(0x18); // PSH | ACK
+        tcp.extend_from_slice(&0x4000u16.to_be_bytes());
+        tcp.extend_from_slice(&0u16.to_be_bytes());
+        tcp.extend_from_slice(&0u16.to_be_bytes());
+        tcp.extend_from_slice(payload);
+        frame.extend_from_slice(&tcp);
+
+        recompute_ipv4_l4_checksums(&mut frame);
+        let _ = l3;
+        frame
+    }
+
+    #[test]
+    fn rfc1624_incremental_checksum_matches_full_recompute_across_random_packets() {
+        let mut rng = StdRng::seed_from_u64(0x2027_0102_1624);
+
+        // Edge IPs and ports including 0x0000 / 0xFFFF bit patterns.
+        let special_ips: [[u8; 4]; 6] = [
+            [0, 0, 0, 0],
+            [255, 255, 255, 255],
+            [0, 255, 255, 0],
+            [10, 88, 0, 1],
+            [192, 168, 255, 255],
+            [127, 0, 0, 1],
+        ];
+        let special_ports: [u16; 6] = [0, 1, 80, 0x7fff, 0xfffe, 0xffff];
+
+        // 1. Randomized TCP frames: varied lengths (0..=8960, odd/even), IP options, VLAN, SNAT & DNAT.
+        let lengths = [0usize, 1, 2, 3, 7, 15, 16, 63, 64, 65, 511, 512, 1459, 1460, 1461, 8959, 8960];
+        for iter in 0..400 {
+            let payload_len = if iter < lengths.len() * 4 {
+                lengths[iter % lengths.len()]
+            } else {
+                rng.gen_range(0..=2048)
+            };
+            let mut payload = vec![0u8; payload_len];
+            rng.fill(&mut payload[..]);
+
+            let src_ip: [u8; 4] = if iter % 7 == 0 {
+                special_ips[iter % special_ips.len()]
+            } else {
+                rng.r#gen()
+            };
+            let dst_ip: [u8; 4] = if iter % 11 == 0 {
+                special_ips[(iter + 2) % special_ips.len()]
+            } else {
+                rng.r#gen()
+            };
+            let src_port: u16 = if iter % 5 == 0 {
+                special_ports[iter % special_ports.len()]
+            } else {
+                rng.r#gen()
+            };
+            let dst_port: u16 = if iter % 9 == 0 {
+                special_ports[(iter + 3) % special_ports.len()]
+            } else {
+                rng.r#gen()
+            };
+            let ip_opt_words = if iter % 8 == 0 { rng.gen_range(1..=4) } else { 0 };
+            let vlan = iter % 10 == 0;
+
+            let orig = build_tcp_frame(src_ip, src_port, dst_ip, dst_port, &payload, ip_opt_words, vlan);
+
+            // SNAT comparison
+            let new_src_ip: [u8; 4] = if iter % 6 == 0 {
+                special_ips[(iter + 1) % special_ips.len()]
+            } else {
+                rng.r#gen()
+            };
+            let new_src_port: u16 = if iter % 4 == 0 {
+                special_ports[(iter + 1) % special_ports.len()]
+            } else {
+                rng.r#gen()
+            };
+            let mut inc = orig.clone();
+            assert!(nat_rewrite_ipv4_src(&mut inc, new_src_ip, Some(new_src_port)));
+
+            let mut full = orig.clone();
+            let (_, l3) = eth_type_and_offset(&full).unwrap();
+            let ihl = ((full[l3] & 0x0f) as usize) * 4;
+            full[l3 + 12..l3 + 16].copy_from_slice(&new_src_ip);
+            full[l3 + ihl..l3 + ihl + 2].copy_from_slice(&new_src_port.to_be_bytes());
+            recompute_ipv4_l4_checksums(&mut full);
+            assert_eq!(inc, full, "TCP SNAT mismatch at iter {iter} (len={payload_len})");
+
+            // DNAT comparison
+            let new_dst_ip: [u8; 4] = rng.r#gen();
+            let new_dst_port: u16 = rng.r#gen();
+            let mut inc_d = orig.clone();
+            assert!(nat_rewrite_ipv4_dst(&mut inc_d, new_dst_ip, Some(new_dst_port)));
+
+            let mut full_d = orig;
+            full_d[l3 + 16..l3 + 20].copy_from_slice(&new_dst_ip);
+            full_d[l3 + ihl + 2..l3 + ihl + 4].copy_from_slice(&new_dst_port.to_be_bytes());
+            recompute_ipv4_l4_checksums(&mut full_d);
+            assert_eq!(inc_d, full_d, "TCP DNAT mismatch at iter {iter} (len={payload_len})");
+        }
+
+        // 2. Randomized UDP frames (with non-zero checksums, odd/even payload lengths, SNAT & DNAT).
+        for iter in 0..300 {
+            let payload_len = if iter < lengths.len() * 2 {
+                lengths[iter % lengths.len()]
+            } else {
+                rng.gen_range(0..=1500)
+            };
+            let mut payload = vec![0u8; payload_len];
+            rng.fill(&mut payload[..]);
+            let src_ip: [u8; 4] = rng.r#gen();
+            let dst_ip: [u8; 4] = rng.r#gen();
+            let src_port: u16 = rng.r#gen();
+            let dst_port: u16 = rng.r#gen();
+
+            let orig = build_udp_frame(
+                GATEWAY_MAC,
+                [0x52, 0x55, 0x0a, 0x58, 0x00, 0x33],
+                src_ip,
+                src_port,
+                dst_ip,
+                dst_port,
+                &payload,
+            );
+
+            let new_src_ip: [u8; 4] = rng.r#gen();
+            let new_src_port: u16 = rng.r#gen();
+            let mut inc = orig.clone();
+            assert!(nat_rewrite_ipv4_src(&mut inc, new_src_ip, Some(new_src_port)));
+
+            let mut full = orig.clone();
+            full[ETHERNET_HEADER_LEN + 12..ETHERNET_HEADER_LEN + 16].copy_from_slice(&new_src_ip);
+            full[ETHERNET_HEADER_LEN + 20..ETHERNET_HEADER_LEN + 22]
+                .copy_from_slice(&new_src_port.to_be_bytes());
+            recompute_ipv4_l4_checksums(&mut full);
+            assert_eq!(inc, full, "UDP SNAT mismatch at iter {iter}");
+
+            let new_dst_ip: [u8; 4] = rng.r#gen();
+            let new_dst_port: u16 = rng.r#gen();
+            let mut inc_d = orig.clone();
+            assert!(nat_rewrite_ipv4_dst(&mut inc_d, new_dst_ip, Some(new_dst_port)));
+
+            let mut full_d = orig;
+            full_d[ETHERNET_HEADER_LEN + 16..ETHERNET_HEADER_LEN + 20].copy_from_slice(&new_dst_ip);
+            full_d[ETHERNET_HEADER_LEN + 22..ETHERNET_HEADER_LEN + 24]
+                .copy_from_slice(&new_dst_port.to_be_bytes());
+            recompute_ipv4_l4_checksums(&mut full_d);
+            assert_eq!(inc_d, full_d, "UDP DNAT mismatch at iter {iter}");
+        }
+    }
+
+    #[test]
+    fn rfc1624_handles_udp_zero_and_0xffff_boundaries_and_icmp_and_fragments() {
+        // 1. UDP checksum == 0x0000 (omitted) MUST remain 0x0000 after NAT rewrite.
+        let mut udp_zero = build_udp_frame(
+            GATEWAY_MAC,
+            [0x52, 0x55, 0x0a, 0x58, 0x00, 0x10],
+            [10, 88, 0, 10],
+            12345,
+            [10, 88, 0, 1],
+            53,
+            b"hello-udp",
+        );
+        let l4 = ETHERNET_HEADER_LEN + 20;
+        udp_zero[l4 + 6..l4 + 8].copy_from_slice(&0u16.to_be_bytes());
+        assert!(nat_rewrite_ipv4_src(&mut udp_zero, [1, 1, 1, 1], Some(5353)));
+        assert_eq!(&udp_zero[l4 + 6..l4 + 8], &[0, 0]);
+        // IPv4 header checksum must still be valid!
+        assert_eq!(ip_checksum(&udp_zero[ETHERNET_HEADER_LEN..ETHERNET_HEADER_LEN + 20]), 0);
+
+        // 2. Construct exact boundary where UDP computed checksum hits 0x0000 -> encoded as 0xFFFF,
+        // then NAT-rewrite away from 0xFFFF and back to 0xFFFF.
+        let base_src = [10, 88, 0, 10];
+        let base_dst = [10, 88, 0, 2];
+        let mut payload = [0u8; 2];
+        // Find a 2-byte payload that makes UDP checksum == 0xFFFF (computed sum == 0xFFFF -> 0x0000 -> 0xFFFF).
+        let probe = build_udp_frame(GATEWAY_MAC, GATEWAY_MAC, base_src, 1000, base_dst, 2000, &payload);
+        let cur_csum = u16::from_be_bytes([probe[l4 + 6], probe[l4 + 7]]);
+        // Adding `cur_csum` to payload raises ones-complement sum to 0xFFFF -> checksum 0x0000 -> UDP 0xFFFF.
+        payload = cur_csum.to_be_bytes();
+        let mut udp_ffff = build_udp_frame(GATEWAY_MAC, GATEWAY_MAC, base_src, 1000, base_dst, 2000, &payload);
+        assert_eq!(u16::from_be_bytes([udp_ffff[l4 + 6], udp_ffff[l4 + 7]]), 0xffff);
+
+        // Rewrite from 0xFFFF to another tuple and compare against full recompute.
+        let mut full = udp_ffff.clone();
+        assert!(nat_rewrite_ipv4_src(&mut udp_ffff, [203, 0, 113, 9], Some(65535)));
+        full[ETHERNET_HEADER_LEN + 12..ETHERNET_HEADER_LEN + 16].copy_from_slice(&[203, 0, 113, 9]);
+        full[l4..l4 + 2].copy_from_slice(&65535u16.to_be_bytes());
+        recompute_ipv4_l4_checksums(&mut full);
+        assert_eq!(udp_ffff, full);
+
+        // Rewrite back to original tuple -> must land exactly back on 0xFFFF (never 0x0000!).
+        assert!(nat_rewrite_ipv4_src(&mut udp_ffff, base_src, Some(1000)));
+        assert_eq!(u16::from_be_bytes([udp_ffff[l4 + 6], udp_ffff[l4 + 7]]), 0xffff);
+
+        // 3. Construct exact boundary where TCP checksum == 0x0000 (not turned into 0xFFFF!).
+        let tcp_probe = build_tcp_frame(base_src, 1000, base_dst, 2000, &[0, 0], 0, false);
+        let tcp_cur = u16::from_be_bytes([tcp_probe[l4 + 16], tcp_probe[l4 + 17]]);
+        let mut tcp_zero_csum = build_tcp_frame(base_src, 1000, base_dst, 2000, &tcp_cur.to_be_bytes(), 0, false);
+        assert_eq!(u16::from_be_bytes([tcp_zero_csum[l4 + 16], tcp_zero_csum[l4 + 17]]), 0x0000);
+
+        let mut tcp_full = tcp_zero_csum.clone();
+        assert!(nat_rewrite_ipv4_dst(&mut tcp_zero_csum, [198, 51, 100, 42], Some(443)));
+        tcp_full[ETHERNET_HEADER_LEN + 16..ETHERNET_HEADER_LEN + 20].copy_from_slice(&[198, 51, 100, 42]);
+        tcp_full[l4 + 2..l4 + 4].copy_from_slice(&443u16.to_be_bytes());
+        recompute_ipv4_l4_checksums(&mut tcp_full);
+        assert_eq!(tcp_zero_csum, tcp_full);
+
+        // Rewrite back to original tuple -> TCP checksum must land back on 0x0000!
+        assert!(nat_rewrite_ipv4_dst(&mut tcp_zero_csum, base_dst, Some(2000)));
+        assert_eq!(u16::from_be_bytes([tcp_zero_csum[l4 + 16], tcp_zero_csum[l4 + 17]]), 0x0000);
+
+        // 4. ICMPv4: only IPv4 header checksum updates, ICMP checksum remains untouched.
+        let mut icmp = vec![8u8, 0, 0, 0, 0x11, 0x22, 0x00, 0x01, 0xaa, 0xbb, 0xcc];
+        let icmp_csum = ip_checksum(&icmp);
+        icmp[2..4].copy_from_slice(&icmp_csum.to_be_bytes());
+        let mut icmp_frame = build_eth_ipv4(GATEWAY_MAC, GATEWAY_MAC, [10, 88, 0, 10], [8, 8, 8, 8], IPPROTO_ICMP, &icmp);
+        let mut icmp_full = icmp_frame.clone();
+        assert!(nat_rewrite_ipv4_src(&mut icmp_frame, [198, 51, 100, 1], None));
+        icmp_full[ETHERNET_HEADER_LEN + 12..ETHERNET_HEADER_LEN + 16].copy_from_slice(&[198, 51, 100, 1]);
+        recompute_ipv4_l4_checksums(&mut icmp_full);
+        assert_eq!(icmp_frame, icmp_full);
+        assert_eq!(&icmp_frame[l4 + 2..l4 + 4], &icmp_csum.to_be_bytes());
+
+        // 5. Fragmented IPv4 packet: IPv4 header checksum updates, L4 bytes untouched.
+        let mut frag = build_tcp_frame([10, 88, 0, 10], 1111, [1, 1, 1, 1], 443, b"fragment-body", 0, false);
+        frag[ETHERNET_HEADER_LEN + 6..ETHERNET_HEADER_LEN + 8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF=1
+        recompute_ipv4_l4_checksums(&mut frag);
+        let orig_l4 = frag[l4..].to_vec();
+        let mut frag_full = frag.clone();
+        assert!(nat_rewrite_ipv4_src(&mut frag, [10, 88, 0, 99], Some(9999)));
+        frag_full[ETHERNET_HEADER_LEN + 12..ETHERNET_HEADER_LEN + 16].copy_from_slice(&[10, 88, 0, 99]);
+        recompute_ipv4_l4_checksums(&mut frag_full);
+        assert_eq!(frag, frag_full);
+        assert_eq!(&frag[l4..], &orig_l4[..]);
+    }
+
+    #[tokio::test]
+    async fn framed_reader_and_vectored_write_frame_roundtrip_and_batching() {
+        let (mut a, mut b) = tokio::io::duplex(256 * 1024);
+        let mut frames = Vec::new();
+        for len in [MIN_FRAME_LEN, 64, 1514, 4096, MAX_JUMBO_FRAME_LEN] {
+            let mut f = vec![(len & 0xff) as u8; len];
+            f[0..6].copy_from_slice(&GATEWAY_MAC);
+            frames.push(f);
+        }
+        let expected = frames.clone();
+        let writer = tokio::spawn(async move {
+            for f in &frames {
+                write_frame(&mut a, f).await.unwrap();
+            }
+            a.shutdown().await.unwrap();
+        });
+
+        let mut reader = FramedReader::new();
+        let mut got = Vec::new();
+        while let Some(f) = reader.read_frame(&mut b).await.unwrap() {
+            got.push(f.to_vec());
+        }
+        writer.await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn read_frame_and_framed_reader_reject_truncated_body_and_invalid_len() {
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        // Header claims 100 bytes, only 20 bytes follow.
+        a.write_all(&100u32.to_be_bytes()).await.unwrap();
+        a.write_all(&[0xaa; 20]).await.unwrap();
+        a.shutdown().await.unwrap();
+        let mut fr = FramedReader::new();
+        let err = fr.read_frame(&mut b).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let (mut a2, mut b2) = tokio::io::duplex(1024);
+        a2.write_all(&((MAX_FRAME_LEN + 1) as u32).to_be_bytes()).await.unwrap();
+        a2.shutdown().await.unwrap();
+        let mut fr2 = FramedReader::new();
+        let err2 = fr2.read_frame(&mut b2).await.unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+    }
 }

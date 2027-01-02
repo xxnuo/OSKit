@@ -453,11 +453,14 @@ mod unix {
         #[cfg(target_os = "macos")]
         {
             let _ = VIRTIO_SERIAL_NAME;
-            let has_vsock_kext = std::process::Command::new("/usr/sbin/ioreg")
-                .args(["-r", "-c", "AppleVirtIOSocket"])
-                .output()
-                .map(|o| !o.stdout.is_empty())
-                .unwrap_or(false);
+            static HAS_APPLE_VSOCK_KEXT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let has_vsock_kext = *HAS_APPLE_VSOCK_KEXT.get_or_init(|| {
+                std::process::Command::new("/usr/sbin/ioreg")
+                    .args(["-r", "-c", "AppleVirtIOSocket"])
+                    .output()
+                    .map(|o| !o.stdout.is_empty())
+                    .unwrap_or(false)
+            });
             if has_vsock_kext {
                 if let Ok(t) = accept_vsock_from_host(port, stop) {
                     return Ok(t);

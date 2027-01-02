@@ -6,6 +6,7 @@
 //! to the virtual gateway or external destinations flows through [`crate::stack`].
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(unix)]
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite, BufWriter};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -35,8 +36,8 @@ use crate::port_forward::{BoundPortForward, PortForwardError, PortForwardManager
 use crate::stack::{spawn_gateway, GatewayConfig, GatewayHandle, NetworkDirectory, DEFAULT_TCP_BUFFER_SIZE};
 use crate::tap::NetBackendAttachment;
 use crate::wire::{
-    bind_tcp_stream_listener, eth_dst_mac, eth_src_mac, eth_type_and_offset, format_mac,
-    is_multicast_or_broadcast, read_frame, validate_mtu, write_frame, WireError, DEFAULT_MTU,
+    bind_tcp_stream_listener, encode_frame_into, eth_dst_mac, eth_src_mac, eth_type_and_offset,
+    format_mac, is_multicast_or_broadcast, validate_mtu, FramedReader, WireError, DEFAULT_MTU,
     ETH_P_ARP, ETH_P_IPV4, GATEWAY_MAC, MAX_FRAME_LEN, MIN_FRAME_LEN,
 };
 #[cfg(unix)]
@@ -136,11 +137,115 @@ pub struct NetworkInfo {
 
 type PortId = u64;
 
+/// Lightweight non-cryptographic hasher for trusted internal switch lookup tables
+/// (PortId, 6-byte MAC, 4-byte IPv4) to eliminate SipHash overhead on the L2 hot path.
+#[derive(Clone, Copy, Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        match bytes.len() {
+            4 => {
+                let v = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+                h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+            }
+            6 => {
+                let lo = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+                let hi = u16::from_ne_bytes([bytes[4], bytes[5]]) as u64;
+                let v = lo | (hi << 32);
+                h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+            }
+            8 => {
+                let v = u64::from_ne_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+            }
+            _ => {
+                for &b in bytes {
+                    h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+                }
+            }
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FastBuildHasher;
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
+#[derive(Clone)]
+struct PortEntry {
+    port_id: PortId,
+    tx: mpsc::Sender<Bytes>,
+    mac: [u8; 6],
+    primary_ip: Ipv4Addr,
+}
+
+/// Immutable Copy-on-Write snapshot of the virtual switch forwarding tables.
+///
+/// Rebuilt only on control-plane mutations (VM attach/detach or first-seen MAC/IP learning),
+/// enabling single-lock, zero-allocation L2 unicast and broadcast forwarding on the hot path.
+struct PortSnapshot {
+    entries: Vec<PortEntry>,
+    port_to_idx: FastMap<PortId, usize>,
+    mac_to_idx: FastMap<[u8; 6], usize>,
+    ip_to_idx: FastMap<Ipv4Addr, usize>,
+    /// Mirror of learned `(ip -> mac)` bindings so the hot path avoids touching `directory.ip_to_mac`.
+    ip_to_mac: FastMap<Ipv4Addr, [u8; 6]>,
+    attached_vms: usize,
+}
+
+impl PortSnapshot {
+    fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            port_to_idx: FastMap::default(),
+            mac_to_idx: FastMap::default(),
+            ip_to_idx: FastMap::default(),
+            ip_to_mac: FastMap::default(),
+            attached_vms: 0,
+        }
+    }
+}
+
 struct PortTable {
     ports: HashMap<PortId, mpsc::Sender<Bytes>>,
     mac_to_port: HashMap<[u8; 6], PortId>,
     port_to_mac: HashMap<PortId, [u8; 6]>,
+    port_to_primary_ip: HashMap<PortId, Ipv4Addr>,
     ip_to_port: HashMap<Ipv4Addr, PortId>,
+    ip_to_mac: HashMap<Ipv4Addr, [u8; 6]>,
     vm_to_port: HashMap<String, (PortId, [u8; 6], Ipv4Addr)>,
 }
 
@@ -150,9 +255,63 @@ impl PortTable {
             ports: HashMap::new(),
             mac_to_port: HashMap::new(),
             port_to_mac: HashMap::new(),
+            port_to_primary_ip: HashMap::new(),
             ip_to_port: HashMap::new(),
+            ip_to_mac: HashMap::new(),
             vm_to_port: HashMap::new(),
         }
+    }
+
+    fn build_snapshot(&self) -> Arc<PortSnapshot> {
+        let mut entries = Vec::with_capacity(self.ports.len());
+        let mut port_to_idx = FastMap::with_capacity_and_hasher(self.ports.len(), FastBuildHasher);
+        for (&port_id, tx) in &self.ports {
+            let idx = entries.len();
+            let mac = self.port_to_mac.get(&port_id).copied().unwrap_or([0; 6]);
+            let primary_ip = self
+                .port_to_primary_ip
+                .get(&port_id)
+                .copied()
+                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+            entries.push(PortEntry {
+                port_id,
+                tx: tx.clone(),
+                mac,
+                primary_ip,
+            });
+            port_to_idx.insert(port_id, idx);
+        }
+
+        let mut mac_to_idx =
+            FastMap::with_capacity_and_hasher(self.mac_to_port.len(), FastBuildHasher);
+        for (&mac, &pid) in &self.mac_to_port {
+            if let Some(&idx) = port_to_idx.get(&pid) {
+                mac_to_idx.insert(mac, idx);
+            }
+        }
+
+        let mut ip_to_idx =
+            FastMap::with_capacity_and_hasher(self.ip_to_port.len(), FastBuildHasher);
+        for (&ip, &pid) in &self.ip_to_port {
+            if let Some(&idx) = port_to_idx.get(&pid) {
+                ip_to_idx.insert(ip, idx);
+            }
+        }
+
+        let mut ip_to_mac =
+            FastMap::with_capacity_and_hasher(self.ip_to_mac.len(), FastBuildHasher);
+        for (&ip, &mac) in &self.ip_to_mac {
+            ip_to_mac.insert(ip, mac);
+        }
+
+        Arc::new(PortSnapshot {
+            entries,
+            port_to_idx,
+            mac_to_idx,
+            ip_to_idx,
+            ip_to_mac,
+            attached_vms: self.vm_to_port.len(),
+        })
     }
 }
 
@@ -171,7 +330,8 @@ pub struct VirtualNetwork {
     dns_registry: DnsRegistry,
     dns_resolver: DnsResolver,
     directory: Arc<NetworkDirectory>,
-    ports: RwLock<PortTable>,
+    ports_write: Mutex<PortTable>,
+    port_snapshot: RwLock<Arc<PortSnapshot>>,
     next_port_id: AtomicU64,
     dropped_frames: AtomicU64,
     gateway: GatewayHandle,
@@ -233,7 +393,8 @@ impl VirtualNetwork {
             dns_registry,
             dns_resolver,
             directory,
-            ports: RwLock::new(PortTable::new()),
+            ports_write: Mutex::new(PortTable::new()),
+            port_snapshot: RwLock::new(Arc::new(PortSnapshot::empty())),
             next_port_id: AtomicU64::new(1),
             dropped_frames: AtomicU64::new(0),
             gateway,
@@ -244,11 +405,11 @@ impl VirtualNetwork {
 
         let weak_net = Arc::downgrade(&net);
         let handle = tokio::spawn(async move {
-            while let Some(frame) = switch_rx.recv().await {
+            while let Some(first) = switch_rx.recv().await {
                 let Some(n) = weak_net.upgrade() else {
                     break;
                 };
-                n.dispatch_from_gateway(frame);
+                n.dispatch_batch_from_gateway(first, &mut switch_rx);
             }
         });
         *net.gateway_forwarder.lock().expect("forwarder lock poisoned") = Some(handle);
@@ -307,7 +468,11 @@ impl VirtualNetwork {
 
     /// Returns a metadata snapshot of this network.
     pub fn info(&self) -> NetworkInfo {
-        let attached_vms = self.ports.read().expect("PortTable lock poisoned").vm_to_port.len();
+        let attached_vms = self
+            .port_snapshot
+            .read()
+            .expect("PortSnapshot lock poisoned")
+            .attached_vms;
         NetworkInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -320,10 +485,19 @@ impl VirtualNetwork {
         }
     }
 
+    #[inline]
+    fn publish_snapshot(&self, table: &PortTable) {
+        let snap = table.build_snapshot();
+        *self
+            .port_snapshot
+            .write()
+            .expect("PortSnapshot lock poisoned") = snap;
+    }
+
     /// Attaches a VM endpoint to this switch, allocating its IPv4 lease and DNS records.
     pub fn attach_vm(self: &Arc<Self>, cfg: VmEndpointConfig) -> Result<VmAttachment, NetError> {
         {
-            let table = self.ports.read().expect("PortTable lock poisoned");
+            let table = self.ports_write.lock().expect("PortTable lock poisoned");
             if table.vm_to_port.contains_key(&cfg.vm_id) {
                 return Err(NetError::VmAlreadyAttached(cfg.vm_id, self.name.clone()));
             }
@@ -348,7 +522,7 @@ impl VirtualNetwork {
 
         // Atomically check-and-insert under write lock to eliminate attach_vm TOCTOU races.
         {
-            let mut table = self.ports.write().expect("PortTable lock poisoned");
+            let mut table = self.ports_write.lock().expect("PortTable lock poisoned");
             if table.vm_to_port.contains_key(&cfg.vm_id) {
                 drop(table);
                 self.ipam.lock().expect("SubnetIpam lock poisoned").release(ip);
@@ -369,8 +543,11 @@ impl VirtualNetwork {
             table.ports.insert(port_id, tx);
             table.mac_to_port.insert(cfg.mac, port_id);
             table.port_to_mac.insert(port_id, cfg.mac);
+            table.port_to_primary_ip.insert(port_id, ip);
             table.ip_to_port.insert(ip, port_id);
+            table.ip_to_mac.insert(ip, cfg.mac);
             table.vm_to_port.insert(cfg.vm_id.clone(), (port_id, cfg.mac, ip));
+            self.publish_snapshot(&table);
         }
 
         let lease = DhcpLease::new(
@@ -467,12 +644,25 @@ impl VirtualNetwork {
 
     pub(crate) fn detach_vm_sync(&self, vm_id: &str) {
         let removed = {
-            let mut table = self.ports.write().expect("PortTable lock poisoned");
+            let mut table = self.ports_write.lock().expect("PortTable lock poisoned");
             if let Some((port_id, mac, ip)) = table.vm_to_port.remove(vm_id) {
                 table.ports.remove(&port_id);
                 table.port_to_mac.remove(&port_id);
+                table.port_to_primary_ip.remove(&port_id);
                 table.mac_to_port.retain(|_, &mut pid| pid != port_id);
-                table.ip_to_port.retain(|_, &mut pid| pid != port_id);
+                let mut removed_ips = Vec::new();
+                table.ip_to_port.retain(|&addr, &mut pid| {
+                    if pid == port_id {
+                        removed_ips.push(addr);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for addr in removed_ips {
+                    table.ip_to_mac.remove(&addr);
+                }
+                self.publish_snapshot(&table);
                 Some((mac, ip))
             } else {
                 None
@@ -491,6 +681,115 @@ impl VirtualNetwork {
                 .remove(&ip);
             self.ipam.lock().expect("SubnetIpam lock poisoned").release(ip);
             self.dns_registry.unregister(&self.id, vm_id);
+        }
+    }
+
+    #[inline]
+    fn is_learnable_ip(&self, ip: Ipv4Addr) -> bool {
+        !ip.is_unspecified()
+            && ip != self.gateway_ip
+            && ip != self.host_alias_ip
+            && self.subnet.contains(ip)
+    }
+
+    #[inline]
+    fn needs_binding_update(
+        &self,
+        snap: &PortSnapshot,
+        src_port: PortId,
+        src_mac: [u8; 6],
+        src_ip: Option<Ipv4Addr>,
+    ) -> bool {
+        let src_idx = snap.port_to_idx.get(&src_port).copied();
+        // Fast steady-state check: primary MAC and primary IP already match this port.
+        if let Some(idx) = src_idx {
+            let entry = &snap.entries[idx];
+            if entry.mac == src_mac {
+                match src_ip {
+                    None => return false,
+                    Some(ip) if ip == entry.primary_ip => return false,
+                    Some(ip) if !self.is_learnable_ip(ip) => return false,
+                    Some(ip) => {
+                        return match snap.ip_to_idx.get(&ip) {
+                            Some(&owner_idx) if snap.entries[owner_idx].port_id != src_port => {
+                                false
+                            }
+                            Some(_) => snap.ip_to_mac.get(&ip) != Some(&src_mac),
+                            None => true,
+                        };
+                    }
+                }
+            }
+        }
+
+        // MAC differs from recorded entry (e.g. post-restore MAC change) or port unknown.
+        let mac_needs_update = !matches!(
+            snap.mac_to_idx.get(&src_mac),
+            Some(&owner_idx) if snap.entries[owner_idx].port_id != src_port
+        );
+        if mac_needs_update {
+            return true;
+        }
+        if let Some(ip) = src_ip
+            && self.is_learnable_ip(ip)
+        {
+            return match snap.ip_to_idx.get(&ip) {
+                Some(&owner_idx) if snap.entries[owner_idx].port_id != src_port => false,
+                Some(_) => snap.ip_to_mac.get(&ip) != Some(&src_mac),
+                None => true,
+            };
+        }
+        false
+    }
+
+    #[cold]
+    fn learn_port_binding(&self, src_port: PortId, src_mac: [u8; 6], src_ip: Option<Ipv4Addr>) {
+        let mut dir_update: Option<(Ipv4Addr, [u8; 6])> = None;
+        {
+            let mut table = self.ports_write.lock().expect("PortTable lock poisoned");
+            let mut changed = false;
+
+            // Update MAC mapping unless owned by another active port.
+            if (table.mac_to_port.get(&src_mac) != Some(&src_port)
+                || table.port_to_mac.get(&src_port) != Some(&src_mac))
+                && table
+                    .mac_to_port
+                    .get(&src_mac)
+                    .is_none_or(|&owner| owner == src_port)
+            {
+                table.mac_to_port.insert(src_mac, src_port);
+                table.port_to_mac.insert(src_port, src_mac);
+                changed = true;
+            }
+
+            // Learn source IP -> port & MAC unless owned by another active port.
+            if let Some(ip) = src_ip
+                && self.is_learnable_ip(ip)
+            {
+                let allowed = match table.ip_to_port.get(&ip).copied() {
+                    Some(owner) if owner == src_port => true,
+                    Some(_) => false,
+                    None => {
+                        table.ip_to_port.insert(ip, src_port);
+                        changed = true;
+                        true
+                    }
+                };
+                if allowed && table.ip_to_mac.get(&ip) != Some(&src_mac) {
+                    table.ip_to_mac.insert(ip, src_mac);
+                    dir_update = Some((ip, src_mac));
+                    changed = true;
+                }
+            }
+
+            if changed {
+                self.publish_snapshot(&table);
+            }
+        }
+        if let Some((ip, mac)) = dir_update
+            && let Ok(mut map) = self.directory.ip_to_mac.write()
+        {
+            map.insert(ip, mac);
         }
     }
 
@@ -513,27 +812,43 @@ impl VirtualNetwork {
         let Some(dst_mac) = eth_dst_mac(&frame) else {
             return;
         };
-        if let Some(src_mac) = eth_src_mac(&frame) {
-            let needs_mac_update = {
-                let table = self.ports.read().expect("PortTable lock poisoned");
-                table.mac_to_port.get(&src_mac) != Some(&src_port)
-                    || table.port_to_mac.get(&src_port) != Some(&src_mac)
-            };
-            if needs_mac_update {
-                let mut table = self.ports.write().expect("PortTable lock poisoned");
-                // Do not let a port overwrite a MAC owned by another active port.
-                if table
-                    .mac_to_port
-                    .get(&src_mac)
-                    .is_none_or(|&owner| owner == src_port)
-                {
-                    table.mac_to_port.insert(src_mac, src_port);
-                    table.port_to_mac.insert(src_port, src_mac);
-                }
-            }
-            self.learn_ip_mac(src_port, &frame, src_mac);
-        }
+        let src_mac = eth_src_mac(&frame);
+        let (src_ip, dst_ip) = Self::extract_ipv4_endpoints(&frame);
 
+        let needs_update = {
+            let snap = self
+                .port_snapshot
+                .read()
+                .expect("PortSnapshot lock poisoned");
+            if let Some(smac) = src_mac
+                && self.needs_binding_update(&snap, src_port, smac, src_ip)
+            {
+                true
+            } else {
+                self.dispatch_with_snapshot(&snap, src_port, dst_mac, dst_ip, frame);
+                return;
+            }
+        };
+
+        if needs_update && let Some(smac) = src_mac {
+            self.learn_port_binding(src_port, smac, src_ip);
+        }
+        let snap = self
+            .port_snapshot
+            .read()
+            .expect("PortSnapshot lock poisoned");
+        self.dispatch_with_snapshot(&snap, src_port, dst_mac, dst_ip, frame);
+    }
+
+    #[inline]
+    fn dispatch_with_snapshot(
+        &self,
+        snap: &PortSnapshot,
+        src_port: PortId,
+        dst_mac: [u8; 6],
+        dst_ip: Option<Ipv4Addr>,
+        frame: Bytes,
+    ) {
         // Unicast directly to gateway MAC bypasses peer VM ports.
         if dst_mac == self.gateway_mac {
             if let Err(mpsc::error::TrySendError::Full(_)) = self.gateway.frame_in_tx.try_send(frame)
@@ -543,19 +858,13 @@ impl VirtualNetwork {
             return;
         }
 
-        // Broadcast / multicast floods to all peer VMs and also reaches the gateway.
+        // Broadcast / multicast floods to all peer VMs without allocating a temporary Vec.
         if is_multicast_or_broadcast(dst_mac) {
-            let peers: Vec<mpsc::Sender<Bytes>> = {
-                let table = self.ports.read().expect("PortTable lock poisoned");
-                table
-                    .ports
-                    .iter()
-                    .filter(|&(pid, _)| *pid != src_port)
-                    .map(|(_, tx)| tx.clone())
-                    .collect()
-            };
-            for peer_tx in peers {
-                if let Err(mpsc::error::TrySendError::Full(_)) = peer_tx.try_send(frame.clone()) {
+            for entry in &snap.entries {
+                if entry.port_id != src_port
+                    && let Err(mpsc::error::TrySendError::Full(_)) =
+                        entry.tx.try_send(frame.clone())
+                {
                     self.record_drop();
                 }
             }
@@ -567,34 +876,24 @@ impl VirtualNetwork {
         }
 
         // Known unicast peer VM: zero-copy L2 bypass directly to peer channel (tail-drop on full).
-        let dst_ip = Self::extract_target_ipv4(&frame);
-        let peer_target = {
-            let table = self.ports.read().expect("PortTable lock poisoned");
-            dst_ip
-                .and_then(|ip| table.ip_to_port.get(&ip).copied())
-                .or_else(|| table.mac_to_port.get(&dst_mac).copied())
-                .filter(|&pid| pid != src_port)
-                .and_then(|pid| table.ports.get(&pid).cloned())
-        };
-        if let Some(peer_tx) = peer_target {
-            if let Err(mpsc::error::TrySendError::Full(_)) = peer_tx.try_send(frame) {
-                self.record_drop();
+        let target_idx = dst_ip
+            .and_then(|ip| snap.ip_to_idx.get(&ip).copied())
+            .or_else(|| snap.mac_to_idx.get(&dst_mac).copied());
+        if let Some(idx) = target_idx {
+            let target = &snap.entries[idx];
+            if target.port_id != src_port {
+                if let Err(mpsc::error::TrySendError::Full(_)) = target.tx.try_send(frame) {
+                    self.record_drop();
+                }
+                return;
             }
-            return;
         }
 
-        // Unknown unicast: flood peers and gateway.
-        let peers: Vec<mpsc::Sender<Bytes>> = {
-            let table = self.ports.read().expect("PortTable lock poisoned");
-            table
-                .ports
-                .iter()
-                .filter(|&(pid, _)| *pid != src_port)
-                .map(|(_, tx)| tx.clone())
-                .collect()
-        };
-        for peer_tx in peers {
-            if let Err(mpsc::error::TrySendError::Full(_)) = peer_tx.try_send(frame.clone()) {
+        // Unknown unicast: flood peers and gateway without heap allocation.
+        for entry in &snap.entries {
+            if entry.port_id != src_port
+                && let Err(mpsc::error::TrySendError::Full(_)) = entry.tx.try_send(frame.clone())
+            {
                 self.record_drop();
             }
         }
@@ -603,7 +902,27 @@ impl VirtualNetwork {
         }
     }
 
-    fn dispatch_from_gateway(&self, mut frame: Bytes) {
+    fn dispatch_batch_from_gateway(
+        &self,
+        first: Bytes,
+        switch_rx: &mut mpsc::Receiver<Bytes>,
+    ) {
+        const MAX_BATCH: usize = 64;
+        let snap = self
+            .port_snapshot
+            .read()
+            .expect("PortSnapshot lock poisoned");
+        self.dispatch_from_gateway_with_snapshot(&snap, first);
+        for _ in 1..MAX_BATCH {
+            match switch_rx.try_recv() {
+                Ok(frame) => self.dispatch_from_gateway_with_snapshot(&snap, frame),
+                Err(_) => break,
+            }
+        }
+    }
+
+    #[inline]
+    fn dispatch_from_gateway_with_snapshot(&self, snap: &PortSnapshot, mut frame: Bytes) {
         if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame.len()) {
             self.record_drop();
             warn!(
@@ -617,105 +936,76 @@ impl VirtualNetwork {
         let Some(dst_mac) = eth_dst_mac(&frame) else {
             return;
         };
+
         if is_multicast_or_broadcast(dst_mac) {
-            let all_peers: Vec<mpsc::Sender<Bytes>> = {
-                let table = self.ports.read().expect("PortTable lock poisoned");
-                table.ports.values().cloned().collect()
-            };
-            for tx in all_peers {
-                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame.clone()) {
+            for entry in &snap.entries {
+                if let Err(mpsc::error::TrySendError::Full(_)) = entry.tx.try_send(frame.clone()) {
                     self.record_drop();
                 }
             }
             return;
         }
-        let dst_ip = Self::extract_target_ipv4(&frame);
-        let target = {
-            let table = self.ports.read().expect("PortTable lock poisoned");
-            let pid = dst_ip
-                .and_then(|ip| table.ip_to_port.get(&ip).copied())
-                .or_else(|| table.mac_to_port.get(&dst_mac).copied());
-            pid.and_then(|p| {
-                let actual_mac = table.port_to_mac.get(&p).copied();
-                table.ports.get(&p).cloned().map(|tx| (tx, actual_mac))
-            })
-        };
-        if let Some((tx, actual_mac)) = target {
-            if let Some(mac) = actual_mac
-                && mac != dst_mac && frame.len() >= 6 {
-                    let mut buf = Vec::from(frame.as_ref());
-                    buf[0..6].copy_from_slice(&mac);
-                    frame = Bytes::from(buf);
+
+        let (_, dst_ip) = Self::extract_ipv4_endpoints(&frame);
+        let target_idx = dst_ip
+            .and_then(|ip| snap.ip_to_idx.get(&ip).copied())
+            .or_else(|| snap.mac_to_idx.get(&dst_mac).copied());
+        if let Some(idx) = target_idx {
+            let entry = &snap.entries[idx];
+            if entry.mac != dst_mac && frame.len() >= 6 {
+                match frame.try_into_mut() {
+                    Ok(mut bytes_mut) => {
+                        bytes_mut[0..6].copy_from_slice(&entry.mac);
+                        frame = bytes_mut.freeze();
+                    }
+                    Err(shared) => {
+                        let mut buf = Vec::from(shared.as_ref());
+                        buf[0..6].copy_from_slice(&entry.mac);
+                        frame = Bytes::from(buf);
+                    }
                 }
-            if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame) {
+            }
+            if let Err(mpsc::error::TrySendError::Full(_)) = entry.tx.try_send(frame) {
                 self.record_drop();
             }
         }
     }
 
-    fn extract_target_ipv4(frame: &[u8]) -> Option<Ipv4Addr> {
-        let (et, l3) = eth_type_and_offset(frame)?;
-        match et {
-            ETH_P_IPV4 if frame.len() >= l3 + 20 => Some(Ipv4Addr::new(
-                frame[l3 + 16],
-                frame[l3 + 17],
-                frame[l3 + 18],
-                frame[l3 + 19],
-            )),
-            ETH_P_ARP if frame.len() >= l3 + 28 => Some(Ipv4Addr::new(
-                frame[l3 + 24],
-                frame[l3 + 25],
-                frame[l3 + 26],
-                frame[l3 + 27],
-            )),
-            _ => None,
-        }
-    }
-
-    fn learn_ip_mac(&self, src_port: PortId, frame: &[u8], src_mac: [u8; 6]) {
+    #[inline]
+    fn extract_ipv4_endpoints(frame: &[u8]) -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
         let Some((et, l3)) = eth_type_and_offset(frame) else {
-            return;
+            return (None, None);
         };
-        let ip = match et {
-            ETH_P_ARP if frame.len() >= l3 + 18 => {
-                Ipv4Addr::new(frame[l3 + 14], frame[l3 + 15], frame[l3 + 16], frame[l3 + 17])
-            }
-            ETH_P_IPV4 if frame.len() >= l3 + 16 => {
-                Ipv4Addr::new(frame[l3 + 12], frame[l3 + 13], frame[l3 + 14], frame[l3 + 15])
-            }
-            _ => return,
-        };
-        if ip.is_unspecified()
-            || ip == self.gateway_ip
-            || ip == self.host_alias_ip
-            || !self.subnet.contains(ip)
-        {
-            return;
-        }
-        // Fast-path under read locks to avoid write contention on every frame, and prevent
-        // source-IP spoofing from hijacking an IP already bound to a different VM port.
-        let (need_port_insert, allowed) = {
-            let table = self.ports.read().expect("PortTable lock poisoned");
-            match table.ip_to_port.get(&ip).copied() {
-                Some(owner) if owner == src_port => (false, true),
-                Some(_) => (false, false),
-                None => (true, true),
-            }
-        };
-        if !allowed {
-            return;
-        }
-        if need_port_insert && let Ok(mut table) = self.ports.write() {
-            table.ip_to_port.entry(ip).or_insert(src_port);
-        }
-        let need_dir_update = self
-            .directory
-            .ip_to_mac
-            .read()
-            .ok()
-            .is_none_or(|map| map.get(&ip) != Some(&src_mac));
-        if need_dir_update && let Ok(mut map) = self.directory.ip_to_mac.write() {
-            map.insert(ip, src_mac);
+        match et {
+            ETH_P_IPV4 if frame.len() >= l3 + 20 => (
+                Some(Ipv4Addr::new(
+                    frame[l3 + 12],
+                    frame[l3 + 13],
+                    frame[l3 + 14],
+                    frame[l3 + 15],
+                )),
+                Some(Ipv4Addr::new(
+                    frame[l3 + 16],
+                    frame[l3 + 17],
+                    frame[l3 + 18],
+                    frame[l3 + 19],
+                )),
+            ),
+            ETH_P_ARP if frame.len() >= l3 + 28 => (
+                Some(Ipv4Addr::new(
+                    frame[l3 + 14],
+                    frame[l3 + 15],
+                    frame[l3 + 16],
+                    frame[l3 + 17],
+                )),
+                Some(Ipv4Addr::new(
+                    frame[l3 + 24],
+                    frame[l3 + 25],
+                    frame[l3 + 26],
+                    frame[l3 + 27],
+                )),
+            ),
+            _ => (None, None),
         }
     }
 
@@ -745,12 +1035,17 @@ impl Drop for VirtualNetwork {
                 h.abort();
             }
         self.dns_registry.remove_network(&self.id);
-        if let Ok(mut table) = self.ports.write() {
+        if let Ok(mut table) = self.ports_write.lock() {
             table.ports.clear();
             table.mac_to_port.clear();
             table.port_to_mac.clear();
+            table.port_to_primary_ip.clear();
             table.ip_to_port.clear();
+            table.ip_to_mac.clear();
             table.vm_to_port.clear();
+            if let Ok(mut snap) = self.port_snapshot.write() {
+                *snap = Arc::new(PortSnapshot::empty());
+            }
         }
         if let Ok(mut leases) = self.directory.dhcp_leases.write() {
             leases.clear();
@@ -1136,8 +1431,12 @@ async fn pump_framed_stream<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut rd, wr) = tokio::io::split(stream);
-    let mut wr = BufWriter::with_capacity(64 * 1024, wr);
+    const WRITE_BATCH_TARGET: usize = 64 * 1024;
+    const MAX_READ_BURST: usize = 64;
+
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let mut framed_reader = FramedReader::new();
+    let mut write_buf = Vec::with_capacity(WRITE_BATCH_TARGET + MAX_FRAME_LEN + 4);
     loop {
         if *stop_rx.borrow() {
             break;
@@ -1148,10 +1447,23 @@ async fn pump_framed_stream<S>(
                     break;
                 }
             }
-            inbound = read_frame(&mut rd) => {
+            inbound = framed_reader.read_frame(&mut rd) => {
                 match inbound {
                     Ok(Some(frame)) => {
-                        network.dispatch_from_port(port_id, Bytes::from(frame)).await;
+                        network.dispatch_from_port(port_id, frame).await;
+                        // Drain additional complete frames already batched in memory without extra syscalls.
+                        for _ in 1..MAX_READ_BURST {
+                            match framed_reader.try_next_frame() {
+                                Ok(Some(next)) => {
+                                    network.dispatch_from_port(port_id, next).await;
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    warn!(error = %e, port_id, "QEMU stream framing error");
+                                    return;
+                                }
+                            }
+                        }
                     }
                     Ok(None) => {
                         debug!(port_id, "QEMU stream endpoint closed");
@@ -1166,37 +1478,26 @@ async fn pump_framed_stream<S>(
             outbound = rx.recv() => {
                 match outbound {
                     Some(frame) => {
-                        let mut wrote_any = false;
-                        if (MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame.len()) {
-                            match write_frame(&mut wr, &frame).await {
-                                Ok(()) => wrote_any = true,
-                                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-                                    network.record_drop();
-                                    warn!(error = %e, port_id, len = frame.len(), "dropping invalid outbound stream frame without disconnecting QEMU");
-                                }
-                                Err(_) => break,
-                            }
-                        } else {
+                        write_buf.clear();
+                        if encode_frame_into(&frame, &mut write_buf).is_err() {
                             network.record_drop();
                             warn!(port_id, len = frame.len(), max = MAX_FRAME_LEN, "dropping oversized/undersized outbound stream frame without disconnecting QEMU");
                         }
-                        // Drain any immediately queued frames before flushing to coalesce syscalls.
+                        // Coalesce immediately queued outbound frames into a single batched write.
                         while let Ok(more) = rx.try_recv() {
-                            if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&more.len()) {
+                            if encode_frame_into(&more, &mut write_buf).is_err() {
                                 network.record_drop();
                                 warn!(port_id, len = more.len(), max = MAX_FRAME_LEN, "dropping oversized/undersized outbound stream frame without disconnecting QEMU");
                                 continue;
                             }
-                            match write_frame(&mut wr, &more).await {
-                                Ok(()) => wrote_any = true,
-                                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-                                    network.record_drop();
-                                    warn!(error = %e, port_id, len = more.len(), "dropping invalid outbound stream frame without disconnecting QEMU");
+                            if write_buf.len() >= WRITE_BATCH_TARGET {
+                                if wr.write_all(&write_buf).await.is_err() {
+                                    return;
                                 }
-                                Err(_) => return,
+                                write_buf.clear();
                             }
                         }
-                        if wrote_any && tokio::io::AsyncWriteExt::flush(&mut wr).await.is_err() {
+                        if !write_buf.is_empty() && wr.write_all(&write_buf).await.is_err() {
                             break;
                         }
                     }

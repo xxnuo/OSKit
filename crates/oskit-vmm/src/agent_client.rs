@@ -446,7 +446,9 @@ impl AgentClient {
         timeout: Duration,
     ) -> Result<Self, AgentError> {
         use std::os::fd::FromRawFd;
+        const BACKOFF_MS: &[u64] = &[2, 5, 10, 20];
         let start = Instant::now();
+        let mut backoff_idx = 0usize;
         let std_stream = loop {
             match tokio::task::spawn_blocking(move || connect_linux_vsock_blocking(cid, port)).await
             {
@@ -457,12 +459,15 @@ impl AgentClient {
                     break s;
                 }
                 Ok(Err(e)) => {
-                    if start.elapsed() >= timeout {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
                         return Err(AgentError::Timeout(format!(
                             "AF_VSOCK connect(cid={cid}, port={port}) timed out: {e}"
                         )));
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let delay = Duration::from_millis(BACKOFF_MS[backoff_idx]).min(remaining);
+                    backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+                    tokio::time::sleep(delay).await;
                 }
                 Err(e) => {
                     return Err(AgentError::Io(std::io::Error::other(e.to_string())));

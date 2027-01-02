@@ -12,12 +12,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use bytes::{Bytes, BytesMut};
+use smoltcp::iface::{
+    Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet,
+};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
@@ -33,9 +35,9 @@ use crate::nat::{NatDecision, NatPolicy, TcpDnatTable, TcpFlowKey, UdpFlowKey, U
 use crate::port_forward::{InboundTcpCmd, InboundUdpCmd};
 use crate::wire::{
     build_arp_reply, build_icmp_echo_reply, build_tcp_rst_ack, build_udp_frame,
-    configure_fast_tcp, eth_src_mac, eth_type_and_offset, recompute_ipv4_l4_checksums,
-    ETHERNET_HEADER_LEN, ETH_P_ARP, ETH_P_IPV4, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
-    MAX_FRAME_LEN, MIN_FRAME_LEN,
+    configure_fast_tcp, eth_src_mac, eth_type_and_offset, nat_rewrite_ipv4_dst_at,
+    nat_rewrite_ipv4_src_at, ETHERNET_HEADER_LEN, ETH_P_ARP, ETH_P_IPV4, IPPROTO_ICMP,
+    IPPROTO_TCP, IPPROTO_UDP, MAX_FRAME_LEN, MIN_FRAME_LEN,
 };
 
 /// Default per-direction TCP socket buffer size (512 KiB -> 1 MiB per relay, supporting full MTU 9000 throughput).
@@ -99,9 +101,70 @@ pub struct GatewayHandle {
     pub shutdown_tx: watch::Sender<bool>,
 }
 
+/// Maximum number of reusable RX frame buffers cached in `VirtualGatewayDevice`.
+const RX_BUF_POOL_CAP: usize = 64;
+/// Reusable arena chunk size for outgoing smoltcp Ethernet frames (sized to stay L2-cache hot).
+const TX_ARENA_CAPACITY: usize = 256 * 1024;
+/// Number of `AtomicU64` words covering all `MAX_CONCURRENT_TCP_RELAYS` slots.
+const RELAY_BITMAP_WORDS: usize = MAX_CONCURRENT_TCP_RELAYS / 64;
+
+const _: () = assert!(MAX_CONCURRENT_TCP_RELAYS.is_multiple_of(64));
+
+/// Lock-free 512-bit active-relay bitmap paired with a `Notify` so `pump_relays` visits
+/// only active relays (`O(active)`) instead of scanning all idle connections on every poll.
+struct ActiveRelayNotify {
+    bits: [AtomicU64; RELAY_BITMAP_WORDS],
+    notify: Notify,
+}
+
+impl ActiveRelayNotify {
+    fn new() -> Self {
+        Self {
+            bits: std::array::from_fn(|_| AtomicU64::new(0)),
+            notify: Notify::new(),
+        }
+    }
+
+    #[inline]
+    fn mark_and_notify(&self, slot: usize) {
+        let word = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        self.bits[word].fetch_or(mask, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    #[inline]
+    fn mark_local(&self, slot: usize) {
+        let word = slot >> 6;
+        let mask = 1u64 << (slot & 63);
+        self.bits[word].fetch_or(mask, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn take_all(&self) -> [u64; RELAY_BITMAP_WORDS] {
+        let mut out = [0u64; RELAY_BITMAP_WORDS];
+        for (dst, src) in out.iter_mut().zip(&self.bits) {
+            *dst = src.swap(0, Ordering::AcqRel);
+        }
+        out
+    }
+
+    #[inline]
+    fn has_any(&self) -> bool {
+        self.bits.iter().any(|w| w.load(Ordering::Acquire) != 0)
+    }
+
+    #[inline]
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
 struct VirtualGatewayDevice {
     rx_queue: VecDeque<Vec<u8>>,
-    tx_queue: VecDeque<Vec<u8>>,
+    rx_pool: Vec<Vec<u8>>,
+    tx_queue: VecDeque<BytesMut>,
+    tx_arena: BytesMut,
     max_eth_frame_size: usize,
 }
 
@@ -109,56 +172,113 @@ impl VirtualGatewayDevice {
     fn new(mtu: u16) -> Self {
         Self {
             rx_queue: VecDeque::with_capacity(256),
+            rx_pool: Vec::with_capacity(RX_BUF_POOL_CAP),
             tx_queue: VecDeque::with_capacity(256),
+            tx_arena: BytesMut::with_capacity(TX_ARENA_CAPACITY),
             max_eth_frame_size: mtu as usize + ETHERNET_HEADER_LEN,
         }
     }
-}
 
-struct VecRxToken(Vec<u8>);
+    #[inline]
+    fn take_rx_buf(&mut self, len: usize) -> Vec<u8> {
+        match self.rx_pool.pop() {
+            Some(mut buf) => {
+                buf.clear();
+                if buf.capacity() < len {
+                    buf.reserve(len - buf.capacity());
+                }
+                buf
+            }
+            None => Vec::with_capacity(len.max(self.max_eth_frame_size)),
+        }
+    }
 
-impl RxToken for VecRxToken {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&self.0)
+    #[inline]
+    fn push_rx_slice(&mut self, frame: &[u8]) {
+        let mut buf = self.take_rx_buf(frame.len());
+        buf.extend_from_slice(frame);
+        self.rx_queue.push_back(buf);
+    }
+
+    #[inline]
+    fn push_rx_dnat(
+        &mut self,
+        frame: &[u8],
+        l3: usize,
+        ihl: usize,
+        new_dst_ip: [u8; 4],
+        new_dst_port: u16,
+    ) {
+        let mut buf = self.take_rx_buf(frame.len());
+        buf.extend_from_slice(frame);
+        nat_rewrite_ipv4_dst_at(&mut buf, l3, ihl, new_dst_ip, Some(new_dst_port));
+        self.rx_queue.push_back(buf);
     }
 }
 
-struct VecTxToken<'a> {
-    tx_queue: &'a mut VecDeque<Vec<u8>>,
+struct PooledRxToken<'a> {
+    buf: Vec<u8>,
+    rx_pool: &'a mut Vec<Vec<u8>>,
 }
 
-impl<'a> TxToken for VecTxToken<'a> {
+impl RxToken for PooledRxToken<'_> {
+    fn consume<R, F>(mut self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        let res = f(&self.buf);
+        if self.rx_pool.len() < RX_BUF_POOL_CAP && self.buf.capacity() <= MAX_FRAME_LEN + 64 {
+            self.buf.clear();
+            self.rx_pool.push(self.buf);
+        }
+        res
+    }
+}
+
+struct ArenaTxToken<'a> {
+    tx_queue: &'a mut VecDeque<BytesMut>,
+    tx_arena: &'a mut BytesMut,
+}
+
+impl TxToken for ArenaTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
-        let res = f(&mut buf);
-        self.tx_queue.push_back(buf);
+        // Reclaim arena memory in O(1) when previous frozen slices are dropped; otherwise allocate a fresh slab.
+        if self.tx_arena.capacity() < len {
+            self.tx_arena.reserve(len.max(TX_ARENA_CAPACITY));
+        }
+        self.tx_arena.resize(len, 0);
+        let res = f(&mut self.tx_arena[..len]);
+        let pkt = self.tx_arena.split_to(len);
+        self.tx_queue.push_back(pkt);
         res
     }
 }
 
 impl Device for VirtualGatewayDevice {
-    type RxToken<'a> = VecRxToken where Self: 'a;
-    type TxToken<'a> = VecTxToken<'a> where Self: 'a;
+    type RxToken<'a> = PooledRxToken<'a> where Self: 'a;
+    type TxToken<'a> = ArenaTxToken<'a> where Self: 'a;
 
     fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let buf = self.rx_queue.pop_front()?;
         Some((
-            VecRxToken(buf),
-            VecTxToken {
+            PooledRxToken {
+                buf,
+                rx_pool: &mut self.rx_pool,
+            },
+            ArenaTxToken {
                 tx_queue: &mut self.tx_queue,
+                tx_arena: &mut self.tx_arena,
             },
         ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(VecTxToken {
+        Some(ArenaTxToken {
             tx_queue: &mut self.tx_queue,
+            tx_arena: &mut self.tx_arena,
         })
     }
 
@@ -193,6 +313,13 @@ enum HostMsg {
 enum PendingGuestCtrl {
     Eof,
     Abort,
+}
+
+#[derive(Clone, Copy)]
+struct PollStackOutcome {
+    made_progress: bool,
+    more_egress_pending: bool,
+    hit_backpressure: bool,
 }
 
 struct TcpRelay {
@@ -264,9 +391,13 @@ struct GatewayRunner {
     sockets: SocketSet<'static>,
 
     dnat: TcpDnatTable,
+    dnat_port_to_slot: HashMap<u16, usize>,
     inbound_ports: HashMap<u16, SocketHandle>,
-    relays: Vec<TcpRelay>,
-    relay_notify: Arc<Notify>,
+    inbound_port_to_slot: HashMap<u16, usize>,
+    relays: Vec<Option<TcpRelay>>,
+    free_slots: Vec<usize>,
+    active_relay_count: usize,
+    relay_notify: Arc<ActiveRelayNotify>,
     udp_nat: UdpNatEngine,
     dns_udp_sem: Arc<Semaphore>,
 }
@@ -315,12 +446,34 @@ impl GatewayRunner {
             iface,
             sockets: SocketSet::new(Vec::with_capacity(64)),
             dnat: TcpDnatTable::new(),
+            dnat_port_to_slot: HashMap::new(),
             inbound_ports: HashMap::new(),
-            relays: Vec::new(),
-            relay_notify: Arc::new(Notify::new()),
+            inbound_port_to_slot: HashMap::new(),
+            relays: Vec::with_capacity(32),
+            free_slots: Vec::new(),
+            active_relay_count: 0,
+            relay_notify: Arc::new(ActiveRelayNotify::new()),
             udp_nat: UdpNatEngine::new(),
             dns_udp_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_DNS_TASKS)),
         }
+    }
+
+    #[inline]
+    fn alloc_relay_slot(&mut self, relay: TcpRelay) -> usize {
+        let slot = match self.free_slots.pop() {
+            Some(s) => {
+                self.relays[s] = Some(relay);
+                s
+            }
+            None => {
+                let s = self.relays.len();
+                self.relays.push(Some(relay));
+                s
+            }
+        };
+        self.active_relay_count += 1;
+        self.relay_notify.mark_local(slot);
+        slot
     }
 
     #[inline]
@@ -330,7 +483,7 @@ impl GatewayRunner {
 
     /// Emits a frame from the gateway stack back to the L2 switch using non-blocking
     /// `try_send` so a slow VM cannot cause a bounded-channel circular deadlock.
-    fn emit_to_switch(&self, frame: Vec<u8>) {
+    fn emit_to_switch_bytes(&self, frame: Bytes) {
         if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame.len()) {
             warn!(
                 network_id = %self.network_id,
@@ -340,12 +493,19 @@ impl GatewayRunner {
             );
             return;
         }
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.switch_out_tx.try_send(Bytes::from(frame)) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.switch_out_tx.try_send(frame) {
             trace!(network_id = %self.network_id, "switch_out_tx full; dropping gateway frame");
         }
     }
 
+    #[inline]
+    fn emit_to_switch(&self, frame: Vec<u8>) {
+        self.emit_to_switch_bytes(Bytes::from(frame));
+    }
+
     async fn run(&mut self) {
+        let mut scan_all_relays = false;
+        let mut backpressure_streak = 0u32;
         loop {
             if *self.shutdown_rx.borrow() {
                 break;
@@ -379,13 +539,43 @@ impl GatewayRunner {
                 self.last_udp_reap = Instant::now();
             }
 
-            self.poll_stack();
+            let poll_outcome = self.poll_stack(scan_all_relays);
+            scan_all_relays = false;
+
+            if poll_outcome.more_egress_pending {
+                // Immediately yield so switch forwarder / guest endpoints drain frames & emit ACKs,
+                // never stalling on a 1ms/25ms timer while segments are ready to send.
+                if poll_outcome.hit_backpressure && !poll_outcome.made_progress {
+                    backpressure_streak = backpressure_streak.saturating_add(1);
+                    if backpressure_streak >= 8 {
+                        tokio::time::sleep(Duration::from_micros(200)).await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    backpressure_streak = 0;
+                    tokio::task::yield_now().await;
+                }
+                continue;
+            }
+            backpressure_streak = 0;
+
+            // If new relay/RX work arrived during egress emission, service it right away.
+            if self.relay_notify.has_any() || !self.device.rx_queue.is_empty() {
+                continue;
+            }
 
             // Compute next wake timeout from smoltcp timers and UDP NAT reap schedule.
             let mut sleep_dur = match self.iface.poll_delay(self.now(), &self.sockets) {
+                Some(d) if d.total_micros() == 0 => {
+                    if poll_outcome.made_progress {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    Duration::from_millis(1)
+                }
                 Some(d) => {
-                    let ms = d.total_micros().div_ceil(1000).clamp(1, MAX_ACTIVE_POLL_MS);
-                    Duration::from_millis(ms)
+                    Duration::from_micros(d.total_micros()).min(Duration::from_millis(MAX_ACTIVE_POLL_MS))
                 }
                 None => Duration::from_secs(3600),
             };
@@ -420,36 +610,104 @@ impl GatewayRunner {
                         None => self.inbound_udp_closed = true,
                     }
                 }
-                _ = tokio::time::sleep(sleep_dur) => {}
+                _ = tokio::time::sleep(sleep_dur) => {
+                    // Timer expiry: scan active relays to catch keepalive/timeout closures.
+                    scan_all_relays = self.active_relay_count > 0;
+                }
             }
         }
         debug!(network_id = %self.network_id, "gateway stack exited cleanly");
     }
 
-    fn poll_stack(&mut self) {
-        for _ in 0..4 {
-            self.iface.poll(self.now(), &mut self.device, &mut self.sockets);
-            self.pump_relays();
-            self.iface.poll(self.now(), &mut self.device, &mut self.sockets);
-            let answered_arp = self.flush_tx();
-            if !answered_arp {
-                break;
+    fn poll_stack(&mut self, mut scan_all_relays: bool) -> PollStackOutcome {
+        const MAX_EGRESS_BURST_STEPS: usize = 128;
+
+        let mut egress_steps = 0usize;
+        let mut made_progress = false;
+        let mut hit_backpressure = false;
+
+        loop {
+            // 1. Drain all queued RX frames (guest ACKs/data/ARP replies) into smoltcp.
+            let had_rx = !self.device.rx_queue.is_empty();
+            if had_rx {
+                let now = self.now();
+                while self
+                    .iface
+                    .poll_ingress_single(now, &mut self.device, &mut self.sockets)
+                    != PollIngressSingleResult::None
+                {
+                    made_progress = true;
+                }
             }
+
+            // 2. Pump only dirty relays (or all relays on timer wake) to move host <-> smoltcp bytes.
+            if self.active_relay_count > 0 && self.pump_relays(scan_all_relays) {
+                made_progress = true;
+            }
+            scan_all_relays = false;
+
+            // 3. Emit egress segments in a tight burst so a full TCP window (e.g. 512 KiB / ~58
+            // jumbo segments) drains immediately instead of emitting 1 segment per poll.
+            let mut answered_arp = false;
+            let now = self.now();
+            while egress_steps < MAX_EGRESS_BURST_STEPS {
+                if self.switch_out_tx.capacity() == 0 {
+                    hit_backpressure = true;
+                    break;
+                }
+                let res = self
+                    .iface
+                    .poll_egress(now, &mut self.device, &mut self.sockets);
+                let (flushed_any, arp) = self.flush_tx();
+                if flushed_any {
+                    made_progress = true;
+                }
+                if arp {
+                    answered_arp = true;
+                    break;
+                }
+                if res == PollResult::None && !flushed_any {
+                    break;
+                }
+                egress_steps += 1;
+            }
+
+            if answered_arp {
+                continue;
+            }
+
+            // If new host data arrived in the bitmap during egress emission and we still have burst budget,
+            // pump and emit it in the same turn.
+            if !hit_backpressure
+                && egress_steps < MAX_EGRESS_BURST_STEPS
+                && self.active_relay_count > 0
+                && self.relay_notify.has_any()
+            {
+                continue;
+            }
+
+            return PollStackOutcome {
+                made_progress,
+                more_egress_pending: hit_backpressure || egress_steps >= MAX_EGRESS_BURST_STEPS,
+                hit_backpressure,
+            };
         }
     }
 
-    fn flush_tx(&mut self) -> bool {
+    fn flush_tx(&mut self) -> (bool, bool) {
+        let mut flushed_any = false;
         let mut answered_arp = false;
         while let Some(mut frame) = self.device.tx_queue.pop_front() {
+            flushed_any = true;
             // Fast-path: answer smoltcp's own ARP requests from the switch directory to avoid RTT.
             if self.try_local_arp_for_smoltcp(&frame) {
                 answered_arp = true;
                 continue;
             }
             self.apply_snat(&mut frame);
-            self.emit_to_switch(frame);
+            self.emit_to_switch_bytes(frame.freeze());
         }
-        answered_arp
+        (flushed_any, answered_arp)
     }
 
     fn try_local_arp_for_smoltcp(&mut self, frame: &[u8]) -> bool {
@@ -502,9 +760,13 @@ impl GatewayRunner {
         let Some(entry) = self.dnat.lookup_reverse(src_port) else {
             return;
         };
-        frame[l3 + 12..l3 + 16].copy_from_slice(&entry.key.orig_dst_ip.octets());
-        frame[l4..l4 + 2].copy_from_slice(&entry.key.orig_dst_port.to_be_bytes());
-        recompute_ipv4_l4_checksums(frame);
+        nat_rewrite_ipv4_src_at(
+            frame,
+            l3,
+            ihl,
+            entry.key.orig_dst_ip.octets(),
+            Some(entry.key.orig_dst_port),
+        );
     }
 
     async fn handle_inbound_frame(&mut self, frame: &[u8]) {
@@ -526,7 +788,7 @@ impl GatewayRunner {
         let op = u16::from_be_bytes([arp[6], arp[7]]);
         if op == 2 {
             // Feed ARP replies into smoltcp so neighbor cache stays fresh.
-            self.device.rx_queue.push_back(frame.to_vec());
+            self.device.push_rx_slice(frame);
             return;
         }
         if op != 1 {
@@ -723,7 +985,10 @@ impl GatewayRunner {
 
         // 1. Packet belonging to an active inbound `-p` TCP socket owned by smoltcp.
         if dst_ip == self.policy.gateway_ip && self.inbound_ports.contains_key(&dst_port) {
-            self.device.rx_queue.push_back(full_frame.to_vec());
+            if let Some(&slot) = self.inbound_port_to_slot.get(&dst_port) {
+                self.relay_notify.mark_local(slot);
+            }
+            self.device.push_rx_slice(full_frame);
             return;
         }
 
@@ -736,11 +1001,16 @@ impl GatewayRunner {
 
         // 2. Existing outbound DNAT flow.
         if let Some(dnat_port) = self.dnat.lookup_forward(&key) {
-            let mut rewritten = full_frame.to_vec();
-            let l4 = l3 + ihl;
-            rewritten[l3 + 16..l3 + 20].copy_from_slice(&self.policy.gateway_ip.octets());
-            rewritten[l4 + 2..l4 + 4].copy_from_slice(&dnat_port.to_be_bytes());
-            self.device.rx_queue.push_back(rewritten);
+            if let Some(&slot) = self.dnat_port_to_slot.get(&dnat_port) {
+                self.relay_notify.mark_local(slot);
+            }
+            self.device.push_rx_dnat(
+                full_frame,
+                l3,
+                ihl,
+                self.policy.gateway_ip.octets(),
+                dnat_port,
+            );
             return;
         }
 
@@ -767,7 +1037,7 @@ impl GatewayRunner {
             return;
         }
 
-        if self.relays.len() >= MAX_CONCURRENT_TCP_RELAYS {
+        if self.active_relay_count >= MAX_CONCURRENT_TCP_RELAYS {
             warn!(
                 network_id = %self.network_id,
                 limit = MAX_CONCURRENT_TCP_RELAYS,
@@ -809,6 +1079,22 @@ impl GatewayRunner {
         let force_abort = Arc::new(AtomicBool::new(false));
         let force_abort_task = Arc::clone(&force_abort);
 
+        let slot = self.alloc_relay_slot(TcpRelay {
+            handle,
+            dnat_port: Some(dnat_port),
+            inbound_port: None,
+            to_host_tx,
+            from_host_rx,
+            force_abort,
+            pending_to_smol: Bytes::new(),
+            pending_offset: 0,
+            pending_guest_ctrl: None,
+            to_host_closed: false,
+            from_host_eof: false,
+            host_abort: false,
+        });
+        self.dnat_port_to_slot.insert(dnat_port, slot);
+
         match decision {
             NatDecision::LocalDns => {
                 let resolver = self.dns_resolver.clone();
@@ -828,6 +1114,7 @@ impl GatewayRunner {
                         to_host_rx,
                         from_host_tx,
                         notify,
+                        slot,
                         None,
                         force_abort_task,
                     )
@@ -850,6 +1137,7 @@ impl GatewayRunner {
                                 to_host_rx,
                                 from_host_tx,
                                 notify,
+                                slot,
                                 None,
                                 force_abort_task,
                             )
@@ -859,13 +1147,13 @@ impl GatewayRunner {
                             trace!(error = %e, %target, "outbound NAT TCP connect failed");
                             force_abort_task.store(true, Ordering::Release);
                             let _ = from_host_tx.try_send(HostMsg::Abort);
-                            notify.notify_one();
+                            notify.mark_and_notify(slot);
                         }
                         Err(_) => {
                             trace!(%target, "outbound NAT TCP connect timed out");
                             force_abort_task.store(true, Ordering::Release);
                             let _ = from_host_tx.try_send(HostMsg::Abort);
-                            notify.notify_one();
+                            notify.mark_and_notify(slot);
                         }
                     }
                 });
@@ -873,30 +1161,17 @@ impl GatewayRunner {
             NatDecision::Drop => unreachable!(),
         }
 
-        self.relays.push(TcpRelay {
-            handle,
-            dnat_port: Some(dnat_port),
-            inbound_port: None,
-            to_host_tx,
-            from_host_rx,
-            force_abort,
-            pending_to_smol: Bytes::new(),
-            pending_offset: 0,
-            pending_guest_ctrl: None,
-            to_host_closed: false,
-            from_host_eof: false,
-            host_abort: false,
-        });
-
-        let mut rewritten = full_frame.to_vec();
-        let l4 = l3 + ihl;
-        rewritten[l3 + 16..l3 + 20].copy_from_slice(&self.policy.gateway_ip.octets());
-        rewritten[l4 + 2..l4 + 4].copy_from_slice(&dnat_port.to_be_bytes());
-        self.device.rx_queue.push_back(rewritten);
+        self.device.push_rx_dnat(
+            full_frame,
+            l3,
+            ihl,
+            self.policy.gateway_ip.octets(),
+            dnat_port,
+        );
     }
 
     fn handle_inbound_tcp(&mut self, cmd: InboundTcpCmd) {
-        if self.relays.len() >= MAX_CONCURRENT_TCP_RELAYS {
+        if self.active_relay_count >= MAX_CONCURRENT_TCP_RELAYS {
             warn!(
                 network_id = %self.network_id,
                 limit = MAX_CONCURRENT_TCP_RELAYS,
@@ -929,19 +1204,8 @@ impl GatewayRunner {
         let force_abort = Arc::new(AtomicBool::new(false));
         let force_abort_task = Arc::clone(&force_abort);
         let cancel_rx = cmd.cancel_rx;
-        tokio::spawn(async move {
-            relay_async_stream(
-                cmd.stream,
-                to_host_rx,
-                from_host_tx,
-                notify,
-                cancel_rx,
-                force_abort_task,
-            )
-            .await;
-        });
 
-        self.relays.push(TcpRelay {
+        let slot = self.alloc_relay_slot(TcpRelay {
             handle,
             dnat_port: None,
             inbound_port: Some(local_port),
@@ -954,6 +1218,20 @@ impl GatewayRunner {
             to_host_closed: false,
             from_host_eof: false,
             host_abort: false,
+        });
+        self.inbound_port_to_slot.insert(local_port, slot);
+
+        tokio::spawn(async move {
+            relay_async_stream(
+                cmd.stream,
+                to_host_rx,
+                from_host_tx,
+                notify,
+                slot,
+                cancel_rx,
+                force_abort_task,
+            )
+            .await;
         });
     }
 
@@ -997,194 +1275,234 @@ impl GatewayRunner {
         let mut sock = tcp::Socket::new(rx_buf, tx_buf);
         sock.set_nagle_enabled(false);
         sock.set_ack_delay(None);
-        sock.set_congestion_control(tcp::CongestionControl::Cubic);
+        // Disable smoltcp-side CUBIC on the local host-to-guest virtual Ethernet link:
+        // smoltcp 0.12's Cubic::pre_transmit runs a 20-iter f64 cube_root per segment and
+        // prematurely clamps cwnd to 1 MSS; real WAN congestion control runs on the host TCP
+        // socket while local flow control is enforced by TCP rwnd + bounded switch backpressure.
+        sock.set_congestion_control(tcp::CongestionControl::None);
         sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_KEEPALIVE_SECS)));
         sock.set_timeout(Some(SmolDuration::from_secs(TCP_TIMEOUT_SECS)));
         sock
     }
 
-    fn pump_relays(&mut self) {
-        let mut i = 0;
-        while i < self.relays.len() {
-            let mut remove = false;
-            {
-                let relay = &mut self.relays[i];
-                let sock = self.sockets.get_mut::<tcp::Socket>(relay.handle);
+    fn pump_relays(&mut self, scan_all: bool) -> bool {
+        let dirty_words = self.relay_notify.take_all();
+        let mut progressed = false;
 
-                // Immediate abort check (bypasses full data queues on port-forward removal / cancel).
-                if relay.force_abort.load(Ordering::Acquire) {
-                    relay.host_abort = true;
+        if scan_all {
+            for slot in 0..self.relays.len() {
+                if self.relays[slot].is_some() && self.pump_relay_slot(slot) {
+                    progressed = true;
                 }
+            }
+            return progressed;
+        }
 
-                // Flush any previously deferred Eof/Abort control signal first.
-                if let Some(ctrl) = relay.pending_guest_ctrl {
-                    let msg = match ctrl {
-                        PendingGuestCtrl::Eof => GuestMsg::Eof,
-                        PendingGuestCtrl::Abort => GuestMsg::Abort,
-                    };
-                    match relay.to_host_tx.try_send(msg) {
+        for (word_idx, mut bits) in dirty_words.into_iter().enumerate() {
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let slot = (word_idx << 6) + tz;
+                if slot < self.relays.len() && self.relays[slot].is_some() && self.pump_relay_slot(slot) {
+                    progressed = true;
+                }
+            }
+        }
+        progressed
+    }
+
+    fn pump_relay_slot(&mut self, slot: usize) -> bool {
+        let mut remove = false;
+        let mut progressed = false;
+        {
+            let relay = self.relays[slot].as_mut().expect("relay slot occupied");
+            let sock = self.sockets.get_mut::<tcp::Socket>(relay.handle);
+
+            // Immediate abort check (bypasses full data queues on port-forward removal / cancel).
+            if relay.force_abort.load(Ordering::Acquire) {
+                relay.host_abort = true;
+            }
+
+            // Flush any previously deferred Eof/Abort control signal first.
+            if let Some(ctrl) = relay.pending_guest_ctrl {
+                let msg = match ctrl {
+                    PendingGuestCtrl::Eof => GuestMsg::Eof,
+                    PendingGuestCtrl::Abort => GuestMsg::Abort,
+                };
+                match relay.to_host_tx.try_send(msg) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                        relay.pending_guest_ctrl = None;
+                        relay.to_host_closed = true;
+                        progressed = true;
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                }
+            }
+
+            // Drain messages coming from the host stream.
+            while !relay.host_abort
+                && relay.pending_offset >= relay.pending_to_smol.len()
+                && !relay.from_host_eof
+            {
+                match relay.from_host_rx.try_recv() {
+                    Ok(HostMsg::Data(chunk)) => {
+                        relay.pending_to_smol = chunk;
+                        relay.pending_offset = 0;
+                    }
+                    Ok(HostMsg::Eof) => {
+                        relay.from_host_eof = true;
+                    }
+                    Ok(HostMsg::Abort) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                        relay.host_abort = true;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+
+            if relay.host_abort {
+                sock.abort();
+                progressed = true;
+                if !relay.to_host_closed && relay.pending_guest_ctrl != Some(PendingGuestCtrl::Abort) {
+                    match relay.to_host_tx.try_send(GuestMsg::Abort) {
                         Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
                             relay.pending_guest_ctrl = None;
                             relay.to_host_closed = true;
                         }
-                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            relay.pending_guest_ctrl = Some(PendingGuestCtrl::Abort);
+                        }
                     }
                 }
-
-                // Drain messages coming from the host stream.
-                while !relay.host_abort && relay.pending_offset >= relay.pending_to_smol.len() && !relay.from_host_eof {
-                    match relay.from_host_rx.try_recv() {
-                        Ok(HostMsg::Data(chunk)) => {
-                            relay.pending_to_smol = chunk;
-                            relay.pending_offset = 0;
-                        }
-                        Ok(HostMsg::Eof) => {
-                            relay.from_host_eof = true;
-                        }
-                        Ok(HostMsg::Abort) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                            relay.host_abort = true;
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                    }
-                }
-
-                if relay.host_abort {
-                    sock.abort();
-                    if !relay.to_host_closed && relay.pending_guest_ctrl != Some(PendingGuestCtrl::Abort) {
-                        match relay.to_host_tx.try_send(GuestMsg::Abort) {
-                            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
-                                relay.pending_guest_ctrl = None;
-                                relay.to_host_closed = true;
-                            }
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                relay.pending_guest_ctrl = Some(PendingGuestCtrl::Abort);
-                            }
-                        }
-                    }
-                } else {
-                    // Push pending host bytes into smoltcp.
-                    while relay.pending_offset < relay.pending_to_smol.len() && sock.can_send() {
-                        let slice = &relay.pending_to_smol[relay.pending_offset..];
-                        match sock.send_slice(slice) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                relay.pending_offset += n;
-                                if relay.pending_offset >= relay.pending_to_smol.len() {
-                                    relay.pending_to_smol = Bytes::new();
-                                    relay.pending_offset = 0;
-                                    // Immediately pull next queued chunk if available.
-                                    match relay.from_host_rx.try_recv() {
-                                        Ok(HostMsg::Data(chunk)) => {
-                                            relay.pending_to_smol = chunk;
-                                            relay.pending_offset = 0;
-                                        }
-                                        Ok(HostMsg::Eof) => relay.from_host_eof = true,
-                                        Ok(HostMsg::Abort) => {
-                                            relay.host_abort = true;
-                                            sock.abort();
-                                            break;
-                                        }
-                                        Err(_) => {}
+            } else {
+                // Push pending host bytes into smoltcp.
+                while relay.pending_offset < relay.pending_to_smol.len() && sock.can_send() {
+                    let slice = &relay.pending_to_smol[relay.pending_offset..];
+                    match sock.send_slice(slice) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            progressed = true;
+                            relay.pending_offset += n;
+                            if relay.pending_offset >= relay.pending_to_smol.len() {
+                                relay.pending_to_smol = Bytes::new();
+                                relay.pending_offset = 0;
+                                // Immediately pull next queued chunk if available.
+                                match relay.from_host_rx.try_recv() {
+                                    Ok(HostMsg::Data(chunk)) => {
+                                        relay.pending_to_smol = chunk;
+                                        relay.pending_offset = 0;
                                     }
+                                    Ok(HostMsg::Eof) => relay.from_host_eof = true,
+                                    Ok(HostMsg::Abort) => {
+                                        relay.host_abort = true;
+                                        sock.abort();
+                                        break;
+                                    }
+                                    Err(_) => {}
                                 }
                             }
-                            Err(_) => {
-                                relay.host_abort = true;
-                                sock.abort();
+                        }
+                        Err(_) => {
+                            relay.host_abort = true;
+                            sock.abort();
+                            break;
+                        }
+                    }
+                }
+
+                // Propagate host EOF -> smoltcp FIN once buffered data is written.
+                if relay.from_host_eof
+                    && relay.pending_offset >= relay.pending_to_smol.len()
+                    && sock.may_send()
+                {
+                    sock.close();
+                    progressed = true;
+                }
+
+                // Pull guest bytes from smoltcp into host channel with bounded backpressure.
+                // Always reserve 1 slot (`capacity() > 1`) so trailing Eof/Abort never gets dropped.
+                while sock.can_recv()
+                    && !relay.to_host_closed
+                    && relay.pending_guest_ctrl.is_none()
+                    && relay.to_host_tx.capacity() > 1
+                {
+                    let mut out = None;
+                    match sock.recv(|buf| {
+                        let n = buf.len().min(RELAY_READ_CHUNK);
+                        if n > 0 {
+                            out = Some(Bytes::copy_from_slice(&buf[..n]));
+                        }
+                        (n, ())
+                    }) {
+                        Ok(()) => {
+                            if let Some(chunk) = out {
+                                progressed = true;
+                                match relay.to_host_tx.try_send(GuestMsg::Data(chunk)) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        relay.to_host_closed = true;
+                                        sock.abort();
+                                        break;
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        // Should not happen with capacity() > 1, but abort safely if ever hit.
+                                        relay.host_abort = true;
+                                        sock.abort();
+                                        break;
+                                    }
+                                }
+                            } else {
                                 break;
                             }
                         }
-                    }
-
-                    // Propagate host EOF -> smoltcp FIN once buffered data is written.
-                    if relay.from_host_eof
-                        && relay.pending_offset >= relay.pending_to_smol.len()
-                        && sock.may_send()
-                    {
-                        sock.close();
-                    }
-
-                    // Pull guest bytes from smoltcp into host channel with bounded backpressure.
-                    // Always reserve 1 slot (`capacity() > 1`) so trailing Eof/Abort never gets dropped.
-                    while sock.can_recv()
-                        && !relay.to_host_closed
-                        && relay.pending_guest_ctrl.is_none()
-                        && relay.to_host_tx.capacity() > 1
-                    {
-                        let mut out = None;
-                        match sock.recv(|buf| {
-                            let n = buf.len().min(RELAY_READ_CHUNK);
-                            if n > 0 {
-                                out = Some(Bytes::copy_from_slice(&buf[..n]));
-                            }
-                            (n, ())
-                        }) {
-                            Ok(()) => {
-                                if let Some(chunk) = out {
-                                    match relay.to_host_tx.try_send(GuestMsg::Data(chunk)) {
-                                        Ok(()) => {}
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                                            relay.to_host_closed = true;
-                                            sock.abort();
-                                            break;
-                                        }
-                                        Err(mpsc::error::TrySendError::Full(_)) => {
-                                            // Should not happen with capacity() > 1, but abort safely if ever hit.
-                                            relay.host_abort = true;
-                                            sock.abort();
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-
-                    // Guest sent FIN and we drained all bytes -> propagate EOF to host reliably.
-                    if !relay.to_host_closed
-                        && relay.pending_guest_ctrl.is_none()
-                        && !sock.can_recv()
-                        && !sock.may_recv()
-                        && !matches!(
-                            sock.state(),
-                            tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived
-                        )
-                    {
-                        match relay.to_host_tx.try_send(GuestMsg::Eof) {
-                            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
-                                relay.to_host_closed = true;
-                            }
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                relay.pending_guest_ctrl = Some(PendingGuestCtrl::Eof);
-                            }
-                        }
+                        Err(_) => break,
                     }
                 }
 
-                // Keep relay alive until any pending GuestMsg::Eof has been delivered (unless aborted).
-                let eof_still_pending =
-                    relay.pending_guest_ctrl == Some(PendingGuestCtrl::Eof) && !relay.host_abort;
-                if sock.state() == tcp::State::Closed && !eof_still_pending {
-                    remove = true;
+                // Guest sent FIN and we drained all bytes -> propagate EOF to host reliably.
+                if !relay.to_host_closed
+                    && relay.pending_guest_ctrl.is_none()
+                    && !sock.can_recv()
+                    && !sock.may_recv()
+                    && !matches!(
+                        sock.state(),
+                        tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived
+                    )
+                {
+                    match relay.to_host_tx.try_send(GuestMsg::Eof) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                            relay.to_host_closed = true;
+                            progressed = true;
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            relay.pending_guest_ctrl = Some(PendingGuestCtrl::Eof);
+                        }
+                    }
                 }
             }
 
-            if remove {
-                let relay = self.relays.swap_remove(i);
-                self.sockets.remove(relay.handle);
-                if let Some(dnat_port) = relay.dnat_port {
-                    self.dnat.remove_by_port(dnat_port);
-                }
-                if let Some(inbound_port) = relay.inbound_port {
-                    self.inbound_ports.remove(&inbound_port);
-                }
-            } else {
-                i += 1;
+            // Keep relay alive until any pending GuestMsg::Eof has been delivered (unless aborted).
+            let eof_still_pending =
+                relay.pending_guest_ctrl == Some(PendingGuestCtrl::Eof) && !relay.host_abort;
+            if sock.state() == tcp::State::Closed && !eof_still_pending {
+                remove = true;
             }
         }
+
+        if remove {
+            let relay = self.relays[slot].take().expect("relay slot occupied");
+            self.free_slots.push(slot);
+            self.active_relay_count -= 1;
+            self.sockets.remove(relay.handle);
+            if let Some(dnat_port) = relay.dnat_port {
+                self.dnat.remove_by_port(dnat_port);
+                self.dnat_port_to_slot.remove(&dnat_port);
+            }
+            if let Some(inbound_port) = relay.inbound_port {
+                self.inbound_ports.remove(&inbound_port);
+                self.inbound_port_to_slot.remove(&inbound_port);
+            }
+        }
+        progressed
     }
 }
 
@@ -1203,7 +1521,8 @@ async fn relay_async_stream<S>(
     stream: S,
     mut to_host_rx: mpsc::Receiver<GuestMsg>,
     from_host_tx: mpsc::Sender<HostMsg>,
-    notify: Arc<Notify>,
+    notify: Arc<ActiveRelayNotify>,
+    slot: usize,
     cancel_rx: Option<watch::Receiver<bool>>,
     force_abort: Arc<AtomicBool>,
 ) where
@@ -1218,24 +1537,30 @@ async fn relay_async_stream<S>(
     let read_done_notify_r = Arc::clone(&read_done_notify);
     let from_host_tx_r = from_host_tx.clone();
     let read_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; RELAY_READ_CHUNK];
+        let mut buf = BytesMut::with_capacity(RELAY_READ_CHUNK * 4);
         loop {
-            match rd.read(&mut buf).await {
+            if buf.capacity() < RELAY_READ_CHUNK {
+                buf.reserve(RELAY_READ_CHUNK * 4);
+            }
+            match AsyncReadExt::take(&mut rd, RELAY_READ_CHUNK as u64)
+                .read_buf(&mut buf)
+                .await
+            {
                 Ok(0) => {
                     let _ = from_host_tx_r.send(HostMsg::Eof).await;
-                    notify_r.notify_one();
+                    notify_r.mark_and_notify(slot);
                     break;
                 }
-                Ok(n) => {
-                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                Ok(_) => {
+                    let chunk = buf.split().freeze();
                     if from_host_tx_r.send(HostMsg::Data(chunk)).await.is_err() {
                         break;
                     }
-                    notify_r.notify_one();
+                    notify_r.mark_and_notify(slot);
                 }
                 Err(_) => {
                     let _ = from_host_tx_r.send(HostMsg::Abort).await;
-                    notify_r.notify_one();
+                    notify_r.mark_and_notify(slot);
                     break;
                 }
             }
@@ -1263,7 +1588,7 @@ async fn relay_async_stream<S>(
                         }
                     }
                     maybe_msg = to_host_rx.recv() => {
-                        notify_w.notify_one();
+                        notify_w.mark_and_notify(slot);
                         match maybe_msg {
                             Some(GuestMsg::Abort) | None => {
                                 read_abort_w.abort();
@@ -1278,7 +1603,7 @@ async fn relay_async_stream<S>(
 
             match to_host_rx.recv().await {
                 Some(msg) => {
-                    notify_w.notify_one();
+                    notify_w.mark_and_notify(slot);
                     match msg {
                         GuestMsg::Data(chunk) => {
                             if wr.write_all(&chunk).await.is_err() {
@@ -1321,7 +1646,7 @@ async fn relay_async_stream<S>(
                 write_abort.abort();
                 force_abort.store(true, Ordering::Release);
                 let _ = from_host_tx.try_send(HostMsg::Abort);
-                notify.notify_one();
+                notify.mark_and_notify(slot);
             }
         }
     } else {
@@ -1392,7 +1717,7 @@ mod tests {
         let (a, _b) = tokio::io::duplex(4096);
         let (to_host_tx, to_host_rx) = mpsc::channel::<GuestMsg>(4);
         let (from_host_tx, _from_host_rx) = mpsc::channel::<HostMsg>(4);
-        let notify = Arc::new(Notify::new());
+        let notify = Arc::new(ActiveRelayNotify::new());
         let force_abort = Arc::new(AtomicBool::new(false));
 
         let relay_task = tokio::spawn(relay_async_stream(
@@ -1400,6 +1725,7 @@ mod tests {
             to_host_rx,
             from_host_tx,
             notify,
+            0,
             None,
             force_abort,
         ));
@@ -1418,7 +1744,7 @@ mod tests {
         let (to_host_tx, to_host_rx) = mpsc::channel::<GuestMsg>(4);
         let (from_host_tx, _from_host_rx) = mpsc::channel::<HostMsg>(4);
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let notify = Arc::new(Notify::new());
+        let notify = Arc::new(ActiveRelayNotify::new());
         let force_abort = Arc::new(AtomicBool::new(false));
 
         let relay_task = tokio::spawn(relay_async_stream(
@@ -1426,6 +1752,7 @@ mod tests {
             to_host_rx,
             from_host_tx,
             notify,
+            0,
             Some(cancel_rx),
             Arc::clone(&force_abort),
         ));

@@ -1555,10 +1555,17 @@ impl VmManager {
             .map_err(|e| VmmError::io_path(&vzstate_path, e))?
             .len();
         let vzstate_for_hash = vzstate_path.clone();
+        let stage_dir_for_stat = stage_dir.clone();
         let vmstate_sha256 = tokio::task::spawn_blocking(move || -> VmmResult<String> {
             sync_file_data(&vzstate_for_hash)?;
-            compute_file_sha256(&vzstate_for_hash)
-                .map_err(|e| VmmError::io_path(&vzstate_for_hash, e))
+            let sha = compute_file_sha256(&vzstate_for_hash)
+                .map_err(|e| VmmError::io_path(&vzstate_for_hash, e))?;
+            crate::snapshot::record_verified_state_file(
+                &stage_dir_for_stat,
+                &vzstate_for_hash,
+                &sha,
+            );
+            Ok(sha)
         })
         .await
         .map_err(|e| VmmError::Backend(format!("vzstate sha256 task failed: {e}")))??;
@@ -2273,6 +2280,7 @@ impl VmManager {
         }
 
         let vmstate_for_hash = vmstate_path.clone();
+        let fork_dir_for_stat = fork_dir_canon.clone();
         let root_for_seal = fork_root_path.clone();
         let uefi_for_sync = uefi_vars_dst.clone();
         let vmstate_sha256 = tokio::task::spawn_blocking(move || -> VmmResult<String> {
@@ -2284,8 +2292,14 @@ impl VmManager {
             if uefi_for_sync.is_file() {
                 sync_file_data(&uefi_for_sync)?;
             }
-            compute_file_sha256(&vmstate_for_hash)
-                .map_err(|e| VmmError::io_path(&vmstate_for_hash, e))
+            let sha = compute_file_sha256(&vmstate_for_hash)
+                .map_err(|e| VmmError::io_path(&vmstate_for_hash, e))?;
+            crate::snapshot::record_verified_state_file(
+                &fork_dir_for_stat,
+                &vmstate_for_hash,
+                &sha,
+            );
+            Ok(sha)
         })
         .await
         .map_err(|e| VmmError::Backend(format!("live fork finalize task failed: {e}")))??;
@@ -2358,7 +2372,10 @@ impl VmManager {
             }
             .into());
         }
-        fork.validate()?;
+        let fork_for_validate = fork.clone();
+        tokio::task::spawn_blocking(move || fork_for_validate.validate())
+            .await
+            .map_err(|e| VmmError::Backend(format!("fork validate task failed: {e}")))??;
 
         let t0 = Instant::now();
         let plan = self.resolve_plan_for_spec(spec)?;
@@ -2545,9 +2562,6 @@ impl VmManager {
                             .notify_slot_resize(idx + 1, vol.attachment.virtual_size_bytes)
                             .await;
                     }
-                }
-                if effective_resize || !spec.volumes.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
 
                 let t_agent = Instant::now();
@@ -2751,7 +2765,14 @@ impl VmManager {
             ));
         }
         let key = self.snapshot_key_for(spec)?;
-        let (artifacts, meta) = match self.snapshots.inspect_snapshot(&key)? {
+        let snaps_for_inspect = self.snapshots.clone();
+        let key_for_inspect = key.clone();
+        let (artifacts, meta) = match tokio::task::spawn_blocking(move || {
+            snaps_for_inspect.inspect_snapshot(&key_for_inspect)
+        })
+        .await
+        .map_err(|e| VmmError::Backend(format!("standby snapshot inspect task failed: {e}")))??
+        {
             Some(pair) => pair,
             None => {
                 return Err(SnapshotError::NotFound {
@@ -2966,9 +2987,6 @@ impl VmManager {
                         .notify_slot_resize(idx + 1, vol.attachment.virtual_size_bytes)
                         .await;
                 }
-            }
-            if effective_resize || !data_volumes.is_empty() {
-                tokio::time::sleep(Duration::from_millis(25)).await;
             }
 
             let t_agent = Instant::now();

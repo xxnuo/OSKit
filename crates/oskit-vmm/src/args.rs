@@ -1415,9 +1415,17 @@ impl QemuCommandBuilder {
                         ));
                     } else {
                         let boot_suffix = if slot_idx == 0 { ",bootindex=1" } else { "" };
+                        // Primary slots (`slot0` root + `slot1..=3` common data volumes) keep full
+                        // multi-queue throughput; overflow slots (`slot4..=15`) use a single lean
+                        // queue to cut PCI/MSI-X/virtqueue setup overhead during boot & restore.
+                        let (slot_queues, slot_queue_size) = if slot_idx < 4 {
+                            (num_queues, DEFAULT_QUEUE_SIZE)
+                        } else {
+                            (1, 64)
+                        };
                         args.push("-device".to_string());
                         args.push(format!(
-                            "virtio-blk-pci,id={dev_id},drive={slot_node},iothread={iothread},num-queues={num_queues},queue-size={DEFAULT_QUEUE_SIZE},write-cache=on,serial={serial}{boot_suffix}"
+                            "virtio-blk-pci,id={dev_id},drive={slot_node},iothread={iothread},num-queues={slot_queues},queue-size={slot_queue_size},write-cache=on,serial={serial}{boot_suffix}"
                         ));
                     }
                 }

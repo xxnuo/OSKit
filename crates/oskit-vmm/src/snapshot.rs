@@ -32,7 +32,7 @@ use crate::platform::{AccelBackend, AccelPlan, GuestPlatform, HostPlatform};
 use crate::qmp::QmpClient;
 
 /// Bump whenever the pre-attached 16-slot PCI/virtio device topology changes.
-pub const SNAPSHOT_DEVICE_LAYOUT_REV: u32 = 5;
+pub const SNAPSHOT_DEVICE_LAYOUT_REV: u32 = 6;
 /// Current snapshot metadata & integrity format version.
 /// Older snapshots without `format_version` deserialize as `0` and remain readable.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
@@ -137,6 +137,7 @@ pub const VZSTATE_BIN_FILENAME: &str = "vzstate.vzvmsave";
 pub const UEFI_VARS_FILENAME: &str = "uefi_vars.fd";
 pub const SNAPSHOT_META_FILENAME: &str = "snapshot.meta.json";
 pub const FORK_META_FILENAME: &str = "fork.meta.json";
+pub(crate) const VMSTATE_STAT_FILENAME: &str = ".vmstate.stat.json";
 
 fn default_fork_sync_timeout() -> Duration {
     Duration::from_secs(15)
@@ -239,7 +240,7 @@ impl LiveForkSnapshot {
             }
             .into());
         }
-        verify_state_file_integrity(&self.dir, &vmstate, vmstate_meta.len(), &self.metadata)?;
+        verify_state_file_integrity(&self.dir, &vmstate, &vmstate_meta, &self.metadata, false)?;
         if !self.root_disk_path.as_os_str().is_empty() && !self.root_disk_path.is_file() {
             return Err(SnapshotError::Invalid {
                 dir: self.dir.clone(),
@@ -826,10 +827,13 @@ impl SnapshotManager {
             .into());
         }
         let vmstate_path_for_hash = staging_artifacts.vmstate_bin.clone();
+        let stage_dir_for_stat = stage_snap_dir.to_path_buf();
         let vmstate_sha256 = tokio::task::spawn_blocking(move || -> VmmResult<String> {
             sync_file_data(&vmstate_path_for_hash)?;
-            compute_file_sha256(&vmstate_path_for_hash)
-                .map_err(|e| VmmError::io_path(&vmstate_path_for_hash, e))
+            let sha = compute_file_sha256(&vmstate_path_for_hash)
+                .map_err(|e| VmmError::io_path(&vmstate_path_for_hash, e))?;
+            record_verified_state_file(&stage_dir_for_stat, &vmstate_path_for_hash, &sha);
+            Ok(sha)
         })
         .await
         .map_err(|e| VmmError::Backend(format!("vmstate sha256 task failed: {e}")))??;
@@ -914,7 +918,18 @@ impl SnapshotManager {
         }
 
         let t_total = Instant::now();
-        let (artifacts, meta) = match self.inspect_snapshot(&req.key) {
+        let mgr_for_inspect = self.clone();
+        let key_for_inspect = req.key.clone();
+        let inspect_res = tokio::task::spawn_blocking(move || {
+            mgr_for_inspect.inspect_snapshot(&key_for_inspect)
+        })
+        .await
+        .map_err(|e| {
+            RestoreFailure::Other(VmmError::Backend(format!(
+                "snapshot inspect task failed: {e}"
+            )))
+        })?;
+        let (artifacts, meta) = match inspect_res {
             Ok(Some(pair)) => pair,
             Ok(None) => {
                 return Err(RestoreFailure::Other(
@@ -1167,10 +1182,6 @@ impl SnapshotManager {
                             .await;
                     }
                 }
-                if req.root_disk_resize || !req.volumes.is_empty() {
-                    // Give guest kernel VirtIO config IRQ handler a few milliseconds to refresh `/sys/block/vd*/size`.
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
 
                 // Step 5: Immediate `OP_INIT_INSTANCE` (fresh 32B entropy, hostname, net, L2 mounts, clock).
                 let t_agent = Instant::now();
@@ -1356,6 +1367,23 @@ pub fn validate_snapshot_dir(
     dir: &Path,
     expected_key: Option<&SnapshotKey>,
 ) -> Result<(SnapshotArtifacts, SnapshotMetadata), SnapshotError> {
+    validate_snapshot_dir_with_mode(dir, expected_key, false)
+}
+
+/// Validates a snapshot directory and unconditionally verifies the full SHA-256 digest of
+/// `vmstate.bin` / `vzstate.vzvmsave` (bypassing the fast metadata + sample cache).
+pub fn validate_snapshot_dir_full(
+    dir: &Path,
+    expected_key: Option<&SnapshotKey>,
+) -> Result<(SnapshotArtifacts, SnapshotMetadata), SnapshotError> {
+    validate_snapshot_dir_with_mode(dir, expected_key, true)
+}
+
+fn validate_snapshot_dir_with_mode(
+    dir: &Path,
+    expected_key: Option<&SnapshotKey>,
+    force_full_sha256: bool,
+) -> Result<(SnapshotArtifacts, SnapshotMetadata), SnapshotError> {
     let artifacts = SnapshotArtifacts::from_dir(dir);
     let raw_meta = fs::read(&artifacts.meta_json).map_err(|e| SnapshotError::Invalid {
         dir: dir.to_path_buf(),
@@ -1401,7 +1429,7 @@ pub fn validate_snapshot_dir(
                 reason: format!("{VZSTATE_BIN_FILENAME} is empty"),
             });
         }
-        verify_state_file_integrity(dir, &vzstate_path, vz_meta.len(), &meta)?;
+        verify_state_file_integrity(dir, &vzstate_path, &vz_meta, &meta, force_full_sha256)?;
         return Ok((artifacts, meta));
     }
 
@@ -1416,7 +1444,13 @@ pub fn validate_snapshot_dir(
             reason: format!("{VMSTATE_BIN_FILENAME} is empty"),
         });
     }
-    verify_state_file_integrity(dir, &artifacts.vmstate_bin, vmstate_meta.len(), &meta)?;
+    verify_state_file_integrity(
+        dir,
+        &artifacts.vmstate_bin,
+        &vmstate_meta,
+        &meta,
+        force_full_sha256,
+    )?;
 
     match &meta.boot_record {
         SnapshotBootRecord::Uefi { has_vars: true, .. }
@@ -1479,12 +1513,163 @@ pub fn validate_snapshot_dir(
     Ok((artifacts, meta))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FileStatSnapshot {
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    #[serde(default)]
+    ctime_secs: Option<i64>,
+    #[serde(default)]
+    ctime_nanos: Option<u32>,
+    #[serde(default)]
+    dev: Option<u64>,
+    #[serde(default)]
+    ino: Option<u64>,
+}
+
+impl FileStatSnapshot {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                mtime_secs: meta.mtime(),
+                mtime_nanos: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
+                ctime_secs: Some(meta.ctime()),
+                ctime_nanos: Some(meta.ctime_nsec().clamp(0, 999_999_999) as u32),
+                dev: Some(meta.dev()),
+                ino: Some(meta.ino()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (mtime_secs, mtime_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            Self {
+                len: meta.len(),
+                mtime_secs,
+                mtime_nanos,
+                ctime_secs: None,
+                ctime_nanos: None,
+                dev: None,
+                ino: None,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VerifiedStateRecord {
+    sha256: String,
+    stat: FileStatSnapshot,
+    sample_sha256: String,
+}
+
+fn verified_state_cache() -> &'static StdMutex<HashMap<PathBuf, VerifiedStateRecord>> {
+    static CACHE: OnceLock<StdMutex<HashMap<PathBuf, VerifiedStateRecord>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn force_full_snapshot_sha256_env() -> bool {
+    std::env::var("OSKIT_VERIFY_SNAPSHOT_SHA256")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+}
+
+fn cache_key_for_state_path(state_path: &Path) -> PathBuf {
+    fs::canonicalize(state_path).unwrap_or_else(|_| state_path.to_path_buf())
+}
+
+fn compute_state_sample_sha256(path: &Path, len: u64) -> std::io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    const SAMPLE_CHUNK: u64 = 4096;
+
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"oskit-vmstate-sample-v1\0");
+    hasher.update(len.to_le_bytes());
+
+    if len <= SAMPLE_CHUNK * 3 {
+        let mut buf = vec![0u8; len as usize];
+        file.read_exact(&mut buf)?;
+        hasher.update(&buf);
+    } else {
+        let mut buf = [0u8; SAMPLE_CHUNK as usize];
+        let offsets = [0u64, (len - SAMPLE_CHUNK) / 2, len - SAMPLE_CHUNK];
+        for off in offsets {
+            file.seek(SeekFrom::Start(off))?;
+            file.read_exact(&mut buf)?;
+            hasher.update(buf);
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn write_verified_state_sidecar_best_effort(dir: &Path, record: &VerifiedStateRecord) {
+    let Ok(bytes) = serde_json::to_vec(record) else {
+        return;
+    };
+    let dst = dir.join(VMSTATE_STAT_FILENAME);
+    let tmp = dir.join(format!(
+        ".vmstate.stat.{}.tmp",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    if fs::write(&tmp, &bytes).is_ok() {
+        if fs::rename(&tmp, &dst).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn read_verified_state_sidecar(dir: &Path) -> Option<VerifiedStateRecord> {
+    let raw = fs::read(dir.join(VMSTATE_STAT_FILENAME)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+pub(crate) fn record_verified_state_file(dir: &Path, state_path: &Path, sha256: &str) {
+    let Ok(meta) = fs::metadata(state_path) else {
+        return;
+    };
+    let stat = FileStatSnapshot::from_metadata(&meta);
+    let Ok(sample_sha256) = compute_state_sample_sha256(state_path, stat.len) else {
+        return;
+    };
+    let record = VerifiedStateRecord {
+        sha256: sha256.to_string(),
+        stat,
+        sample_sha256,
+    };
+    write_verified_state_sidecar_best_effort(dir, &record);
+    let key = cache_key_for_state_path(state_path);
+    if let Ok(mut guard) = verified_state_cache().lock() {
+        if guard.len() > 512 {
+            guard.clear();
+        }
+        guard.insert(key, record);
+    }
+}
+
 fn verify_state_file_integrity(
     dir: &Path,
     state_path: &Path,
-    actual_len: u64,
+    state_meta: &fs::Metadata,
     meta: &SnapshotMetadata,
+    force_full_sha256: bool,
 ) -> Result<(), SnapshotError> {
+    let actual_len = state_meta.len();
     if meta.vmstate_bytes > 0 && actual_len != meta.vmstate_bytes {
         return Err(SnapshotError::Invalid {
             dir: dir.to_path_buf(),
@@ -1513,17 +1698,73 @@ fn verify_state_file_integrity(
         });
     }
     if let Some(ref expected_sha) = meta.vmstate_sha256 {
+        let current_stat = FileStatSnapshot::from_metadata(state_meta);
+        let cache_key = cache_key_for_state_path(state_path);
+
+        if !force_full_sha256 && !force_full_snapshot_sha256_env() {
+            let mem_hit = verified_state_cache()
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&cache_key).cloned());
+            let mut from_sidecar = false;
+            let candidate = match mem_hit {
+                Some(rec) if rec.sha256.eq_ignore_ascii_case(expected_sha)
+                    && rec.stat == current_stat =>
+                {
+                    Some(rec)
+                }
+                _ => {
+                    from_sidecar = true;
+                    read_verified_state_sidecar(dir).filter(|rec| {
+                        rec.sha256.eq_ignore_ascii_case(expected_sha)
+                            && rec.stat == current_stat
+                    })
+                }
+            };
+            if let Some(rec) = candidate
+                && let Ok(sample) = compute_state_sample_sha256(state_path, actual_len)
+                && sample.eq_ignore_ascii_case(&rec.sample_sha256)
+            {
+                if from_sidecar
+                    && let Ok(mut guard) = verified_state_cache().lock()
+                {
+                    if guard.len() > 512 {
+                        guard.clear();
+                    }
+                    guard.insert(cache_key, rec);
+                }
+                return Ok(());
+            }
+        }
+
         let actual_sha = compute_file_sha256(state_path).map_err(|e| SnapshotError::Invalid {
             dir: dir.to_path_buf(),
             reason: format!("failed hashing {}: {e}", state_path.display()),
         })?;
         if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            if let Ok(mut guard) = verified_state_cache().lock() {
+                guard.remove(&cache_key);
+            }
             return Err(SnapshotError::Invalid {
                 dir: dir.to_path_buf(),
                 reason: format!(
                     "vmstate SHA-256 mismatch (actual={actual_sha}, expected={expected_sha})"
                 ),
             });
+        }
+        if let Ok(sample_sha256) = compute_state_sample_sha256(state_path, actual_len) {
+            let rec = VerifiedStateRecord {
+                sha256: actual_sha,
+                stat: current_stat,
+                sample_sha256,
+            };
+            write_verified_state_sidecar_best_effort(dir, &rec);
+            if let Ok(mut guard) = verified_state_cache().lock() {
+                if guard.len() > 512 {
+                    guard.clear();
+                }
+                guard.insert(cache_key, rec);
+            }
         }
     }
     Ok(())
@@ -1532,7 +1773,7 @@ fn verify_state_file_integrity(
 pub(crate) fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 512 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -2838,5 +3079,130 @@ mod tests {
             assert!((100_000..u32::MAX).contains(&cid));
             assert!(seen.insert(cid), "duplicate vsock CID allocated: {cid}");
         }
+    }
+
+    #[test]
+    fn fast_stat_cache_and_sidecar_detect_mid_file_corruption_and_support_full_verify() {
+        let dir = test_tmp_dir("snap-fast-verify");
+        let key = SnapshotKey::new("img-fast", GuestPlatform::LinuxAmd64, 2, 64, "11.2.0+kvm");
+        let snap_dir = dir.join(key.dir_name());
+        // 64 KiB payload (> 3 * 4 KiB) to exercise head/mid/tail sample hashing.
+        let mut payload = vec![0x3Cu8; 64 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        write_valid_qemu_snapshot(&snap_dir, &key, &payload, true, false);
+
+        // First validate populates cache + sidecar; second validate hits fast path.
+        validate_snapshot_dir(&snap_dir, Some(&key)).expect("initial validate ok");
+        assert!(snap_dir.join(VMSTATE_STAT_FILENAME).is_file());
+        validate_snapshot_dir(&snap_dir, Some(&key)).expect("fast cached validate ok");
+
+        // Clearing in-memory cache still hits sidecar fast path.
+        verified_state_cache().lock().unwrap().clear();
+        validate_snapshot_dir(&snap_dir, Some(&key)).expect("sidecar fast validate ok");
+
+        // Explicit full verification also passes on intact snapshot.
+        validate_snapshot_dir_full(&snap_dir, Some(&key)).expect("full validate ok");
+
+        // Flip a byte in the exact middle of the file (same length) -> must be detected!
+        let vmstate_path = snap_dir.join(VMSTATE_BIN_FILENAME);
+        payload[32 * 1024] ^= 0xFF;
+        fs::write(&vmstate_path, &payload).unwrap();
+        let err = validate_snapshot_dir(&snap_dir, Some(&key)).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "mid-file tamper must fail SHA-256: {err}"
+        );
+
+        unseal_dir_recursive(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_validate_snapshot_dir_128m_fast_vs_cold() {
+        use std::io::BufWriter;
+        const MIB: usize = 1024 * 1024;
+        let dir = test_tmp_dir("snap-verify-128m");
+        let snap_dir = dir.join("snap-128m");
+        fs::create_dir_all(&snap_dir).unwrap();
+
+        let vmstate_path = snap_dir.join(VMSTATE_BIN_FILENAME);
+        let vmstate_bytes = (128 * MIB) as u64;
+        let mut hasher = Sha256::new();
+        {
+            let mut w = BufWriter::with_capacity(MIB, File::create(&vmstate_path).unwrap());
+            let mut block = vec![0u8; MIB];
+            for i in 0..128u8 {
+                block.fill(i.wrapping_mul(29).wrapping_add(1));
+                w.write_all(&block).unwrap();
+                hasher.update(&block);
+            }
+            w.flush().unwrap();
+        }
+        let vmstate_sha256 = hex::encode(hasher.finalize());
+        let key = SnapshotKey::new(
+            "perf-verify-128m",
+            GuestPlatform::LinuxAmd64,
+            2,
+            512,
+            "9.2.0",
+        );
+        let meta = SnapshotMetadata {
+            fingerprint: key.fingerprint(),
+            key: key.clone(),
+            host_platform: HostPlatform::current().expect("HostPlatform::current"),
+            accel_backend: "kvm".to_string(),
+            root_disk_size_bytes: 4 * 1024 * 1024 * 1024,
+            ram_bytes: 512 * 1024 * 1024,
+            ram_allocated_bytes: 128 * 1024 * 1024,
+            ram_punched_zero_bytes: 384 * 1024 * 1024,
+            vmstate_bytes,
+            boot_record: SnapshotBootRecord::None,
+            full_vmstate: true,
+            created_at_unix: 1_767_300_000,
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            vmstate_sha256: Some(vmstate_sha256.clone()),
+            vmstate_size: Some(vmstate_bytes),
+        };
+        fs::write(
+            snap_dir.join(SNAPSHOT_META_FILENAME),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        // Mode A: External snapshot without sidecar (same as perf_vmm_snapshot_verify_128m):
+        // Round 1 verifies full SHA-256 + caches; Rounds 2..3 hit fast metadata + sample check.
+        let mut ext_ms = Vec::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let (_, loaded) = validate_snapshot_dir(&snap_dir, Some(&key)).unwrap();
+            ext_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(loaded.vmstate_bytes, vmstate_bytes);
+        }
+
+        // Mode B: Capture-recorded sidecar (real warmup / LiveFork path, cold in-memory cache):
+        verified_state_cache().lock().unwrap().clear();
+        record_verified_state_file(&snap_dir, &vmstate_path, &vmstate_sha256);
+        verified_state_cache().lock().unwrap().clear();
+        let mut sidecar_ms = Vec::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let (_, loaded) = validate_snapshot_dir(&snap_dir, Some(&key)).unwrap();
+            sidecar_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(loaded.vmstate_bytes, vmstate_bytes);
+        }
+
+        let ext_avg = ext_ms.iter().sum::<f64>() / ext_ms.len() as f64;
+        let sidecar_avg = sidecar_ms.iter().sum::<f64>() / sidecar_ms.len() as f64;
+        eprintln!(
+            "[perf_validate_snapshot_dir_128m]\n  \
+             no-sidecar x3 (same as perf_vmm_snapshot_verify_128m): avg={ext_avg:.3} ms, samples={ext_ms:.3?}\n  \
+             with-sidecar x3 (real capture/LiveFork path):          avg={sidecar_avg:.4} ms, samples={sidecar_ms:.4?}"
+        );
+
+        unseal_dir_recursive(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

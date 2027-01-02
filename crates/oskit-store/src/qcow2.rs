@@ -830,23 +830,106 @@ pub fn convert_qcow2_to_raw(overlay_path: &Path, output_raw: &Path) -> StoreResu
     convert_qcow2_to_raw_native(overlay_path, output_raw)
 }
 
+#[cfg(unix)]
+fn read_exact_at(file: &mut File, path: &Path, mut offset: u64, mut buf: &mut [u8]) -> StoreResult<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file
+            .read_at(buf, offset)
+            .map_err(|e| StoreError::io_path(path, e))?;
+        if n == 0 {
+            return Err(StoreError::io_path(
+                path,
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected EOF"),
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn read_exact_at(file: &mut File, path: &Path, offset: u64, buf: &mut [u8]) -> StoreResult<()> {
     file.seek(SeekFrom::Start(offset))
         .and_then(|_| file.read_exact(buf))
         .map_err(|e| StoreError::io_path(path, e))
 }
 
+#[cfg(unix)]
+fn write_all_at(file: &mut File, path: &Path, mut offset: u64, mut buf: &[u8]) -> StoreResult<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file
+            .write_at(buf, offset)
+            .map_err(|e| StoreError::io_path(path, e))?;
+        if n == 0 {
+            return Err(StoreError::io_path(
+                path,
+                std::io::Error::new(std::io::ErrorKind::WriteZero, "write_at returned 0"),
+            ));
+        }
+        offset += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn write_all_at(file: &mut File, path: &Path, offset: u64, buf: &[u8]) -> StoreResult<()> {
     file.seek(SeekFrom::Start(offset))
         .and_then(|_| file.write_all(buf))
         .map_err(|e| StoreError::io_path(path, e))
 }
 
+fn zero_range_at(
+    file: &mut File,
+    path: &Path,
+    offset: u64,
+    zero_buf: &[u8],
+    len: usize,
+) -> StoreResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset as libc::off_t,
+                len as libc::off_t,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+    let mut pos = offset;
+    let mut rem = len;
+    while rem > 0 {
+        let step = rem.min(zero_buf.len());
+        write_all_at(file, path, pos, &zero_buf[..step])?;
+        pos += step as u64;
+        rem -= step;
+    }
+    Ok(())
+}
+
 fn is_all_zero(buf: &[u8]) -> bool {
     let (prefix, aligned, suffix) = unsafe { buf.align_to::<u128>() };
-    prefix.iter().all(|&b| b == 0)
-        && aligned.iter().all(|&w| w == 0)
-        && suffix.iter().all(|&b| b == 0)
+    if !prefix.iter().all(|&b| b == 0) {
+        return false;
+    }
+    let (chunks, rem) = aligned.as_chunks::<4>();
+    for c in chunks {
+        if (c[0] | c[1] | c[2] | c[3]) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&w| w == 0) && suffix.iter().all(|&b| b == 0)
 }
 
 /// Pure-Rust sparse qcow2 (v2/v3, standard & `extended_l2=on` 32-subcluster) -> raw flattener
@@ -1095,27 +1178,67 @@ fn convert_qcow2_to_raw_native_inner(
             backing_copied_limit = flat_backing_len.min(virtual_size);
             out_f
         } else {
-            let mut out_f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(output_raw)
-                .map_err(|e| StoreError::io_path(output_raw, e))?;
-            out_f
-                .set_len(virtual_size)
-                .map_err(|e| StoreError::io_path(output_raw, e))?;
             let copy_limit = bf_len.min(virtual_size);
-            let mut chunk = vec![0u8; (256 * 1024).min(copy_limit.max(1) as usize)];
-            let mut pos = 0u64;
-            while pos < copy_limit {
-                let want = chunk.len().min((copy_limit - pos) as usize);
-                bf.read_exact(&mut chunk[..want])
-                    .map_err(|e| StoreError::io_path(&backing_path, e))?;
-                if !is_all_zero(&chunk[..want]) {
-                    write_all_at(&mut out_f, output_raw, pos, &chunk[..want])?;
+            let out_f = if crate::reflink::clone_reflink_only(&backing_path, output_raw).is_ok() {
+                drop(bf);
+                let out_f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(output_raw)
+                    .map_err(|e| StoreError::io_path(output_raw, e))?;
+                out_f
+                    .set_len(virtual_size)
+                    .map_err(|e| StoreError::io_path(output_raw, e))?;
+                out_f
+            } else {
+                let mut out_f = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(output_raw)
+                    .map_err(|e| StoreError::io_path(output_raw, e))?;
+                out_f
+                    .set_len(virtual_size)
+                    .map_err(|e| StoreError::io_path(output_raw, e))?;
+                let ranges = crate::reflink::find_data_ranges(&bf, copy_limit);
+                let mut chunk = vec![0u8; (1024 * 1024).min(copy_limit.max(1) as usize)];
+                const SUB_BLOCK: usize = 64 * 1024;
+                for (r_start, r_end) in ranges {
+                    let mut pos = r_start;
+                    while pos < r_end {
+                        let want = chunk.len().min((r_end - pos) as usize);
+                        read_exact_at(&mut bf, &backing_path, pos, &mut chunk[..want])?;
+                        let mut run_start: Option<usize> = None;
+                        let mut off = 0usize;
+                        while off < want {
+                            let se = (off + SUB_BLOCK).min(want);
+                            if is_all_zero(&chunk[off..se]) {
+                                if let Some(rs) = run_start.take() {
+                                    write_all_at(
+                                        &mut out_f,
+                                        output_raw,
+                                        pos + rs as u64,
+                                        &chunk[rs..off],
+                                    )?;
+                                }
+                            } else if run_start.is_none() {
+                                run_start = Some(off);
+                            }
+                            off = se;
+                        }
+                        if let Some(rs) = run_start {
+                            write_all_at(
+                                &mut out_f,
+                                output_raw,
+                                pos + rs as u64,
+                                &chunk[rs..want],
+                            )?;
+                        }
+                        pos += want as u64;
+                    }
                 }
-                pos += want as u64;
-            }
+                out_f
+            };
             backing_copied_limit = copy_limit;
             out_f
         }
@@ -1143,6 +1266,7 @@ fn convert_qcow2_to_raw_native_inner(
 
     let mut l2_buf = vec![0u8; cluster_size as usize];
     let mut data_buf = vec![0u8; cluster_size as usize];
+    let mut cbuf = Vec::new();
     let zero_cluster = vec![0u8; cluster_size as usize];
 
     for l1_idx in 0..l1_size {
@@ -1173,7 +1297,7 @@ fn convert_qcow2_to_raw_native_inner(
                 let c_bytes_len = (nb_csectors * 512)
                     .saturating_sub(c_off & 511)
                     .min(max_avail) as usize;
-                let mut cbuf = vec![0u8; c_bytes_len];
+                cbuf.resize(c_bytes_len, 0);
                 read_exact_at(&mut ov, overlay_path, c_off, &mut cbuf)?;
                 decompress_qcow2_cluster(
                     compression_type,
@@ -1191,7 +1315,7 @@ fn convert_qcow2_to_raw_native_inner(
                 let zero_flag = (desc & 1) != 0;
                 if zero_flag {
                     if guest_off < backing_copied_limit {
-                        write_all_at(&mut out, output_raw, guest_off, &zero_cluster[..cluster_valid])?;
+                        zero_range_at(&mut out, output_raw, guest_off, &zero_cluster, cluster_valid)?;
                     }
                 } else if host_off != 0 {
                     read_exact_at(&mut ov, overlay_path, host_off, &mut data_buf[..cluster_valid])?;
@@ -1229,7 +1353,7 @@ fn convert_qcow2_to_raw_native_inner(
                     let bit = 1u32 << sub;
                     if (zero_bits & bit) != 0 {
                         if sub_guest_off < backing_copied_limit {
-                            write_all_at(&mut out, output_raw, sub_guest_off, &zero_cluster[..sub_len])?;
+                            zero_range_at(&mut out, output_raw, sub_guest_off, &zero_cluster, sub_len)?;
                         }
                     } else if (alloc_bits & bit) != 0 {
                         if host_off == 0 {

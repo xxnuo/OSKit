@@ -59,10 +59,12 @@ pub use tap::{
 };
 pub use wire::{
     bind_tcp_stream_listener, build_arp_reply, build_eth_ipv4, build_icmp_echo_reply,
-    build_tcp_rst_ack, build_udp_frame, configure_fast_tcp, encode_frame, encode_frame_into,
-    eth_dst_mac, eth_src_mac, eth_type_and_offset, format_mac, ip_checksum, mac_for_ip, parse_mac,
-    read_frame, recompute_ipv4_l4_checksums, transport_checksum, validate_mtu, write_frame,
-    FrameDecoder, WireError, BROADCAST_MAC, DEFAULT_MTU, ETHERNET_HEADER_LEN, ETH_P_ARP,
+    build_tcp_rst_ack, build_udp_frame, configure_fast_tcp, csum_update_ipv4,
+    csum_update_ipv4_port, csum_update_u16, encode_frame, encode_frame_into, eth_dst_mac,
+    eth_src_mac, eth_type_and_offset, format_mac, ip_checksum, mac_for_ip, nat_rewrite_ipv4_dst,
+    nat_rewrite_ipv4_dst_at, nat_rewrite_ipv4_src, nat_rewrite_ipv4_src_at, parse_mac, read_frame,
+    recompute_ipv4_l4_checksums, transport_checksum, validate_mtu, write_frame, FrameDecoder,
+    FramedReader, WireError, BROADCAST_MAC, DEFAULT_MTU, ETHERNET_HEADER_LEN, ETH_P_ARP,
     ETH_P_IPV4, ETH_P_IPV6, ETH_P_VLAN, GATEWAY_MAC, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
     MAX_FRAME_LEN, MAX_JUMBO_FRAME_LEN, MIN_FRAME_LEN, MIN_MTU, STANDARD_MTU,
 };

@@ -1,13 +1,15 @@
 //! Linux-only mobile guest runtime bootstrap & kernel capability probing
 //! (Android / OpenHarmony standard system inside OSKit `mobile` Linux micro-VMs).
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -184,21 +186,35 @@ pub fn probe_mobile_capabilities_at(dev_dir: &Path, proc_filesystems: &Path) -> 
     caps
 }
 
-/// Polls `127.0.0.1:<port>` until a TCP connection succeeds or `timeout` elapses.
+/// Performs a single non-retrying TCP connect check against `127.0.0.1:<port>`.
+fn probe_local_tcp_port_once(port: u16, timeout: Duration) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, timeout.max(Duration::from_millis(1))).is_ok()
+}
+
+/// Polls `127.0.0.1:<port>` until a TCP connection succeeds or `timeout` elapses,
+/// using exponential short backoff (`5 -> 10 -> 20 -> 40 ms`).
 pub fn probe_local_tcp_port(port: u16, timeout: Duration) -> bool {
+    const BACKOFF_MS: &[u64] = &[5, 10, 20, 40];
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let deadline = Instant::now() + timeout;
+    let mut backoff_idx = 0usize;
     loop {
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);
-        let step = remaining.min(Duration::from_millis(100)).max(Duration::from_millis(1));
+        let step = remaining
+            .min(Duration::from_millis(100))
+            .max(Duration::from_millis(1));
         if TcpStream::connect_timeout(&addr, step).is_ok() {
             return true;
         }
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return false;
         }
-        thread::sleep(Duration::from_millis(40).min(deadline.saturating_duration_since(Instant::now())));
+        let delay = Duration::from_millis(BACKOFF_MS[backoff_idx]).min(left);
+        backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+        thread::sleep(delay);
     }
 }
 
@@ -216,16 +232,52 @@ fn find_unshare_binary() -> Option<&'static str> {
         .find(|cand| Path::new(cand).is_file())
 }
 
+/// Collects PIDs of currently alive non-kernel user processes (those with non-empty `/proc/<pid>/cmdline`).
+fn snapshot_user_pids() -> HashSet<u32> {
+    let self_pid = std::process::id();
+    let mut pids = HashSet::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        if pid == self_pid {
+            continue;
+        }
+        if let Ok(cmdline) = fs::read(entry.path().join("cmdline"))
+            && !cmdline.is_empty()
+        {
+            pids.insert(pid);
+        }
+    }
+    pids
+}
+
+struct SpawnedMobileEntry {
+    child: Child,
+    pgid: libc::pid_t,
+    used_unshare: bool,
+    baseline_pids: HashSet<u32>,
+}
+
 fn spawn_mobile_entry(
     entry_path: &Path,
     mode: &str,
     serial: Option<&str>,
     extra_args: &[&str],
     warnings: &mut Vec<String>,
-) -> bool {
+) -> Option<SpawnedMobileEntry> {
     let use_unshare = std::process::id() == 1
         && find_unshare_binary().is_some()
         && std::env::var("OSKIT_MOBILE_NO_UNSHARE").is_err();
+
+    let baseline_pids = if use_unshare {
+        HashSet::new()
+    } else {
+        snapshot_user_pids()
+    };
 
     let mut cmd = if use_unshare {
         let unshare = find_unshare_binary().unwrap();
@@ -240,6 +292,9 @@ fn spawn_mobile_entry(
         c
     };
 
+    // Place the entrypoint in its own process group so we can distinguish a live background
+    // daemon from an entrypoint that exited cleanly with no surviving children.
+    cmd.process_group(0);
     cmd.env("OSKIT_MOBILE_MODE", mode);
     if let Some(s) = serial {
         cmd.env("OSKIT_MOBILE_SERIAL", s);
@@ -249,14 +304,83 @@ fn spawn_mobile_entry(
         .stderr(Stdio::null());
 
     match cmd.spawn() {
-        Ok(_child) => true,
+        Ok(child) => {
+            let pgid = child.id() as libc::pid_t;
+            Some(SpawnedMobileEntry {
+                child,
+                pgid,
+                used_unshare: use_unshare,
+                baseline_pids,
+            })
+        }
         Err(err) => {
             warnings.push(format!(
                 "spawn mobile entry {} failed: {err}",
                 entry_path.display()
             ));
-            false
+            None
         }
+    }
+}
+
+/// Polls `127.0.0.1:<port>` with exponential backoff (`5 -> 10 -> 20 -> 40 ms`) while monitoring
+/// the spawned mobile entrypoint. Exits early without waiting the full 1500ms timeout if the
+/// entrypoint and all of its descendant processes have already terminated (for example, minimal
+/// busybox/rootfs images without an inner `adbd`/`hdcd` binary).
+fn wait_mobile_entry_ready(port: u16, mut entry: SpawnedMobileEntry, timeout: Duration) -> bool {
+    const BACKOFF_MS: &[u64] = &[5, 10, 20, 40];
+    let deadline = Instant::now() + timeout;
+    let mut backoff_idx = 0usize;
+    let mut child_exited = false;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let step = remaining
+            .min(Duration::from_millis(100))
+            .max(Duration::from_millis(1));
+        if probe_local_tcp_port_once(port, step) {
+            return true;
+        }
+
+        if !child_exited
+            && let Ok(Some(_)) = entry.child.try_wait()
+        {
+            child_exited = true;
+        }
+
+        if child_exited {
+            // One immediate re-probe in case the daemon bound the port right as the launcher exited.
+            if probe_local_tcp_port_once(port, Duration::from_millis(5)) {
+                return true;
+            }
+            if entry.used_unshare {
+                // PID namespace init exited -> kernel terminated all processes inside the namespace.
+                return false;
+            }
+            let pgrp_alive = if entry.pgid > 0 {
+                let rc = unsafe { libc::kill(-entry.pgid, 0) };
+                rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            } else {
+                false
+            };
+            if !pgrp_alive {
+                // Also check for any double-forked / setsid daemon spawned after baseline.
+                let has_new_daemon = snapshot_user_pids()
+                    .iter()
+                    .any(|pid| !entry.baseline_pids.contains(pid));
+                if !has_new_daemon {
+                    return false;
+                }
+            }
+        }
+
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let delay = Duration::from_millis(BACKOFF_MS[backoff_idx]).min(left);
+        backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+        thread::sleep(delay);
     }
 }
 
@@ -317,8 +441,9 @@ pub fn init_mobile_runtime(
 
     let endpoint = format!("tcp://127.0.0.1:{port}");
 
-    // Fast path: already listening (e.g. restored from a SharedRam warm snapshot).
-    if probe_local_tcp_port(port, Duration::from_millis(80)) {
+    // Fast path: single non-blocking loopback probe (returns <0.1ms for both open and ECONNREFUSED;
+    // avoids wasting 80ms retrying before spawning the entrypoint on cold/fresh boots).
+    if probe_local_tcp_port_once(port, Duration::from_millis(5)) {
         return MobileInitResult {
             ready: true,
             endpoint: Some(endpoint),
@@ -327,7 +452,7 @@ pub fn init_mobile_runtime(
     }
 
     // Attempt inner mobile bootstrap if a standard entry script or daemon is present.
-    let mut launched = false;
+    let mut spawned: Option<SpawnedMobileEntry> = None;
     for &(candidate, extra_args) in entry_candidates {
         let path = Path::new(candidate);
         if path.is_file() {
@@ -336,7 +461,7 @@ pub fn init_mobile_runtime(
             if candidate == "/system/bin/app_process" {
                 let android_init = Path::new("/init");
                 if android_init.is_file() {
-                    launched = spawn_mobile_entry(
+                    spawned = spawn_mobile_entry(
                         android_init,
                         &norm_mode,
                         serial_trimmed,
@@ -345,7 +470,7 @@ pub fn init_mobile_runtime(
                     );
                 }
             } else {
-                launched = spawn_mobile_entry(
+                spawned = spawn_mobile_entry(
                     path,
                     &norm_mode,
                     serial_trimmed,
@@ -353,16 +478,15 @@ pub fn init_mobile_runtime(
                     warnings,
                 );
             }
-            if launched {
+            if spawned.is_some() {
                 break;
             }
         }
     }
 
-    let ready = if launched {
-        probe_local_tcp_port(port, mobile_ready_timeout())
-    } else {
-        false
+    let ready = match spawned {
+        Some(entry) => wait_mobile_entry_ready(port, entry, mobile_ready_timeout()),
+        None => false,
     };
 
     MobileInitResult {
@@ -475,5 +599,37 @@ mod tests {
 
         drop(listener);
         assert!(!probe_local_tcp_port(port, Duration::from_millis(120)));
+    }
+
+    #[test]
+    fn wait_mobile_entry_ready_exits_early_when_entrypoint_terminates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = test_tmp_dir("early-exit");
+        let script = root.join("noop-entry.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Bind then drop an ephemeral port to obtain an unused loopback port.
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let mut warnings = Vec::new();
+        let spawned = spawn_mobile_entry(&script, "android", Some("OSKITTEST"), &[], &mut warnings)
+            .expect("spawn noop entry");
+        assert!(warnings.is_empty());
+
+        let t0 = Instant::now();
+        let ready = wait_mobile_entry_ready(port, spawned, Duration::from_millis(1500));
+        let elapsed = t0.elapsed();
+        assert!(!ready);
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "expected early exit after entrypoint terminated, took {elapsed:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -54,6 +54,7 @@ pub use snapshot::{
     UEFI_VARS_FILENAME, VMSTATE_BIN_FILENAME, VZSTATE_BIN_FILENAME, WarmupSnapshotRequest,
     ensure_arm64_pflash_code, generate_entropy_seed, root_resize_target_slot,
     stage_writable_uefi_vars, stage_writable_vmapple_aux, validate_snapshot_dir,
+    validate_snapshot_dir_full,
 };
 pub use vm::{
     BootKind, HostBindMountAttachment, PersistedVmRecord, RunningVm, StaleCleanupReport,

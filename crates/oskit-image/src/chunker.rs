@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,8 +12,9 @@ use std::sync::Mutex;
 
 pub use crate::qcow2_delta::{
     DELTA_QCOW2_CLUSTER_BITS, DELTA_QCOW2_CLUSTER_SIZE, PackedDeltaLayer, apply_delta_qcow2_zstd,
-    apply_qcow2_delta_in_place, apply_qcow2_delta_to_raw, clone_raw_cow_or_sparse,
-    materialize_delta_qcow2_backed, pack_delta_qcow2_zstd, try_clone_raw_reflink,
+    apply_qcow2_delta_in_place, apply_qcow2_delta_in_place_opts, apply_qcow2_delta_to_raw,
+    clone_raw_cow_or_sparse, materialize_delta_qcow2_backed, pack_delta_qcow2_zstd,
+    try_clone_raw_reflink,
 };
 
 use sha2::{Digest, Sha256};
@@ -34,6 +35,18 @@ pub const SPARSE_SCAN_BLOCK: usize = 4 * 1024;
 pub const SPARSE_WRITE_BLOCK: usize = 64 * 1024;
 /// Default concurrent chunk download/unpack workers.
 pub const DEFAULT_PULL_CONCURRENCY: usize = 8;
+
+/// Maximum contiguous non-zero span coalesced into a single `pwrite` syscall (8 MiB).
+const MAX_COALESCED_SPARSE_WRITE: usize = 8 * 1024 * 1024;
+/// I/O buffer size used when reading/copying raw disk chunks (256 KiB fits L2 cache).
+const CHUNK_IO_BUF_BYTES: usize = 256 * 1024;
+/// Buffer size used for streaming decompression and sparse copy (1 MiB).
+const STREAM_IO_BUF_BYTES: usize = 1024 * 1024;
+/// Buffered output capacity when writing compressed blobs to disk (512 KiB).
+const PACK_OUT_BUF_BYTES: usize = 512 * 1024;
+/// Minimum remaining chunk bytes to trigger parallel zero-scanning when multiple threads are available.
+#[cfg(unix)]
+const PARALLEL_ZERO_SCAN_MIN_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Options controlling sparse raw disk chunking.
 #[derive(Debug, Clone)]
@@ -150,19 +163,26 @@ pub struct LocalChunkSource {
     pub blob_path: PathBuf,
 }
 
-/// Fast word-aligned check returning `true` when every byte in `buf` is zero.
+/// Fast SIMD-friendly word-aligned check returning `true` when every byte in `buf` is zero.
 pub fn is_all_zero(buf: &[u8]) -> bool {
-    let (prefix, middle, suffix) = unsafe { buf.align_to::<u64>() };
-    prefix.iter().all(|&b| b == 0)
-        && middle.iter().all(|&w| w == 0)
-        && suffix.iter().all(|&b| b == 0)
+    let (prefix, middle, suffix) = unsafe { buf.align_to::<u128>() };
+    if !prefix.iter().all(|&b| b == 0) {
+        return false;
+    }
+    let (chunks, rem) = middle.as_chunks::<4>();
+    for c in chunks {
+        if (c[0] | c[1] | c[2] | c[3]) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&w| w == 0) && suffix.iter().all(|&b| b == 0)
 }
 
 /// Computes the `sha256:<hex>` digest of a file by streaming.
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; SPARSE_WRITE_BLOCK];
+    let mut buf = vec![0u8; PACK_OUT_BUF_BYTES];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -249,18 +269,46 @@ impl SparseWriter {
         self.virtual_size
     }
 
-    /// Writes `data` at `offset`, skipping any all-zero 64 KiB slice (and zero trailing slice).
-    pub fn write_sparse_at(&self, mut offset: u64, data: &[u8]) -> Result<()> {
-        for slice in data.chunks(SPARSE_WRITE_BLOCK) {
+    /// Writes `data` at `offset`, skipping any all-zero 64 KiB slice (and zero trailing slice)
+    /// while coalescing adjacent non-zero slices into large positional writes (up to 8 MiB).
+    pub fn write_sparse_at(&self, offset: u64, data: &[u8]) -> Result<()> {
+        let mut local_written = 0u64;
+        let mut local_skipped = 0u64;
+        let mut run_start: Option<usize> = None;
+        let mut pos = 0usize;
+
+        while pos < data.len() {
+            let end = (pos + SPARSE_WRITE_BLOCK).min(data.len());
+            let slice = &data[pos..end];
             if is_all_zero(slice) {
-                self.bytes_zero_skipped
-                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                if let Some(rs) = run_start.take() {
+                    self.write_all_at(offset + rs as u64, &data[rs..pos])?;
+                    local_written += (pos - rs) as u64;
+                }
+                local_skipped += (end - pos) as u64;
             } else {
-                self.write_all_at(offset, slice)?;
-                self.bytes_written
-                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                let rs = *run_start.get_or_insert(pos);
+                if end - rs >= MAX_COALESCED_SPARSE_WRITE {
+                    self.write_all_at(offset + rs as u64, &data[rs..end])?;
+                    local_written += (end - rs) as u64;
+                    run_start = None;
+                }
             }
-            offset += slice.len() as u64;
+            pos = end;
+        }
+
+        if let Some(rs) = run_start {
+            self.write_all_at(offset + rs as u64, &data[rs..])?;
+            local_written += (data.len() - rs) as u64;
+        }
+
+        if local_written > 0 {
+            self.bytes_written
+                .fetch_add(local_written, Ordering::Relaxed);
+        }
+        if local_skipped > 0 {
+            self.bytes_zero_skipped
+                .fetch_add(local_skipped, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -311,7 +359,7 @@ impl SparseWriter {
     }
 }
 
-/// Sequential `Write` adapter feeding a [`SparseWriter`] in 64 KiB aligned chunks.
+/// Sequential `Write` adapter feeding a [`SparseWriter`] in 64 KiB-aligned coalesced batches.
 pub struct StreamChunkWriter<'a> {
     writer: &'a SparseWriter,
     next_offset: u64,
@@ -325,7 +373,7 @@ impl<'a> StreamChunkWriter<'a> {
         Self {
             writer,
             next_offset: base_offset,
-            buffer: Vec::with_capacity(SPARSE_WRITE_BLOCK),
+            buffer: Vec::with_capacity(STREAM_IO_BUF_BYTES),
             raw_hasher: Sha256::new(),
             total_bytes: 0,
         }
@@ -366,16 +414,25 @@ impl Write for StreamChunkWriter<'_> {
 
         let mut remaining = buf;
         while !remaining.is_empty() {
-            let space = SPARSE_WRITE_BLOCK - self.buffer.len();
+            if self.buffer.is_empty() && remaining.len() >= STREAM_IO_BUF_BYTES {
+                let aligned = (remaining.len() / SPARSE_WRITE_BLOCK) * SPARSE_WRITE_BLOCK;
+                self.writer
+                    .write_sparse_at(self.next_offset, &remaining[..aligned])
+                    .map_err(io::Error::other)?;
+                self.next_offset += aligned as u64;
+                remaining = &remaining[aligned..];
+                continue;
+            }
+            let space = STREAM_IO_BUF_BYTES - self.buffer.len();
             let take = remaining.len().min(space);
             self.buffer.extend_from_slice(&remaining[..take]);
             remaining = &remaining[take..];
 
-            if self.buffer.len() == SPARSE_WRITE_BLOCK {
+            if self.buffer.len() == STREAM_IO_BUF_BYTES {
                 self.writer
                     .write_sparse_at(self.next_offset, &self.buffer)
                     .map_err(io::Error::other)?;
-                self.next_offset += SPARSE_WRITE_BLOCK as u64;
+                self.next_offset += STREAM_IO_BUF_BYTES as u64;
                 self.buffer.clear();
             }
         }
@@ -406,7 +463,14 @@ pub fn decompress_zstd_chunk_to_sparse<R: Read>(
     let mut hashing = HashingReader::new(reader);
     let mut decoder = zstd::stream::read::Decoder::new(&mut hashing)?;
     let mut sink = StreamChunkWriter::new(writer, base_offset);
-    io::copy(&mut decoder, &mut sink)?;
+    let mut buf = vec![0u8; STREAM_IO_BUF_BYTES];
+    loop {
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sink.write_all(&buf[..n])?;
+    }
     let (raw_digest, raw_bytes) = sink.finish()?;
     // Drain any trailing stream bytes so the compressed hash matches the full blob.
     io::copy(&mut hashing, &mut io::sink())?;
@@ -574,6 +638,117 @@ pub fn pack_sparse_raw_to_chunks(
     })
 }
 
+/// Finds the next hole offset in `file` at or after `start` using `SEEK_HOLE` when supported.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn seek_next_hole(file: &File, start: u64, file_len: u64) -> u64 {
+    use std::os::unix::io::AsRawFd;
+    let res = unsafe { libc::lseek(file.as_raw_fd(), start as libc::off_t, libc::SEEK_HOLE) };
+    if res >= 0 {
+        (res as u64).min(file_len)
+    } else {
+        file_len
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn seek_next_hole(_file: &File, _start: u64, file_len: u64) -> u64 {
+    file_len
+}
+
+fn feed_zeros_to_encoder<W: Write>(
+    encoder: &mut zstd::stream::write::Encoder<'_, W>,
+    raw_hasher: &mut Sha256,
+    mut zero_bytes: u64,
+    zero_buf: &[u8],
+) -> io::Result<()> {
+    while zero_bytes > 0 {
+        let step = (zero_bytes as usize).min(zero_buf.len());
+        let z = &zero_buf[..step];
+        raw_hasher.update(z);
+        encoder.write_all(z)?;
+        zero_bytes -= step as u64;
+    }
+    Ok(())
+}
+
+fn init_chunk_encoder(
+    tmp_path: &Path,
+    zstd_level: i32,
+    zstd_threads: u32,
+) -> Result<zstd::stream::write::Encoder<'static, HashingWriter<BufWriter<File>>>> {
+    let out_file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(tmp_path)?;
+    let buf_writer = BufWriter::with_capacity(PACK_OUT_BUF_BYTES, out_file);
+    let hash_writer = HashingWriter::new(buf_writer);
+    let mut encoder = zstd::stream::write::Encoder::new(hash_writer, zstd_level)?;
+    if zstd_threads > 1 {
+        let _ = encoder.multithread(zstd_threads);
+    }
+    Ok(encoder)
+}
+
+/// Scans `[start..end)` in parallel using positional `pread` and returns the earliest file offset
+/// (aligned down to a scan block) containing a non-zero byte, or `None` if the entire range is zero.
+#[cfg(unix)]
+fn parallel_find_first_nonzero(
+    file: &File,
+    start: u64,
+    end: u64,
+    threads: usize,
+) -> Result<Option<u64>> {
+    use std::os::unix::fs::FileExt;
+
+    let total = end.saturating_sub(start);
+    if total == 0 {
+        return Ok(None);
+    }
+    let workers = threads.clamp(1, 8);
+    let slice_len = total.div_ceil(workers as u64);
+    let results: Vec<Result<Option<u64>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let s = start + (w as u64) * slice_len;
+            if s >= end {
+                break;
+            }
+            let e = (s + slice_len).min(end);
+            handles.push(scope.spawn(move || -> Result<Option<u64>> {
+                let mut buf = vec![0u8; CHUNK_IO_BUF_BYTES];
+                let mut pos = s;
+                while pos < e {
+                    let want = ((e - pos) as usize).min(buf.len());
+                    let n = file.read_at(&mut buf[..want], pos)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if !is_all_zero(&buf[..n]) {
+                        return Ok(Some(pos));
+                    }
+                    pos += n as u64;
+                }
+                Ok(None)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("parallel zero scan worker panicked"))
+            .collect()
+    });
+
+    let mut earliest: Option<u64> = None;
+    for res in results {
+        if let Some(pos) = res? {
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(pos),
+                None => pos,
+            });
+        }
+    }
+    Ok(earliest)
+}
+
 fn pack_single_chunk(
     raw_path: &Path,
     out_dir: &Path,
@@ -584,52 +759,271 @@ fn pack_single_chunk(
     zstd_threads: u32,
 ) -> Result<Option<PackedChunk>> {
     let mut input = File::open(raw_path)?;
-    input.seek(SeekFrom::Start(offset))?;
+    let chunk_end = offset + virtual_size;
 
     let tmp_name = format!(".pack-{}-{}.tmp", std::process::id(), uuid::Uuid::new_v4());
     let tmp_path = out_dir.join(tmp_name);
 
-    let out_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp_path)?;
-    let mut hash_writer = HashingWriter::new(out_file);
-    let mut encoder = zstd::stream::write::Encoder::new(&mut hash_writer, opts.zstd_level)?;
-    if zstd_threads > 1 {
-        let _ = encoder.multithread(zstd_threads);
+    struct TmpGuard {
+        path: PathBuf,
+        armed: bool,
     }
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+    let mut tmp_guard = TmpGuard {
+        path: tmp_path.clone(),
+        armed: false,
+    };
+
+    // When `skip_zero_chunks` is enabled, defer creating the output file and initializing the
+    // zstd encoder until the first non-zero byte is observed so physically allocated all-zero
+    // chunks incur zero compression, zero SHA-256, and zero filesystem create/unlink overhead.
+    let mut cur_pos = offset;
+    let mut known_data_end = offset;
+    let mut leading_zero_bytes = 0u64;
+    let mut first_nonzero_buf: Option<(Vec<u8>, usize)> = None;
+
+    if opts.skip_zero_chunks {
+        let mut probe_buf = vec![0u8; CHUNK_IO_BUF_BYTES];
+        while cur_pos < chunk_end {
+            if cur_pos >= known_data_end {
+                match seek_next_data(&input, cur_pos, chunk_end) {
+                    None => {
+                        return Ok(None);
+                    }
+                    Some(data_pos) => {
+                        let clamped_data = data_pos.min(chunk_end);
+                        if clamped_data > cur_pos {
+                            leading_zero_bytes += clamped_data - cur_pos;
+                            cur_pos = clamped_data;
+                            if cur_pos >= chunk_end {
+                                return Ok(None);
+                            }
+                        }
+                        let hole_pos = seek_next_hole(&input, cur_pos, chunk_end);
+                        known_data_end = hole_pos.max(cur_pos + 1).min(chunk_end);
+                        input.seek(SeekFrom::Start(cur_pos))?;
+                    }
+                }
+            }
+
+            let want = ((known_data_end - cur_pos) as usize).min(probe_buf.len());
+            let n = input.read(&mut probe_buf[..want])?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if !is_all_zero(&probe_buf[..n]) {
+                cur_pos += n as u64;
+                first_nonzero_buf = Some((probe_buf, n));
+                break;
+            }
+            leading_zero_bytes += n as u64;
+            cur_pos += n as u64;
+
+            // The first 256 KiB of this data extent was all zero; if we have multiple threads
+            // and a large remaining extent, scan the extent in parallel with `pread` so
+            // physically allocated all-zero chunks finish in a few milliseconds.
+            #[cfg(unix)]
+            if zstd_threads > 1 && known_data_end - cur_pos >= PARALLEL_ZERO_SCAN_MIN_BYTES {
+                match parallel_find_first_nonzero(
+                    &input,
+                    cur_pos,
+                    known_data_end,
+                    zstd_threads as usize,
+                )? {
+                    Some(nz_pos) => {
+                        leading_zero_bytes += nz_pos - cur_pos;
+                        cur_pos = nz_pos;
+                        input.seek(SeekFrom::Start(cur_pos))?;
+                    }
+                    None => {
+                        leading_zero_bytes += known_data_end - cur_pos;
+                        cur_pos = known_data_end;
+                    }
+                }
+            }
+        }
+        if first_nonzero_buf.is_none() {
+            return Ok(None);
+        }
+    }
+
+    let mut encoder = init_chunk_encoder(&tmp_path, opts.zstd_level, zstd_threads)?;
+    tmp_guard.armed = true;
 
     let mut raw_hasher = Sha256::new();
-    let mut buf = vec![0u8; SPARSE_WRITE_BLOCK];
-    let mut remaining = virtual_size;
-    let mut has_nonzero = false;
+    let mut zero_replay_buf: Option<Vec<u8>> = None;
 
-    while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
-        let n = input.read(&mut buf[..want])?;
-        if n == 0 {
-            break;
-        }
-        let slice = &buf[..n];
-        if !has_nonzero && !slice.chunks(SPARSE_SCAN_BLOCK).all(is_all_zero) {
-            has_nonzero = true;
-        }
-        raw_hasher.update(slice);
-        encoder.write_all(slice)?;
-        remaining -= n as u64;
+    if leading_zero_bytes > 0 {
+        let zbuf = zero_replay_buf.get_or_insert_with(|| vec![0u8; CHUNK_IO_BUF_BYTES]);
+        feed_zeros_to_encoder(&mut encoder, &mut raw_hasher, leading_zero_bytes, zbuf)?;
     }
 
-    let finished = encoder.finish();
-    if let Err(err) = finished {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
+    // Overlap raw SHA-256 hashing with multithreaded zstd compression when spare threads are
+    // available so the 64 MiB+ raw digest does not serialize behind compression.
+    let raw_sha256 = if zstd_threads > 1 && (chunk_end - cur_pos) >= 2 * 1024 * 1024 {
+        use std::sync::mpsc;
+
+        let (hash_tx, hash_rx) = mpsc::sync_channel::<(Arc<Vec<u8>>, usize)>(6);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        let hash_recycle_tx = recycle_tx.clone();
+
+        let (hash_res, enc_res): (String, Result<()>) = std::thread::scope(|scope| {
+            let hash_handle = scope.spawn(move || {
+                while let Ok((arc_buf, n)) = hash_rx.recv() {
+                    raw_hasher.update(&arc_buf[..n]);
+                    if let Ok(v) = Arc::try_unwrap(arc_buf) {
+                        let _ = hash_recycle_tx.try_send(v);
+                    }
+                }
+                format!("sha256:{}", hex::encode(raw_hasher.finalize()))
+            });
+
+            let write_res = (|| -> Result<()> {
+                let mut send_and_encode = |buf: Vec<u8>, n: usize| -> Result<()> {
+                    let arc = Arc::new(buf);
+                    let _ = hash_tx.send((Arc::clone(&arc), n));
+                    let res = encoder.write_all(&arc[..n]);
+                    if let Ok(v) = Arc::try_unwrap(arc) {
+                        let _ = recycle_tx.try_send(v);
+                    }
+                    res?;
+                    Ok(())
+                };
+
+                if let Some((buf, n)) = first_nonzero_buf.take() {
+                    send_and_encode(buf, n)?;
+                }
+
+                let mut allocated_bufs = 0usize;
+                while cur_pos < chunk_end {
+                    if cur_pos >= known_data_end {
+                        match seek_next_data(&input, cur_pos, chunk_end) {
+                            None => {
+                                let mut hole_rem = chunk_end - cur_pos;
+                                while hole_rem > 0 {
+                                    let step = (hole_rem as usize).min(CHUNK_IO_BUF_BYTES);
+                                    let mut buf = recycle_rx.try_recv().unwrap_or_else(|_| {
+                                        allocated_bufs += 1;
+                                        vec![0u8; CHUNK_IO_BUF_BYTES]
+                                    });
+                                    buf[..step].fill(0);
+                                    send_and_encode(buf, step)?;
+                                    hole_rem -= step as u64;
+                                }
+                                break;
+                            }
+                            Some(data_pos) => {
+                                let clamped_data = data_pos.min(chunk_end);
+                                if clamped_data > cur_pos {
+                                    let mut hole_rem = clamped_data - cur_pos;
+                                    while hole_rem > 0 {
+                                        let step = (hole_rem as usize).min(CHUNK_IO_BUF_BYTES);
+                                        let mut buf = recycle_rx.try_recv().unwrap_or_else(|_| {
+                                            allocated_bufs += 1;
+                                            vec![0u8; CHUNK_IO_BUF_BYTES]
+                                        });
+                                        buf[..step].fill(0);
+                                        send_and_encode(buf, step)?;
+                                        hole_rem -= step as u64;
+                                    }
+                                    cur_pos = clamped_data;
+                                    if cur_pos >= chunk_end {
+                                        break;
+                                    }
+                                }
+                                let hole_pos = seek_next_hole(&input, cur_pos, chunk_end);
+                                known_data_end = hole_pos.max(cur_pos + 1).min(chunk_end);
+                                input.seek(SeekFrom::Start(cur_pos))?;
+                            }
+                        }
+                    }
+
+                    let mut buf = match recycle_rx.try_recv() {
+                        Ok(b) => b,
+                        Err(_) if allocated_bufs < 8 => {
+                            allocated_bufs += 1;
+                            vec![0u8; CHUNK_IO_BUF_BYTES]
+                        }
+                        Err(_) => recycle_rx
+                            .recv()
+                            .unwrap_or_else(|_| vec![0u8; CHUNK_IO_BUF_BYTES]),
+                    };
+                    let want = ((known_data_end - cur_pos) as usize).min(buf.len());
+                    let n = input.read(&mut buf[..want])?;
+                    if n == 0 {
+                        let _ = recycle_tx.try_send(buf);
+                        break;
+                    }
+                    cur_pos += n as u64;
+                    send_and_encode(buf, n)?;
+                }
+                Ok(())
+            })();
+
+            drop(hash_tx);
+            let digest = hash_handle.join().expect("chunk raw sha256 thread panicked");
+            (digest, write_res)
+        });
+        enc_res?;
+        hash_res
+    } else {
+        let mut buf = if let Some((b, n)) = first_nonzero_buf.take() {
+            raw_hasher.update(&b[..n]);
+            encoder.write_all(&b[..n])?;
+            b
+        } else {
+            vec![0u8; CHUNK_IO_BUF_BYTES]
+        };
+
+        while cur_pos < chunk_end {
+            if cur_pos >= known_data_end {
+                match seek_next_data(&input, cur_pos, chunk_end) {
+                    None => {
+                        let hole_len = chunk_end - cur_pos;
+                        let zbuf =
+                            zero_replay_buf.get_or_insert_with(|| vec![0u8; CHUNK_IO_BUF_BYTES]);
+                        feed_zeros_to_encoder(&mut encoder, &mut raw_hasher, hole_len, zbuf)?;
+                        break;
+                    }
+                    Some(data_pos) => {
+                        let clamped_data = data_pos.min(chunk_end);
+                        if clamped_data > cur_pos {
+                            let hole_len = clamped_data - cur_pos;
+                            let zbuf = zero_replay_buf
+                                .get_or_insert_with(|| vec![0u8; CHUNK_IO_BUF_BYTES]);
+                            feed_zeros_to_encoder(&mut encoder, &mut raw_hasher, hole_len, zbuf)?;
+                            cur_pos = clamped_data;
+                            if cur_pos >= chunk_end {
+                                break;
+                            }
+                        }
+                        let hole_pos = seek_next_hole(&input, cur_pos, chunk_end);
+                        known_data_end = hole_pos.max(cur_pos + 1).min(chunk_end);
+                        input.seek(SeekFrom::Start(cur_pos))?;
+                    }
+                }
+            }
+
+            let want = ((known_data_end - cur_pos) as usize).min(buf.len());
+            let n = input.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            cur_pos += n as u64;
+            raw_hasher.update(&buf[..n]);
+            encoder.write_all(&buf[..n])?;
+        }
+        format!("sha256:{}", hex::encode(raw_hasher.finalize()))
+    };
+
+    let hash_writer = encoder.finish()?;
     let (digest, compressed_size) = hash_writer.finalize()?;
-
-    if opts.skip_zero_chunks && !has_nonzero {
-        let _ = fs::remove_file(&tmp_path);
-        return Ok(None);
-    }
 
     let hex_part = digest
         .split_once(':')
@@ -641,6 +1035,7 @@ fn pack_single_chunk(
     } else {
         fs::rename(&tmp_path, &final_path)?;
     }
+    tmp_guard.armed = false;
 
     Ok(Some(PackedChunk {
         index,
@@ -648,7 +1043,7 @@ fn pack_single_chunk(
         virtual_size,
         compressed_size,
         digest,
-        raw_sha256: format!("sha256:{}", hex::encode(raw_hasher.finalize())),
+        raw_sha256,
         blob_path: final_path,
     }))
 }
@@ -781,22 +1176,28 @@ pub fn copy_sparse_raw(src_raw: &Path, dest_raw: &Path, seal_readonly: bool) -> 
     let writer = SparseWriter::create(&tmp_path, virtual_size)?;
 
     let mut pos = 0u64;
-    let mut buf = vec![0u8; SPARSE_WRITE_BLOCK];
+    let mut known_data_end = 0u64;
+    let mut buf = vec![0u8; STREAM_IO_BUF_BYTES];
     while pos < virtual_size {
-        let Some(data_pos) = seek_next_data(&src, pos, virtual_size) else {
-            break;
-        };
-        if data_pos >= virtual_size {
-            break;
+        if pos >= known_data_end {
+            let Some(data_pos) = seek_next_data(&src, pos, virtual_size) else {
+                break;
+            };
+            if data_pos >= virtual_size {
+                break;
+            }
+            pos = data_pos;
+            let hole_pos = seek_next_hole(&src, pos, virtual_size);
+            known_data_end = hole_pos.max(pos + 1).min(virtual_size);
+            src.seek(SeekFrom::Start(pos))?;
         }
-        src.seek(SeekFrom::Start(data_pos))?;
-        let to_read = ((virtual_size - data_pos) as usize).min(buf.len());
+        let to_read = ((known_data_end - pos) as usize).min(buf.len());
         let n = src.read(&mut buf[..to_read])?;
         if n == 0 {
             break;
         }
-        writer.write_sparse_at(data_pos, &buf[..n])?;
-        pos = data_pos + n as u64;
+        writer.write_sparse_at(pos, &buf[..n])?;
+        pos += n as u64;
     }
 
     writer.sync_all()?;
@@ -830,7 +1231,7 @@ pub fn pack_boot_dir_to_tar_zstd(
         .create_new(true)
         .write(true)
         .open(&tmp_path)?;
-    let mut hash_writer = HashingWriter::new(out_file);
+    let mut hash_writer = HashingWriter::new(BufWriter::with_capacity(PACK_OUT_BUF_BYTES, out_file));
     let mut encoder = zstd::stream::write::Encoder::new(&mut hash_writer, zstd_level)?;
     if threads > 1 {
         let _ = encoder.multithread(threads);
@@ -931,12 +1332,13 @@ fn unpack_boot_tar_zstd_with_limit<R: Read>(
 
     let digest = {
         let mut hashing = HashingReader::new(reader);
-        let mut tmp_file = OpenOptions::new()
+        let tmp_file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&tmp_blob)?;
-        io::copy(&mut hashing, &mut tmp_file)?;
-        tmp_file.flush()?;
+        let mut tmp_writer = BufWriter::with_capacity(PACK_OUT_BUF_BYTES, tmp_file);
+        io::copy(&mut hashing, &mut tmp_writer)?;
+        tmp_writer.flush()?;
         let (digest, _) = hashing.finalize();
         digest
     };
@@ -951,7 +1353,7 @@ fn unpack_boot_tar_zstd_with_limit<R: Read>(
 
     fs::create_dir_all(dest_dir)?;
     let dest_root = fs::canonicalize(dest_dir)?;
-    let verified_file = File::open(&tmp_blob)?;
+    let verified_file = BufReader::with_capacity(PACK_OUT_BUF_BYTES, File::open(&tmp_blob)?);
     let decoder = zstd::stream::read::Decoder::new(verified_file)?;
     let mut limited = crate::spec::LimitedTarReader::new(decoder, max_unpacked_bytes);
     let mut archive = Archive::new(&mut limited);
@@ -1097,6 +1499,63 @@ mod hardening_tests {
         let big_chunk = zstd_compress(&vec![0xABu8; 128 * 1024]);
         let res = decompress_zstd_chunk_to_sparse(&big_chunk[..], &sw, 0, None, None);
         assert!(res.is_err(), "chunk exceeding virtual_size must be rejected");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_writer_coalescing_and_lazy_pack_leading_zeros_roundtrip() {
+        let dir = test_dir("sparse-coalesce-lazy");
+        let total = 4 * 1024 * 1024usize; // 4 MiB
+        let mut expected = vec![0u8; total];
+        // Leading 1.5 MiB zeros, then 1 MiB non-zero, then 512 KiB zeros, then 1 MiB non-zero.
+        for (i, b) in expected[1536 * 1024..2560 * 1024].iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xFF).max(1) as u8;
+        }
+        for (i, b) in expected[3072 * 1024..total].iter_mut().enumerate() {
+            *b = ((i * 53 + 29) & 0xFF).max(1) as u8;
+        }
+
+        let sparse_path = dir.join("coalesced.raw");
+        let sw = SparseWriter::create(&sparse_path, total as u64).unwrap();
+        sw.write_sparse_at(0, &expected).unwrap();
+        sw.sync_all().unwrap();
+        let stats = sw.stats();
+        assert_eq!(stats.bytes_written, (2 * 1024 * 1024) as u64);
+        assert_eq!(stats.bytes_zero_skipped, (2 * 1024 * 1024) as u64);
+        assert_eq!(fs::read(&sparse_path).unwrap(), expected);
+
+        // Pack as a single 4 MiB chunk: must trigger lazy encoder init after 1.5 MiB leading zeros.
+        let out_dir = dir.join("chunks");
+        let opts = PackOptions {
+            chunk_size: total as u64,
+            zstd_level: 1,
+            threads: 2,
+            skip_zero_chunks: true,
+        };
+        let packed = pack_sparse_raw_to_chunks(&sparse_path, &out_dir, &opts).unwrap();
+        assert_eq!(packed.chunks.len(), 1);
+        assert_eq!(packed.skipped_zero_chunks, 0);
+
+        let unpacked_path = dir.join("unpacked.raw");
+        let sources = vec![LocalChunkSource {
+            offset: packed.chunks[0].offset,
+            virtual_size: packed.chunks[0].virtual_size,
+            expected_digest: Some(packed.chunks[0].digest.clone()),
+            expected_raw_sha256: Some(packed.chunks[0].raw_sha256.clone()),
+            blob_path: packed.chunks[0].blob_path.clone(),
+        }];
+        unpack_chunks_to_sparse_raw(&sources, &unpacked_path, total as u64, 2, false).unwrap();
+        assert_eq!(fs::read(&unpacked_path).unwrap(), expected);
+
+        // Physically allocated all-zero file must be skipped cleanly with zero temp files left behind.
+        let allzero_path = dir.join("allzero.raw");
+        fs::write(&allzero_path, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        let zero_out = dir.join("zero-chunks");
+        let packed_zero = pack_sparse_raw_to_chunks(&allzero_path, &zero_out, &opts).unwrap();
+        assert!(packed_zero.chunks.is_empty());
+        assert_eq!(packed_zero.skipped_zero_chunks, 1);
+        assert_eq!(fs::read_dir(&zero_out).unwrap().count(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
