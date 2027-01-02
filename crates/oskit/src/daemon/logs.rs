@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -409,35 +409,85 @@ fn spawn_log_writer_thread(
 }
 
 fn scan_max_seq(mux_path: &Path) -> u64 {
-    let Ok(file) = File::open(mux_path) else {
+    let Ok(mut file) = File::open(mux_path) else {
         return 0;
     };
-    let mut reader = BufReader::new(file);
+    let Ok(meta) = file.metadata() else {
+        return 0;
+    };
+    if meta.len() == 0 {
+        return 0;
+    }
+
+    const BUF_CAP: usize = 256 * 1024;
+    let mut buf = vec![0u8; BUF_CAP];
+    let mut pos = 0usize;
+    let mut filled = 0usize;
     let mut max_seq = 0u64;
-    let mut hdr = [0u8; 8];
+
     loop {
-        if reader.read_exact(&mut hdr).is_err() {
-            break;
+        // Ensure at least 24 bytes (max v2 header size) are buffered when available.
+        let avail = filled - pos;
+        if avail < 24 {
+            if avail > 0 && pos > 0 {
+                buf.copy_within(pos..filled, 0);
+            }
+            filled = avail;
+            pos = 0;
+            while filled < 24 {
+                match file.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return max_seq,
+                }
+            }
+            if filled < 8 {
+                break;
+            }
         }
-        let is_v2 = (hdr[0] & V2_FLAG) != 0;
-        let len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+
+        let is_v2 = (buf[pos] & V2_FLAG) != 0;
+        let len = u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]])
+            as usize;
         if len > MAX_SINGLE_LOG_FRAME_BYTES {
             break;
         }
-        if is_v2 {
-            let mut ext = [0u8; 16];
-            if reader.read_exact(&mut ext).is_err() {
+
+        let hdr_len = if is_v2 {
+            if filled - pos < 24 {
                 break;
             }
             let seq = u64::from_be_bytes([
-                ext[8], ext[9], ext[10], ext[11], ext[12], ext[13], ext[14], ext[15],
+                buf[pos + 16],
+                buf[pos + 17],
+                buf[pos + 18],
+                buf[pos + 19],
+                buf[pos + 20],
+                buf[pos + 21],
+                buf[pos + 22],
+                buf[pos + 23],
             ]);
             if seq > max_seq {
                 max_seq = seq;
             }
-        }
-        if io::copy(&mut reader.by_ref().take(len as u64), &mut io::sink()).is_err() {
-            break;
+            24usize
+        } else {
+            8usize
+        };
+        pos += hdr_len;
+
+        // Skip frame payload: advance cursor in-memory when buffered, or seek past large gaps.
+        let rem_in_buf = filled - pos;
+        if len <= rem_in_buf {
+            pos += len;
+        } else {
+            let skip = (len - rem_in_buf) as u64;
+            pos = 0;
+            filled = 0;
+            if skip > 0 && file.seek(SeekFrom::Current(skip as i64)).is_err() {
+                break;
+            }
         }
     }
     max_seq
@@ -511,32 +561,31 @@ fn read_mux_file_streaming(
             Err(_) => break,
         };
 
-        let mut payload = vec![0u8; len];
-        if reader.read_exact(&mut payload).is_err() {
-            break;
-        }
-
         let include_stream = match stream {
             StreamType::Stdout | StreamType::Stdin => opts.want_stdout,
             StreamType::Stderr => opts.want_stderr,
         };
-        if !include_stream {
+        let skip_frame = !include_stream
+            || tail_limit == Some(0)
+            || opts.since_ms.is_some_and(|since_ms| match timestamp_ms {
+                Some(ts) => ts < since_ms,
+                None => true, // Legacy frames without timestamp cannot satisfy explicit `since`.
+            })
+            || opts
+                .until_ms
+                .is_some_and(|until_ms| timestamp_ms.is_some_and(|ts| ts > until_ms));
+
+        if skip_frame {
+            if len > 0 && reader.seek_relative(len as i64).is_err() {
+                break;
+            }
             continue;
         }
 
-        if let Some(since_ms) = opts.since_ms {
-            match timestamp_ms {
-                Some(ts) if ts < since_ms => continue,
-                None => continue, // Legacy frames without timestamp cannot satisfy explicit `since`.
-                _ => {}
-            }
+        let mut payload = vec![0u8; len];
+        if reader.read_exact(&mut payload).is_err() {
+            break;
         }
-        if let Some(until_ms) = opts.until_ms
-            && let Some(ts) = timestamp_ms
-                && ts > until_ms
-            {
-                continue;
-            }
 
         let data = Bytes::from(payload);
 
@@ -638,27 +687,22 @@ pub fn format_log_payload_with_timestamps(
     };
     let ts_bytes = ts_prefix.as_bytes();
     let mut out = BytesMut::with_capacity(data.len() + ts_bytes.len() * 2);
-    for &b in data.iter() {
+    let mut rest = data.as_ref();
+    while !rest.is_empty() {
         if *at_line_start {
             out.extend_from_slice(ts_bytes);
             *at_line_start = false;
         }
-        out.push_byte(b);
-        if b == b'\n' {
+        if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+            out.extend_from_slice(&rest[..=nl]);
             *at_line_start = true;
+            rest = &rest[nl + 1..];
+        } else {
+            out.extend_from_slice(rest);
+            break;
         }
     }
     out.freeze()
-}
-
-trait BytesMutExt {
-    fn push_byte(&mut self, b: u8);
-}
-
-impl BytesMutExt for BytesMut {
-    fn push_byte(&mut self, b: u8) {
-        self.extend_from_slice(&[b]);
-    }
 }
 
 #[cfg(test)]

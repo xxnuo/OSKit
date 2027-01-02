@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,7 @@ use oskit_proto::{ArchiveCompression, ExecStartRequest, NetConfig};
 use oskit_store::{OverlayStrategy, clone_or_fallback, convert_qcow2_to_raw, unseal_writable};
 use oskit_vmm::{ExecOutput, RunningVm};
 use serde_json::json;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -164,11 +164,13 @@ async fn execute_build_inner(
 ) -> Result<(), String> {
     fs::create_dir_all(context_dir).map_err(|e| format!("failed creating build dir: {e}"))?;
 
-    // 1. Stream context tar archive to disk and unpack safely.
+    // 1. Stream context tar archive asynchronously with large buffering to disk and unpack safely.
     let tar_path = work_dir.join("context.tar");
     {
-        let mut tar_file =
-            File::create(&tar_path).map_err(|e| format!("failed creating context.tar: {e}"))?;
+        let tar_file = tokio::fs::File::create(&tar_path)
+            .await
+            .map_err(|e| format!("failed creating context.tar: {e}"))?;
+        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, tar_file);
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = body_reader
@@ -178,10 +180,15 @@ async fn execute_build_inner(
             if n == 0 {
                 break;
             }
-            tar_file
+            writer
                 .write_all(&buf[..n])
+                .await
                 .map_err(|e| format!("failed writing context.tar: {e}"))?;
         }
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("failed flushing context.tar: {e}"))?;
     }
 
     let tp = tar_path.clone();
@@ -476,8 +483,17 @@ async fn execute_build_inner(
 
             match &step.instruction {
                 Instruction::Copy(spec) | Instruction::Add(spec) => {
-                    let (dst_dir, tar_bytes) =
-                        build_copy_tar(context_dir, spec, &current_cfg.runtime.workdir)?;
+                    let copy_tar_path = work_dir.join(format!("copy-{stage_idx}-{step_pos}.tar"));
+                    let ctx_dir = context_dir.to_path_buf();
+                    let spec_clone = spec.clone();
+                    let workdir_clone = current_cfg.runtime.workdir.clone();
+                    let tar_out = copy_tar_path.clone();
+                    let dst_dir = tokio::task::spawn_blocking(move || {
+                        build_copy_tar_file(&ctx_dir, &spec_clone, &workdir_clone, &tar_out)
+                    })
+                    .await
+                    .map_err(|e| format!("COPY tar worker failed: {e}"))??;
+
                     // Ensure target directory exists inside guest before extracting archive.
                     if current_cfg.os == "windows" {
                         let win_dir = dst_dir.replace('/', "\\");
@@ -486,12 +502,22 @@ async fn execute_build_inner(
                     } else {
                         let _ = run_guest_quiet(&agent, &["mkdir", "-p", &dst_dir]).await;
                     }
-                    if let Err(e) = agent
-                        .put_archive(&dst_dir, ArchiveCompression::None, &tar_bytes[..])
-                        .await
-                    {
+
+                    let put_res = async {
+                        let file = tokio::fs::File::open(&copy_tar_path)
+                            .await
+                            .map_err(|e| format!("open staged COPY tar: {e}"))?;
+                        let reader = tokio::io::BufReader::with_capacity(256 * 1024, file);
+                        agent
+                            .put_archive(&dst_dir, ArchiveCompression::None, reader)
+                            .await
+                            .map_err(|e| format!("COPY/ADD to `{dst_dir}` failed: {e}"))
+                    }
+                    .await;
+                    let _ = fs::remove_file(&copy_tar_path);
+                    if let Err(e) = put_res {
                         let _ = vm.kill().await;
-                        return Err(format!("COPY/ADD to `{dst_dir}` failed: {e}"));
+                        return Err(e);
                     }
                 }
                 Instruction::Run(cmd_form) => {
@@ -987,11 +1013,12 @@ fn resolve_guest_path(dest: &str, workdir: &Option<String>) -> String {
     }
 }
 
-fn build_copy_tar(
+fn build_copy_tar_file(
     context_dir: &Path,
     spec: &CopySpec,
     workdir: &Option<String>,
-) -> Result<(String, Vec<u8>), String> {
+    tar_out_path: &Path,
+) -> Result<String, String> {
     let full_dest = resolve_guest_path(&spec.destination, workdir);
     let dest_is_dir_hint =
         spec.destination.ends_with('/') || spec.sources.len() > 1 || spec.destination == ".";
@@ -1001,10 +1028,12 @@ fn build_copy_tar(
         .as_deref()
         .and_then(|s| u32::from_str_radix(s.trim_start_matches('0'), 8).ok());
 
-    let mut out = Vec::new();
+    let out_file =
+        File::create(tar_out_path).map_err(|e| format!("create staged COPY tar: {e}"))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
     let dst_dir: String;
     {
-        let mut builder = tar::Builder::new(&mut out);
+        let mut builder = tar::Builder::new(&mut writer);
         builder.follow_symlinks(false);
 
         if spec.sources.len() == 1 && !dest_is_dir_hint {
@@ -1052,7 +1081,10 @@ fn build_copy_tar(
         }
         builder.finish().map_err(|e| e.to_string())?;
     }
-    Ok((dst_dir, out))
+    writer
+        .flush()
+        .map_err(|e| format!("flush staged COPY tar: {e}"))?;
+    Ok(dst_dir)
 }
 
 fn normalize_guest_dir(path: &str) -> String {
@@ -1073,20 +1105,22 @@ fn split_guest_parent_and_name(full_path: &str) -> (String, String) {
     }
 }
 
-fn append_file_to_tar(
-    builder: &mut tar::Builder<&mut Vec<u8>>,
+fn append_file_to_tar<W: Write>(
+    builder: &mut tar::Builder<W>,
     src_path: &Path,
     archive_name: &str,
     chmod_mode: Option<u32>,
 ) -> Result<(), String> {
     if let Some(mode) = chmod_mode {
-        let data = fs::read(src_path).map_err(|e| e.to_string())?;
+        let file = File::open(src_path).map_err(|e| e.to_string())?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut hdr = tar::Header::new_gnu();
-        hdr.set_size(data.len() as u64);
+        hdr.set_size(len);
         hdr.set_mode(mode);
         hdr.set_cksum();
         builder
-            .append_data(&mut hdr, archive_name, &data[..])
+            .append_data(&mut hdr, archive_name, &mut reader)
             .map_err(|e| e.to_string())?;
     } else {
         builder

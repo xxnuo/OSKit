@@ -1,6 +1,7 @@
 //! Shared Docker Engine API filter matching, timestamp/duration parsing, signal parsing,
 //! Healthcheck state machine, and RestartPolicy helpers.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -262,13 +263,73 @@ pub fn parse_bool_filter(vals: &[String]) -> Option<bool> {
     }
 }
 
-/// Matches `haystack` against a Docker regex or substring pattern.
-pub fn matches_pattern(haystack: &str, pattern: &str) -> bool {
-    if let Ok(re) = Regex::new(pattern) {
-        re.is_match(haystack)
-    } else {
-        haystack.contains(pattern)
+/// Pre-compiled Docker regex or literal substring filter matcher.
+#[derive(Debug, Clone)]
+pub enum CompiledPattern {
+    Regex(Regex),
+    Literal(String),
+}
+
+impl CompiledPattern {
+    /// Compiles `pattern` once as a regex, falling back to literal substring matching if invalid.
+    pub fn compile(pattern: &str) -> Self {
+        match Regex::new(pattern) {
+            Ok(re) => Self::Regex(re),
+            Err(_) => Self::Literal(pattern.to_string()),
+        }
     }
+
+    /// Evaluates the pre-compiled pattern against `haystack`.
+    pub fn is_match(&self, haystack: &str) -> bool {
+        match self {
+            Self::Regex(re) => re.is_match(haystack),
+            Self::Literal(lit) => haystack.contains(lit.as_str()),
+        }
+    }
+
+    /// Evaluates Docker container name filter semantics against a normalized name (matching
+    /// either `name` or `/{name}` without allocating unless needed).
+    pub fn is_match_container_name(&self, clean_name: &str) -> bool {
+        match self {
+            Self::Regex(re) => {
+                if re.is_match(clean_name) {
+                    return true;
+                }
+                let mut with_slash = String::with_capacity(clean_name.len() + 1);
+                with_slash.push('/');
+                with_slash.push_str(clean_name);
+                re.is_match(&with_slash)
+            }
+            Self::Literal(lit) => {
+                let clean = lit.trim_start_matches('/');
+                clean_name.contains(clean)
+            }
+        }
+    }
+}
+
+const MAX_CACHED_PATTERNS: usize = 128;
+
+thread_local! {
+    static PATTERN_CACHE: RefCell<HashMap<String, CompiledPattern>> = RefCell::new(HashMap::new());
+}
+
+/// Matches `haystack` against a Docker regex or substring pattern using a bounded
+/// thread-local pre-compiled regex cache to avoid recompiling inside loops.
+pub fn matches_pattern(haystack: &str, pattern: &str) -> bool {
+    PATTERN_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(compiled) = map.get(pattern) {
+            return compiled.is_match(haystack);
+        }
+        let compiled = CompiledPattern::compile(pattern);
+        let matched = compiled.is_match(haystack);
+        if map.len() >= MAX_CACHED_PATTERNS {
+            map.clear();
+        }
+        map.insert(pattern.to_string(), compiled);
+        matched
+    })
 }
 
 /// Matches an image's tags or ID against a Docker `reference` filter (supporting `*` wildcards).

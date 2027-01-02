@@ -45,7 +45,6 @@ use oskit_vmm::{
     QemuRuntimePaths, RunningVm, Tier2MicroVmConfig, TierPolicy, VmManager, VmManagerConfig,
     VmSpec, VmState, VncConfig, probe_host_capabilities, read_process_start_token,
 };
-use regex_lite::Regex;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast, mpsc, watch};
@@ -55,7 +54,7 @@ use uuid::Uuid;
 use crate::api_types::ContainerPruneResponse;
 use crate::daemon::builder::{BuildVmSession, parse_env_pairs};
 use crate::daemon::filters::{
-    HealthTracker, build_healthcheck_command, is_sigkill, is_termination_signal,
+    CompiledPattern, HealthTracker, build_healthcheck_command, is_sigkill, is_termination_signal,
     matches_label_filters, matches_negated_label_filters, parse_docker_timestamp_millis,
     parse_docker_timestamp_secs, parse_signal_number, restart_backoff_duration,
     should_restart_container,
@@ -82,6 +81,18 @@ const DEFAULT_STOP_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_IDLE_PATROL_INTERVAL_MS: u64 = 10_000;
 const DEFAULT_IDLE_THRESHOLD_MS: u64 = 30_000;
 const DEFAULT_IDLE_COOLDOWN_MS: u64 = 60_000;
+const CONTAINER_STATS_CACHE_TTL: Duration = Duration::from_millis(500);
+const MAX_STATS_CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+pub(crate) struct CachedContainerStatsSample {
+    sampled_at: Instant,
+    read_rfc3339: String,
+    alive: bool,
+    rss_bytes: u64,
+    disk_bytes: u64,
+    cpu_stats: CpuStats,
+}
 
 pub(crate) fn now_unix_millis() -> u64 {
     (now_unix_nanos() / 1_000_000).max(0) as u64
@@ -187,6 +198,7 @@ pub struct OskitEngine {
     pub(crate) external_runtimes: RwLock<HashMap<String, Arc<ExternalProviderRuntime>>>,
     pub(crate) io_hubs: RwLock<HashMap<String, Arc<ContainerIoHub>>>,
     pub(crate) recent_exits: RwLock<HashMap<String, (i64, Instant)>>,
+    pub(crate) stats_cache: RwLock<HashMap<String, CachedContainerStatsSample>>,
     pub(crate) exec_sessions: RwLock<HashMap<String, Arc<ExecSessionRecord>>>,
     pub(crate) container_op_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     pub(crate) container_create_lock: Mutex<()>,
@@ -255,6 +267,7 @@ impl OskitEngine {
             external_runtimes: RwLock::new(HashMap::new()),
             io_hubs: RwLock::new(HashMap::new()),
             recent_exits: RwLock::new(HashMap::new()),
+            stats_cache: RwLock::new(HashMap::new()),
             exec_sessions: RwLock::new(HashMap::new()),
             container_op_locks: Mutex::new(HashMap::new()),
             container_create_lock: Mutex::new(()),
@@ -4532,7 +4545,6 @@ impl OskitEngine {
         prev_cpu: Option<CpuStats>,
         prev_read: Option<String>,
     ) -> ContainerStats {
-        let now_ts = now_rfc3339();
         let preread = prev_read.unwrap_or_else(|| "0001-01-01T00:00:00Z".to_string());
         let mem_limit = c.memory_mib.saturating_mul(1024 * 1024);
 
@@ -4543,46 +4555,91 @@ impl OskitEngine {
             .get(&c.id)
             .cloned();
 
-        let (pid, alive, rss_bytes, disk_bytes, online_cpus) = if let Some(rt) = rt_opt {
-            let mut vm = rt.vm.lock().await;
-            let m = vm.inspect_metrics();
-            (
-                m.pid,
-                m.alive,
-                m.rss_bytes.unwrap_or(0),
-                m.root_disk_allocated_bytes,
-                m.cpus.max(1),
-            )
+        let sample = if let Some(rt) = rt_opt {
+            let cached = {
+                let guard = self.stats_cache.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(&c.id)
+                    .filter(|s| s.sampled_at.elapsed() < CONTAINER_STATS_CACHE_TTL)
+                    .cloned()
+            };
+            if let Some(hit) = cached {
+                hit
+            } else {
+                let (pid, alive, rss_bytes, disk_bytes, online_cpus) = {
+                    let mut vm = rt.vm.lock().await;
+                    let m = vm.inspect_metrics();
+                    (
+                        m.pid,
+                        m.alive,
+                        m.rss_bytes.unwrap_or(0),
+                        m.root_disk_allocated_bytes,
+                        m.cpus.max(1),
+                    )
+                };
+                let (proc_user_ns, proc_sys_ns) = pid
+                    .and_then(read_proc_cpu_usage_nanos)
+                    .unwrap_or((0, 0));
+                let sys_cpu_ns = read_host_system_cpu_nanos().unwrap_or(0);
+                let fresh = CachedContainerStatsSample {
+                    sampled_at: Instant::now(),
+                    read_rfc3339: now_rfc3339(),
+                    alive,
+                    rss_bytes,
+                    disk_bytes,
+                    cpu_stats: CpuStats {
+                        cpu_usage: CpuUsage {
+                            total_usage: proc_user_ns.saturating_add(proc_sys_ns),
+                            usage_in_usermode: proc_user_ns,
+                            usage_in_kernelmode: proc_sys_ns,
+                        },
+                        system_cpu_usage: sys_cpu_ns,
+                        online_cpus,
+                    },
+                };
+                let mut guard = self.stats_cache.write().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= MAX_STATS_CACHE_ENTRIES {
+                    guard.retain(|_, s| s.sampled_at.elapsed() < CONTAINER_STATS_CACHE_TTL);
+                }
+                guard.insert(c.id.clone(), fresh.clone());
+                fresh
+            }
         } else {
-            (None, false, 0, 0, c.cpus.max(1))
-        };
-
-        let (proc_user_ns, proc_sys_ns) = pid
-            .and_then(read_proc_cpu_usage_nanos)
-            .unwrap_or((0, 0));
-        let sys_cpu_ns = read_host_system_cpu_nanos().unwrap_or(0);
-        let cpu_stats = CpuStats {
-            cpu_usage: CpuUsage {
-                total_usage: proc_user_ns.saturating_add(proc_sys_ns),
-                usage_in_usermode: proc_user_ns,
-                usage_in_kernelmode: proc_sys_ns,
-            },
-            system_cpu_usage: sys_cpu_ns,
-            online_cpus,
+            self.stats_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&c.id);
+            let sys_cpu_ns = read_host_system_cpu_nanos().unwrap_or(0);
+            CachedContainerStatsSample {
+                sampled_at: Instant::now(),
+                read_rfc3339: now_rfc3339(),
+                alive: false,
+                rss_bytes: 0,
+                disk_bytes: 0,
+                cpu_stats: CpuStats {
+                    cpu_usage: CpuUsage {
+                        total_usage: 0,
+                        usage_in_usermode: 0,
+                        usage_in_kernelmode: 0,
+                    },
+                    system_cpu_usage: sys_cpu_ns,
+                    online_cpus: c.cpus.max(1),
+                },
+            }
         };
 
         let precpu_stats = prev_cpu.unwrap_or_default();
 
         let mut mem_extra = HashMap::new();
-        mem_extra.insert("rss".to_string(), rss_bytes);
+        mem_extra.insert("rss".to_string(), sample.rss_bytes);
 
         let mut blkio_entries = Vec::new();
-        if disk_bytes > 0 {
+        if sample.disk_bytes > 0 {
             blkio_entries.push(BlkioStatEntry {
                 major: 254,
                 minor: 0,
                 op: "Write".to_string(),
-                value: disk_bytes,
+                value: sample.disk_bytes,
             });
         }
 
@@ -4601,19 +4658,19 @@ impl OskitEngine {
         }
 
         ContainerStats {
-            read: now_ts,
+            read: sample.read_rfc3339,
             preread,
             id: c.id.clone(),
             name: format!("/{}", c.name),
             pids_stats: PidsStats {
-                current: Some(if alive { 1 } else { 0 }),
+                current: Some(if sample.alive { 1 } else { 0 }),
                 limit: None,
             },
-            cpu_stats,
+            cpu_stats: sample.cpu_stats,
             precpu_stats,
             memory_stats: MemoryStats {
-                usage: rss_bytes,
-                max_usage: rss_bytes,
+                usage: sample.rss_bytes,
+                max_usage: sample.rss_bytes,
                 limit: mem_limit,
                 stats: mem_extra,
             },
@@ -4623,7 +4680,7 @@ impl OskitEngine {
             },
             storage_stats: StorageStats {
                 read_size_bytes: Some(0),
-                write_size_bytes: Some(disk_bytes),
+                write_size_bytes: Some(sample.disk_bytes),
             },
         }
     }
@@ -4969,6 +5026,10 @@ impl OskitEngine {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&c.id);
+        self.stats_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&c.id);
         self.container_op_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5090,20 +5151,20 @@ impl OskitEngine {
         all: bool,
         filters: &HashMap<String, Vec<String>>,
     ) -> Result<Vec<ContainerSummary>, HttpError> {
+        let compiled = CompiledContainerFilters::compile(filters);
+        let status_filter_present = filters.contains_key("status");
         let list = self
             .state_db
-            .list_containers()
+            .filter_containers(|c| {
+                if !all && !status_filter_present && c.status != "running" && c.status != "paused" {
+                    return false;
+                }
+                compiled.matches(c)
+            })
             .map_err(|e| HttpError::internal(e.to_string()))?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(list.len());
 
         for c in list {
-            let status_filter_present = filters.contains_key("status");
-            if !all && !status_filter_present && c.status != "running" && c.status != "paused" {
-                continue;
-            }
-            if !container_matches_filters(&c, filters) {
-                continue;
-            }
 
             let mut ports = Vec::new();
             for (port_proto, bindings_opt) in &c.active_ports {
@@ -6773,63 +6834,87 @@ pub(crate) fn persisted_ep_to_api(ep: &PersistedNetworkEndpoint) -> EndpointSett
     }
 }
 
-fn container_matches_filters(
-    c: &PersistedContainer,
-    filters: &HashMap<String, Vec<String>>,
-) -> bool {
-    for (key, vals) in filters {
-        if vals.is_empty() {
-            continue;
-        }
-        let matched = match key.as_str() {
-            "id" => vals.iter().any(|v| c.id == *v || c.id.starts_with(v)),
-            "name" => vals.iter().any(|v| {
-                let with_slash = format!("/{}", c.name);
-                if let Ok(re) = Regex::new(v) {
-                    re.is_match(&c.name) || re.is_match(&with_slash)
-                } else {
-                    let clean = v.trim_start_matches('/');
-                    c.name.contains(clean)
-                }
-            }),
-            "status" => vals
-                .iter()
-                .any(|v| c.status.eq_ignore_ascii_case(v.trim())),
-            "label" => matches_label_filters(c.config.labels.as_ref(), vals),
-            "label!" => matches_negated_label_filters(c.config.labels.as_ref(), vals),
-            "health" => {
-                let status = c
-                    .health
-                    .as_ref()
-                    .map(|h| h.status.as_str())
-                    .unwrap_or("none");
-                vals.iter().any(|v| status.eq_ignore_ascii_case(v.trim()))
-            }
-            "network" => vals.iter().any(|v| {
-                c.networks
-                    .values()
-                    .any(|ep| ep.network_name == *v || ep.network_id == *v || ep.network_id.starts_with(v))
-            }),
-            "volume" => vals.iter().any(|v| {
-                c.mounts.iter().any(|m| {
-                    m.destination == *v
-                        || m.source == *v
-                        || matches!(&m.kind, PersistedMountKind::NamedVolume { volume_name, .. } if volume_name == v)
-                })
-            }),
-            "ancestor" => vals
-                .iter()
-                .any(|v| c.image == *v || c.image_id == *v || c.image_id.contains(v)),
-            "exited" => vals
-                .iter()
-                .any(|v| c.status == "exited" && v.parse::<i64>().ok() == Some(c.exit_code)),
-            _ => true,
-        };
-        if !matched {
-            return false;
+/// Pre-compiled Docker `/containers/json` filter set so regexes and integer codes
+/// are parsed once per query instead of once per container.
+struct CompiledContainerFilters<'a> {
+    raw: &'a HashMap<String, Vec<String>>,
+    name_patterns: Option<Vec<CompiledPattern>>,
+    exited_codes: Option<Vec<Option<i64>>>,
+}
+
+impl<'a> CompiledContainerFilters<'a> {
+    fn compile(raw: &'a HashMap<String, Vec<String>>) -> Self {
+        let name_patterns = raw
+            .get("name")
+            .filter(|v| !v.is_empty())
+            .map(|vals| vals.iter().map(|v| CompiledPattern::compile(v)).collect());
+        let exited_codes = raw
+            .get("exited")
+            .filter(|v| !v.is_empty())
+            .map(|vals| vals.iter().map(|v| v.parse::<i64>().ok()).collect());
+        Self {
+            raw,
+            name_patterns,
+            exited_codes,
         }
     }
-    true
+
+    fn matches(&self, c: &PersistedContainer) -> bool {
+        for (key, vals) in self.raw {
+            if vals.is_empty() {
+                continue;
+            }
+            let matched = match key.as_str() {
+                "id" => vals.iter().any(|v| c.id == *v || c.id.starts_with(v)),
+                "name" => self
+                    .name_patterns
+                    .as_ref()
+                    .is_some_and(|pats| pats.iter().any(|p| p.is_match_container_name(&c.name))),
+                "status" => vals
+                    .iter()
+                    .any(|v| c.status.eq_ignore_ascii_case(v.trim())),
+                "label" => matches_label_filters(c.config.labels.as_ref(), vals),
+                "label!" => matches_negated_label_filters(c.config.labels.as_ref(), vals),
+                "health" => {
+                    let status = c
+                        .health
+                        .as_ref()
+                        .map(|h| h.status.as_str())
+                        .unwrap_or("none");
+                    vals.iter().any(|v| status.eq_ignore_ascii_case(v.trim()))
+                }
+                "network" => vals.iter().any(|v| {
+                    c.networks.values().any(|ep| {
+                        ep.network_name == *v
+                            || ep.network_id == *v
+                            || ep.network_id.starts_with(v)
+                    })
+                }),
+                "volume" => vals.iter().any(|v| {
+                    c.mounts.iter().any(|m| {
+                        m.destination == *v
+                            || m.source == *v
+                            || matches!(&m.kind, PersistedMountKind::NamedVolume { volume_name, .. } if volume_name == v)
+                    })
+                }),
+                "ancestor" => vals
+                    .iter()
+                    .any(|v| c.image == *v || c.image_id == *v || c.image_id.contains(v)),
+                "exited" => {
+                    c.status == "exited"
+                        && self
+                            .exited_codes
+                            .as_ref()
+                            .is_some_and(|codes| codes.contains(&Some(c.exit_code)))
+                }
+                _ => true,
+            };
+            if !matched {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 fn event_matches_filters(

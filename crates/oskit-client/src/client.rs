@@ -91,6 +91,24 @@ impl OskitClient {
         }
     }
 
+    async fn send_stream_expect_ok(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
+        let resp = self
+            .transport
+            .request_close(method, path_and_query, headers, body)
+            .await?;
+        if resp.is_success() {
+            Ok(resp)
+        } else {
+            Err(resp.into_api_error().await)
+        }
+    }
+
     async fn get_json<T: DeserializeOwned>(&self, path_and_query: &str) -> Result<T> {
         let resp = self
             .send_expect_ok("GET", path_and_query, &[], None)
@@ -183,7 +201,7 @@ impl OskitClient {
             params.push(("filters", serde_json::to_string(&f.0)?));
         }
         let url = build_url(&self.vpath("/events"), &params);
-        let resp = self.send_expect_ok("GET", &url, &[], None).await?;
+        let resp = self.send_stream_expect_ok("GET", &url, &[], None).await?;
         Ok(NdjsonStream::new(resp.body))
     }
 
@@ -298,7 +316,7 @@ impl OskitClient {
             &self.vpath(&format!("/containers/{}/stats", percent_encode(id))),
             &[("stream", "true".to_string())],
         );
-        let resp = self.send_expect_ok("GET", &url, &[], None).await?;
+        let resp = self.send_stream_expect_ok("GET", &url, &[], None).await?;
         Ok(NdjsonStream::new(resp.body))
     }
 
@@ -395,7 +413,7 @@ impl OskitClient {
             &self.vpath(&format!("/containers/{}/logs", percent_encode(id))),
             &params,
         );
-        let resp = self.send_expect_ok("GET", &url, &[], None).await?;
+        let resp = self.send_stream_expect_ok("GET", &url, &[], None).await?;
         let is_raw = resp
             .content_type()
             .is_some_and(|v| v.to_ascii_lowercase().contains("raw-stream"));
@@ -534,7 +552,7 @@ impl OskitClient {
             &self.vpath(&format!("/containers/{}/archive", percent_encode(id))),
             &params,
         );
-        let resp = self.send_expect_ok("GET", &url, &[], None).await?;
+        let resp = self.send_stream_expect_ok("GET", &url, &[], None).await?;
         Ok(ByteStream::new(resp.body))
     }
 
@@ -632,9 +650,15 @@ impl OskitClient {
         let (stdout, stderr) = stream.read_to_output().await?;
 
         let mut inspect = self.inspect_exec(&created.id).await?;
-        let mut attempts = 0;
-        while inspect.running && attempts < 200 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut attempts = 0usize;
+        while inspect.running && attempts < 203 {
+            let backoff_ms = match attempts {
+                0 => 1,
+                1 => 2,
+                2 => 5,
+                _ => 10,
+            };
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             inspect = self.inspect_exec(&created.id).await?;
             attempts += 1;
         }
@@ -710,7 +734,9 @@ impl OskitClient {
             headers.push(("X-Registry-Auth", val));
         }
 
-        let resp = self.send_expect_ok("POST", &url, &headers, None).await?;
+        let resp = self
+            .send_stream_expect_ok("POST", &url, &headers, None)
+            .await?;
         Ok(NdjsonStream::new(resp.body))
     }
 
@@ -738,7 +764,9 @@ impl OskitClient {
             headers.push(("X-Registry-Auth", val));
         }
 
-        let resp = self.send_expect_ok("POST", &url, &headers, None).await?;
+        let resp = self
+            .send_stream_expect_ok("POST", &url, &headers, None)
+            .await?;
         Ok(NdjsonStream::new(resp.body))
     }
 
@@ -942,7 +970,7 @@ impl OskitClient {
         }
         let url = build_url(&self.vpath("/build"), &params);
         let resp = self
-            .send_expect_ok(
+            .send_stream_expect_ok(
                 "POST",
                 &url,
                 &[("Content-Type", "application/x-tar")],
@@ -956,7 +984,7 @@ impl OskitClient {
     pub async fn save_images_stream(&self, names: &[String]) -> Result<ByteStream> {
         let params: Vec<(&str, String)> = names.iter().map(|n| ("names", n.clone())).collect();
         let url = build_url(&self.vpath("/images/get"), &params);
-        let resp = self.send_expect_ok("GET", &url, &[], None).await?;
+        let resp = self.send_stream_expect_ok("GET", &url, &[], None).await?;
         Ok(ByteStream::new(resp.body))
     }
 

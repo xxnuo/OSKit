@@ -1,6 +1,6 @@
 //! Images, Build, Commit, Volumes, Networks, and `/oskit/v1/*` handlers for [`OskitEngine`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::io;
@@ -58,7 +58,7 @@ use crate::daemon::builder::{
 };
 use crate::daemon::engine::{OskitEngine, dir_size_bytes};
 use crate::daemon::filters::{
-    matches_image_reference, matches_label_filters, matches_negated_label_filters, matches_pattern,
+    CompiledPattern, matches_image_reference, matches_label_filters, matches_negated_label_filters,
     parse_bool_filter, parse_docker_timestamp_secs, parse_rfc3339_to_unix_secs,
 };
 use crate::daemon::http::{HttpError, HttpReq, HttpResp, RequestHandler, StreamBodyReader};
@@ -1093,19 +1093,27 @@ impl OskitEngine {
             .map_err(|e| HttpError::internal(e.to_string()))?;
 
         let dangling_filter = filters.get("dangling").and_then(|v| parse_bool_filter(v));
+        let compiled_name_patterns: Option<Vec<CompiledPattern>> = filters
+            .get("name")
+            .filter(|v| !v.is_empty())
+            .map(|vals| vals.iter().map(|p| CompiledPattern::compile(p)).collect());
+        let referenced_volumes: HashSet<&str> = containers
+            .iter()
+            .flat_map(|c| c.mounts.iter())
+            .filter_map(|m| match &m.kind {
+                PersistedMountKind::NamedVolume { volume_name, .. } => Some(volume_name.as_str()),
+                PersistedMountKind::BindMount { .. } => None,
+            })
+            .collect();
 
         let mut volumes = Vec::new();
         for info in &infos {
             let api_vol = self.volume_info_to_api(info);
-            let vname = &info.metadata.name;
+            let vname = info.metadata.name.as_str();
             let active = info.active_exclusive_owner.is_some()
                 || info.active_readonly_count > 0
                 || info.active_cow_sessions > 0;
-            let referenced = containers.iter().any(|c| {
-                c.mounts.iter().any(|m| {
-                    matches!(&m.kind, PersistedMountKind::NamedVolume { volume_name, .. } if volume_name == vname)
-                })
-            });
+            let referenced = referenced_volumes.contains(vname);
             let is_dangling = !active && !referenced;
 
             if let Some(want_dangling) = dangling_filter
@@ -1113,9 +1121,8 @@ impl OskitEngine {
             {
                 continue;
             }
-            if let Some(names) = filters.get("name")
-                && !names.is_empty()
-                && !names.iter().any(|pat| matches_pattern(&api_vol.name, pat))
+            if let Some(ref patterns) = compiled_name_patterns
+                && !patterns.iter().any(|pat| pat.is_match(&api_vol.name))
             {
                 continue;
             }
